@@ -1434,6 +1434,14 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
+从 npm（0.0.1 起已发布，`latest` 即 0.0.1）：
+
+```bash
+dsh plugin --profile web add dsh-cocos-workbench
+```
+
+或从本地目录（开发期）：
+
 ```bash
 dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench"
 ```
