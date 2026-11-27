@@ -3,3 +3,4 @@ lib/
 .dsh-verify/
 .qa-artifacts/
 *.tsbuildinfo
+*.tgz
