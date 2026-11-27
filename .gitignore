@@ -1,0 +1,5 @@
+node_modules/
+lib/
+.dsh-verify/
+.qa-artifacts/
+*.tsbuildinfo

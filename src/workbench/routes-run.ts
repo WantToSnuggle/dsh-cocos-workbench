@@ -1,0 +1,413 @@
+/**
+ * The Run button's five routes: orchestration, build control, and preview.
+ *
+ * Every handler here is a thin projection over `run.ts` or a manager: the
+ * business rules (freshness, the anti-loop failure rule, log windows) live in
+ * `run.ts` where they can be read without HTTP in the way, and the wire shape
+ * comes from `routes.ts` so `/state` and `/build/status` can never disagree
+ * about what a build task looks like.
+ *
+ * Two contract notes the client depends on:
+ *
+ * - `POST /run` is **non-blocking**. `{ phase: 'building' }` means "poll
+ *   `/build/status?taskId=…`", not "retry later": the task already exists.
+ * - `GET /build/status` and `GET /build/log` are the polling surface, so they
+ *   never throw for an unknown id — they answer an empty, total shape instead.
+ *
+ * @module dsh-cocos-workbench/workbench/routes-run
+ */
+
+import type { IncomingMessage } from 'node:http'
+
+import { getBuildManager, requireBuildManager } from '../build/manager.js'
+import type { BuildTask } from '../build/types.js'
+import { PreviewRejectedError, requirePreviewManager } from '../preview/manager.js'
+import { resolveProjectPath } from '../tools/project.js'
+import {
+  defineRoute,
+  err,
+  getSessionState,
+  readBody,
+  toBuildView,
+  toPreviewView,
+  type WebServerContext,
+} from './routes.js'
+import {
+  RUN_BUILD_TIMEOUT,
+  RUN_NO_PROJECT,
+  RunRejectedError,
+  assertLogInsideProject,
+  clampTail,
+  readLogTail,
+  resolveRunPlatform,
+  runProject,
+  type RunView,
+} from './run.js'
+import {
+  WB_CODES,
+  type WorkbenchBuildView,
+  type WorkbenchPreviewView,
+} from './types.js'
+
+/** Longest list `/build/status` returns when no task id is given. */
+const RECENT_TASKS = 10
+
+/** Request target parsed into path + query. */
+function parseUrl(req: IncomingMessage): URL {
+  return new URL(req.url ?? '/', 'http://127.0.0.1')
+}
+
+/** Turn a thrown rejection into the envelope the route wrapper will send. */
+function toFailure(error: unknown): { ok: false; code: string; message: string; hint?: string } {
+  if (error instanceof RunRejectedError) {
+    return error.hint === undefined
+      ? { ok: false, code: error.code, message: error.message }
+      : { ok: false, code: error.code, message: error.message, hint: error.hint }
+  }
+  if (error instanceof PreviewRejectedError) {
+    // The manager's message already names the directory and the command that
+    // creates it, so the hint only adds the one action it cannot know.
+    return {
+      ok: false,
+      code: error.code,
+      message: error.message,
+      hint: 'Run the project first (/run or /build); the preview only serves an existing build.',
+    }
+  }
+  throw error
+}
+
+/** Read a JSON body as an object, tolerating an empty body. */
+async function bodyObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readBody(req)
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new RunRejectedError(
+      WB_CODES.bodyInvalid,
+      'The request body must be a JSON object.',
+      'Send `{}` when you have no arguments.',
+    )
+  }
+  return raw as Record<string, unknown>
+}
+
+/** One string field from a body, or `undefined` when absent/blank/not a string. */
+function stringField(body: Record<string, unknown>, key: string): string | undefined {
+  const value = body[key]
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+/** One boolean field from a body; only a real `true` enables it. */
+function trueField(body: Record<string, unknown>, key: string): boolean {
+  return body[key] === true
+}
+
+/** One object field from a body, or `undefined` when it is not a plain object. */
+function objectField(body: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
+  const value = body[key]
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return value as Record<string, unknown>
+}
+
+// ---------------------------------------------------------------------------
+// POST /run
+// ---------------------------------------------------------------------------
+
+/** `POST /run` — decide, start or serve; never waits for a build. */
+function registerRun(ctx: WebServerContext): () => void {
+  return defineRoute<RunView>(ctx, {
+    method: 'POST',
+    path: '/run',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const project = stringField(body, 'project')
+      const platform = stringField(body, 'platform')
+
+      try {
+        const view = await runProject({
+          ...(project === undefined ? {} : { project }),
+          ...(platform === undefined ? {} : { platform }),
+          force: trueField(body, 'force'),
+        })
+        return { ok: true as const, data: view }
+      } catch (error) {
+        return toFailure(error)
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// POST /build
+// ---------------------------------------------------------------------------
+
+/** What `POST /build` answers: enough to poll, nothing more. */
+interface BuildStartView {
+  readonly taskId: string
+  readonly phase: string
+  readonly platform: string
+}
+
+/** `POST /build` — start a build unconditionally and hand back its id. */
+function registerBuildStart(ctx: WebServerContext): () => void {
+  return defineRoute<BuildStartView>(ctx, {
+    method: 'POST',
+    path: '/build',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const requested = stringField(body, 'project')
+      const projectPath = resolveProjectPath(requested)
+      if (projectPath === undefined) {
+        return err(
+          RUN_NO_PROJECT,
+          'No Cocos project is selected, so there is nothing to build.',
+          'Create a project first (cocos_create), or pass `project` with an absolute path.',
+        )
+      }
+
+      const platform = resolveRunPlatform(stringField(body, 'platform'))
+      const options = objectField(body, 'options') ?? {}
+
+      try {
+        // The session's debug switch is merged under the caller's options so an
+        // explicit `{ debug: false }` from the panel wins over the stored one.
+        const task = requireBuildManager().start({
+          projectPath,
+          platform,
+          options: { debug: getSessionState().debug, ...options },
+        })
+        return { ok: true as const, data: { taskId: task.taskId, phase: task.phase, platform: task.platform } }
+      } catch (error) {
+        return toFailure(error)
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// GET /build/status
+// ---------------------------------------------------------------------------
+
+/** Answers either one task or the recent list, never both. */
+interface BuildStatusView {
+  readonly task?: WorkbenchBuildView
+  readonly tasks?: readonly WorkbenchBuildView[]
+  readonly active?: readonly WorkbenchBuildView[]
+}
+
+/** Newest-first merge of running and settled tasks, deduplicated by id. */
+function recentTasks(projectPath: string | undefined): BuildTask[] {
+  const manager = getBuildManager()
+  if (manager === undefined) return []
+
+  const norm = (value: string): string => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const wanted = projectPath === undefined ? undefined : norm(projectPath)
+  const matches = (task: BuildTask): boolean => wanted === undefined || norm(task.projectPath) === wanted
+
+  const seen = new Set<string>()
+  const merged: BuildTask[] = []
+  for (const task of [...manager.running(), ...manager.settled()]) {
+    if (!matches(task) || seen.has(task.taskId)) continue
+    seen.add(task.taskId)
+    merged.push(task)
+  }
+  // Running tasks are appended in start order and settled ones newest-first, so
+  // a plain sort by start time is what makes the list readable.
+  merged.sort((a, b) => b.startedAt - a.startedAt)
+  return merged
+}
+
+/**
+ * `GET /build/status` — the polling surface.
+ *
+ * An unknown `taskId` answers 404 with the `assets.not-found` code rather than a
+ * fabricated task: the client passed an id the server never issued, and silently
+ * reporting "still running" would hang the panel forever.
+ */
+function registerBuildStatus(ctx: WebServerContext): () => void {
+  return defineRoute<BuildStatusView>(ctx, {
+    method: 'GET',
+    path: '/build/status',
+    run: (req) => {
+      const url = parseUrl(req)
+      const requested = url.searchParams.get('taskId')?.trim() ?? ''
+      const manager = getBuildManager()
+
+      if (requested !== '') {
+        const task = manager?.get(requested)
+        if (task === undefined) {
+          return err(
+            WB_CODES.assetsNotFound,
+            `No build task with id "${requested}" exists in this session.`,
+            'Call /build/status without a taskId to list the recent tasks.',
+          )
+        }
+        return { ok: true as const, data: { task: toBuildView(task) } }
+      }
+
+      const projectParam = url.searchParams.get('project')?.trim() ?? ''
+      const projectPath = projectParam === ''
+        ? resolveProjectPath(undefined)
+        : resolveProjectPath(projectParam)
+      const tasks = recentTasks(projectPath)
+      const active = tasks.filter(task => task.phase === 'running')
+
+      return {
+        ok: true as const,
+        data: {
+          tasks: tasks.slice(0, RECENT_TASKS).map(toBuildView),
+          active: active.map(toBuildView),
+        },
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// GET /build/log
+// ---------------------------------------------------------------------------
+
+/** One log tail as the wire sees it. */
+interface BuildLogView {
+  readonly logPath: string | null
+  readonly lines: readonly string[]
+  readonly total: number
+}
+
+/**
+ * `GET /build/log` — the last `tail` lines of a task's builder log.
+ *
+ * A missing task, a task that never wrote a log, and an unreadable file all
+ * answer the same total shape with `logPath: null`. That is deliberate: "there
+ * is nothing to read" is the common case (a build that died before creating its
+ * log) and it is not an error the panel should paint red.
+ */
+function registerBuildLog(ctx: WebServerContext): () => void {
+  return defineRoute<BuildLogView>(ctx, {
+    method: 'GET',
+    path: '/build/log',
+    run: async (req) => {
+      const url = parseUrl(req)
+      const requested = url.searchParams.get('taskId')?.trim() ?? ''
+      const tail = clampTail(Number(url.searchParams.get('tail') ?? Number.NaN))
+
+      const empty: BuildLogView = { logPath: null, lines: [], total: 0 }
+      if (requested === '') return { ok: true as const, data: empty }
+
+      const task = getBuildManager()?.get(requested)
+      if (task?.logPath === undefined) return { ok: true as const, data: empty }
+
+      try {
+        assertLogInsideProject(task.projectPath, task.logPath)
+      } catch (error) {
+        return toFailure(error)
+      }
+
+      const read = await readLogTail(task.logPath, tail)
+      return {
+        ok: true as const,
+        data: { logPath: task.logPath, lines: read.lines, total: read.total },
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// POST /preview and POST /preview/stop
+// ---------------------------------------------------------------------------
+
+/** `POST /preview` — serve an existing build output. */
+function registerPreviewStart(ctx: WebServerContext): () => void {
+  return defineRoute<WorkbenchPreviewView>(ctx, {
+    method: 'POST',
+    path: '/preview',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const projectPath = resolveProjectPath(stringField(body, 'project'))
+      if (projectPath === undefined) {
+        return err(
+          RUN_NO_PROJECT,
+          'No Cocos project is selected, so there is nothing to preview.',
+          'Create a project first (cocos_create), or pass `project` with an absolute path.',
+        )
+      }
+
+      const platform = resolveRunPlatform(stringField(body, 'platform'))
+      try {
+        const status = await requirePreviewManager().start({ projectPath, platform })
+        return { ok: true as const, data: toPreviewView(status) }
+      } catch (error) {
+        return toFailure(error)
+      }
+    },
+  })
+}
+
+/** `POST /preview/stop` — close one server, or every server when unnamed. */
+function registerPreviewStop(ctx: WebServerContext): () => void {
+  return defineRoute<{ readonly stopped: number }>(ctx, {
+    method: 'POST',
+    path: '/preview/stop',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const requested = stringField(body, 'project')
+      const platform = stringField(body, 'platform')
+
+      try {
+        const manager = requirePreviewManager()
+        // No project means "stop everything": the panel's Stop button has no
+        // project of its own, and leaving a server on a stale port is worse
+        // than closing one the user did not name.
+        const stopped = requested === undefined
+          ? await manager.stop()
+          : await manager.stop(resolveProjectPath(requested), platform)
+        return { ok: true as const, data: { stopped } }
+      } catch (error) {
+        return toFailure(error)
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+/**
+ * Register the run/build/preview routes.
+ *
+ * @param ctx — the scoped context carrying `webServer`.
+ * @returns a disposer that removes every route registered here.
+ */
+export function registerRunRoutes(ctx: WebServerContext): () => void {
+  const disposers = [
+    registerRun(ctx),
+    registerBuildStart(ctx),
+    registerBuildStatus(ctx),
+    registerBuildLog(ctx),
+    registerPreviewStart(ctx),
+    registerPreviewStop(ctx),
+  ]
+  return () => {
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch {
+        // A route whose owner already unregistered itself must not stop the rest.
+      }
+    }
+  }
+}
+
+/**
+ * The `run.*` codes this module can put on the wire.
+ *
+ * Exported so the verification script asserts the exact strings the client was
+ * promised instead of re-typing them.
+ */
+export const RUN_CODES = {
+  noProject: RUN_NO_PROJECT,
+  buildTimeout: RUN_BUILD_TIMEOUT,
+} as const

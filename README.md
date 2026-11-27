@@ -1,0 +1,2197 @@
+# dsh-cocos-workbench
+
+> 项目名 `dsh-cocos-workbench`。npm 包名、插件 `name` 导出、profile patch 的 `name` 字段、
+> HTTP 路由前缀 `/plugins/dsh-cocos-workbench` 全部与项目名一致（v0.0.1 起）。
+> 历史文档中出现过的 `dsh-cocos4` 是本项目改名前的旧标识，已全部替换。
+
+DeepSeek Harness 插件：把 Cocos Creator 项目的创建、构建、预览与 MCP 场景工具接进 DSH，
+目标是「一句话到可运行产物」。
+
+**当前状态：骨架 + 环境探测层 + 从零建项目 + 常驻 MCP 桥 + 工具分层 + 异步构建 + 本地预览 + 系统提示 + 会话级开关 + Web 工作台。**
+已注册 `cocos_doctor`（第零层环境检查）、`cocos_create`（从零建一个**可构建**的项目）、
+3 个场景工具、`cocos_build`（异步构建）、`cocos_preview`（本地静态预览）、3 个 MCP 桥工具与
+`cocos_ping`，并向系统提示注入一段 27 行的 Cocos 使用说明（见「[系统提示](#系统提示模型引导)」）。
+工具与这段提示都可以**按会话**关掉——`/cocos off` 只影响当前会话，
+见「[会话级开关](#会话级开关cocos)」。
+
+**另外有一个给人用的 Web 工作台**：在 DSH Web GUI 的**对话右侧栏**点「开始」面板里的
+「Cocos 工作台」guide 卡片（立方体图标），就会打开 `Cocos` tab（不再常驻左上角 sidebar 列表，
+也**不在会话标题栏放图标**）。能看项目、改分辨率与构建平台、浏览资源、点一下「运行」就构建 + 起预览 + 内嵌显示。
+它和工具层是两套独立机制（`/cocos off` 只遮挡工具，不移除工作台入口——这是设计 §12 的定案）。
+见「[Web 工作台](#web-工作台对话右侧栏-cocos-tab)」。
+
+服务端有 105 个 MCP 工具。**它们不会被逐个注册给模型**——那样会把上万个 token 的
+schema 塞进常驻上下文，而一次任务通常只用到两三个。插件按层暴露能力：
+
+**第零层：环境检查**（任何 cocos 任务开始前的第一个动作）
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_doctor` | 探测并报告环境：DSH 内置 Node 24（含 ABI 校验）、cocos-cli、Engine SDK、引擎必需文件、`static/tools` 工具链。缺什么就给出**带 cwd 的修复命令**。参数：`project?` / `enginePath?` / `refresh?` / `timeoutMs?`。 |
+
+**第一层 a：从零建一个可构建的项目**
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_create` | 建项目并**立刻给一个可构建的初始场景**。参数：`project`（必填，目标目录）/ `type`（`2d`\|`3d`，默认 `3d`）/ `sceneName`（默认 `Main`）/ `templateType`（`2d`\|`3d`\|`quality`，默认同项目类型）/ `skipScene` / `timeoutMs`（默认 120s）/ `sceneTimeoutMs`（默认 300s）。返回 `{projectPath, sceneUrl, sceneUuid, buildable}`。 |
+
+**为什么它不是 `cocos create` 的薄包装。** 实测 `cocos create -j <path> -t 2d` 只写
+`package.json`、`settings/v2/packages/`、`library/`、`temp/`——**不建 `assets/`，也不建场景**。
+空项目直接 `cocos build` 会死在
+`Build parameter startScene("") validation failed, can not find asset by uuid or url`（退出码 34）。
+所以这个工具在 create 之后必然多做一步：通过常驻 daemon 调 MCP `scene-create` 建一个场景。
+实测「create + scene-create + `cocos build -p web-mobile`」是 **exit 0**（32.5s，产出
+`build/web-mobile/index.html`），`buildable: true` 就是这条链路的承诺。
+
+五条语义值得记住：
+
+- **不覆盖已有项目。** 目标目录里已有 `package.json` 时**跳过** `cocos create`（CLI 自己会打
+  堆栈 + `✗ Failed to create project.` + exit 1，白等 2.5 秒），只跑场景步骤，并回一条
+  warning 说明「没覆盖任何东西」。这正是「CLI 已经建过、但 build 死在 startScene」的修复路径：
+  再调一次 `cocos_create` 就把场景补上。
+- **成功后接管 session 默认项目。** 调用 `McpService.setDefaultProjectPath()`，之后的
+  `cocos_scene_*` / `cocos_build` 不用再传 `project`。**这一步在场景步骤之前**：场景失败时
+  模型仍然指向刚建的项目，可以自己修。
+- **场景步骤单独计时。** `cocos create` 实测 136ms–2.6s，而首次 `scene-create` 要付
+  **22–40s 的 MCP 冷启动** + 引擎初始化，所以 `sceneTimeoutMs` 默认 300s，与 `timeoutMs`
+  分开。两个步骤的失败原因也完全不同（引擎/脏目录 vs MCP server），所以分开报告。
+- **`buildable` 以磁盘为准。** 场景步骤用 `stat` 验证 `<project>/assets/<name>.scene` 真的
+  存在，而不是相信 MCP 信封的 `code: 200`。`scene-create` 返回 `code: 500` 且含
+  `already exists`、而文件确实在盘时，视为**成功**（幂等复用）并加一条 warning。
+- **不需要重启 MCP。** daemon 是按项目懒启动的，新建的项目第一次被调用时才拉起来。
+- **daemon 起不来时不假装成功。** 场景步骤失败会保留骨架、`ok`/`buildable` 都是 `false`，
+  `reason` 点名是 daemon（`daemon.start-failed: ...`）而不是 CLI，并给出两条下一步：
+  `cocos_mcp_status { action: "start" }` 拉起 MCP，或 `cocos_doctor` 查环境。
+  这一步的分界线很重要——「CLI 建好了」和「能构建了」是两件事。
+
+`skipScene: true` 只建骨架，此时 `ok`/`buildable` 都是 `false`，并明确告诉你「现在 build 会
+以 exit 34 失败」——这个开关是给「场景另外生成」的流程用的，不是省时间的捷径。
+
+**第一层：直接注册的场景工具**（模型最常伸手的三个，已把 `options` 包裹与 `db://` 语义抹平）
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_scene_create` | 新建场景资产（`scene-create`）。参数扁平：`baseName` / `dbURL` / `templateType`。 |
+| `cocos_scene_node` | 一个节点的新增/修改/删除（合并 `scene-create-node-by-type` / `scene-update-node` / `scene-delete-node`），用 `action` 区分。 |
+| `cocos_scene_query` | 读当前打开的场景或某个节点（`scene-query-current` / `scene-query-node`），用 `target` 区分。 |
+
+**第一层 b：异步构建**
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_build` | 构建项目。**异步**：毫秒级返回 `{taskId, status:"running"}`，结果在构建结束时以会话消息推送。`action` = `start`（默认）/ `status` / `cancel`。参数：`platform?`（默认 `web-mobile`）/ `project?` / `options?` / `taskId?` / `timeoutMs?`（默认 10 分钟）。 |
+
+`web-mobile` 实测 2m41s，所以这个工具**不能**等结果。三条语义值得记住：
+
+- **两条路径**：优先走常驻 daemon 的 MCP `builder-build`；daemon 不可用（没装、启动失败、
+  传输错误）才降级到冷路径 `node24 <cli> build -j <project> -p <platform>`。**构建真的失败时
+  不降级**——CLI 会以同样方式失败，只会再花三分钟。
+- **双码判定**：MCP 返回 `{code, data}`，`code === 200` 只说明**调用**成功；构建是否成功看
+  `data.code`（`0` 成功、`32` 参数不合法、`34` 构建出错、`36` Creator 时代的成功码、`37` 构建繁忙、
+  `38` 静态编译错）。两个 `code` 同名字段靠取值范围区分，见 `src/build/outcome.ts`。
+- **失败只回一行真因**：失败时从 `<project>/temp/builder/log/<platform>-build-<时间戳>.log`
+  里挖出真正的原因行（如 `Build parameter startScene("") validation failed`），
+  连同日志路径一起回给模型，**不**回显几百行日志。日志路径是我们自己通过 `logDest`
+  指定的，所以不必猜时间戳文件名。
+- **`ok` 说的是结果，不是请求**：`ok` 在请求被拒（参数不合法、`build.busy`、项目不存在）
+  **和**构建真的失败时都是 `false`；只有构建还没结束（`status:"running"`）时才保持 `true`。
+  想无歧义地判断成功，读 `succeeded`——它只在构建以退出码 `0`（或 `36`）结束后才为 `true`。
+  `action:"status"` 不带 `taskId` 的列表视图里没有 `succeeded`，`ok` 跟随最近一个已结束的任务。
+  两个字段的 description 在 schema 里写明这层区别，见 `src/tools/build-tools.ts`。
+
+**第一层 c：本地预览**
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_preview` | 把 `<project>/build/<platform>/` 当静态站点伺服，返回 `http://127.0.0.1:<port>/`。`action` = `start`（默认）/ `status` / `stop`。参数：`platform?`（默认 `web-mobile`）/ `project?` / `port?`（默认自动选，优先 7456）。 |
+
+`cocos_build` 成功之后才用得上它。四条语义值得记住：
+
+- **只伺服已有产物。** 目录不存在或没有 `index.html` 就明确失败，并告诉你先跑
+  `cocos_build`（`preview.no-build` / `preview.no-index`）——它不会替你构建，也不会
+  返回一个必然 404 的 URL。
+- **目录 URL 必须带尾斜杠。** web-mobile 的 `index.html` 用相对引用
+  （`style.css`、`src/import-map.json`、`System.import('./index.js')`），所以请求
+  `/assets` 会被 301 到 `/assets/`。少了这一步，相对路径会全部解析错。
+- **只读 + 只回环。** 只接受 `GET`/`HEAD`（其他方法 405 并给 `Allow`），绑定
+  `127.0.0.1`，并拒绝一切越出产物目录的路径：`..`、编码后的 `%2e%2e`、反斜杠、
+  NUL 字节、盘符绝对路径、UNC，以及**符号链接**（`realpath` 之后再比一次前缀）。
+  前缀比较前 **root 与候选路径两边都 `resolve` 归一化**：`root` 带尾斜杠、混用
+  `/` 与 `\`、或含 `..` 段时仍指同一个目录，只归一化候选会让这些写法被误判成越界。
+- **端口自己找。** 先试 7456（Cocos 编辑器自己的预览端口），被占就顺序扫 24 个，
+  再被占就交给 OS 分配（`notes` 里会说明实际用了哪个）。同一 `(项目, 平台)` 重复
+  `start` 复用同一个服务器，不会漏端口。插件卸载时由 `ctx.effect` 全部关闭。
+
+**第二层：目录与逃生舱**
+
+| 工具 | 作用 |
+| --- | --- |
+| `cocos_mcp_list` | 按 `keyword` 搜索 105 个工具的名字与描述，返回精简列表（名字 + 截断描述）。不带 keyword 只回分组计数。 |
+| `cocos_mcp_call` | 按名字调用任意 MCP 工具（通用逃生舱）。 |
+| `cocos_mcp_status` | 查看/启动/停止/重启 per-project 的 MCP 常驻进程（daemon），并回显日志尾巴。 |
+
+**第三层（MCP Resources 桥接）没有实现。**
+
+设计文档 §8.3 把工具分层写成三层，第三层是「把 cocos-cli MCP server 的 resources
+（`capabilities.resources === true`）桥接成 DSH 的附件/引用，让用户能直接在对话里引用
+`db://assets/Main.scene`」。**这一层当前是缺的**，插件只实现了第一层（8 个核心工具）
+与第二层（`cocos_mcp_list` / `cocos_mcp_call`）。
+
+现状与替代路径：
+
+| 项 | 现状 |
+| --- | --- |
+| 发现工具 | 走 MCP 的 **`tools/list`**（`cocos_mcp_list` 按关键词搜索、`cocos_mcp_call` 按名字调用） |
+| 发现资源 | **没有** `resources/list` 桥接，也没有把资源变成对话引用的通道 |
+| 想读场景/资产内容 | 用 `cocos_scene_query` 或 `cocos_mcp_call` 调对应的工具（工具能覆盖的场景远多于资源） |
+
+也就是说：**不要指望在对话里 @ 一个 `db://` 资产**。若后续确实需要，补法是在
+`src/daemon/client.ts` 加 `resources/list` + `resources/read`，再用
+`ctx.systemPrompt` 或附件通道暴露——但那不在本轮范围内，当前不承诺。
+
+`cocos_ping` 探活。
+
+设计见 [`docs/superpowers/specs/2026-11-17-cocos4-dsh-plugin-design.md`](../docs/superpowers/specs/2026-11-17-cocos4-dsh-plugin-design.md)。
+
+### 一句话链路
+
+```
+cocos_create  →  cocos_build  →  cocos_preview
+（建项目+初始场景）  （异步，web-mobile）  （http://127.0.0.1:<port>/）
+```
+
+`cocos_create` 成功即成为 session 默认项目，所以后两步都不用再传 `project`。
+
+### 系统提示（模型引导）
+
+工具描述只在该工具被调用时才进入上下文，所以「先 doctor 再 create、建完场景才能 build」
+这类**跨工具的纪律**必须在会话开始时就告诉模型。`src/prompt.ts` 通过
+`ctx.systemPrompt.section()` 注入一个 section：
+
+| 项 | 值 |
+| --- | --- |
+| section name | `dsh-cocos-workbench:cocos` |
+| order | `120`（dsh-system-prompt 的 tool-guidance 区间 100-199，排在 persona `0` 与 harness identity `-100` 之后） |
+| 行数 | 27 行（`MAX_PROMPT_LINES = 30`，`verify:prompt` 会断言不超） |
+
+内容只有四块，**不含任何 MCP 工具清单**：
+
+1. **当前项目与引擎** —— `Project: <path or "not probed yet — call cocos_doctor">`、
+   `Engine: v<version> (sdk <revision>) at <path>`。
+2. **五步流水线** —— `cocos_doctor` → `cocos_create` → 三个场景工具 → `cocos_build` → `cocos_preview`。
+3. **三条陷阱** —— 空项目构建报 `startScene("")`（exit 34）；系统 Node 的 ABI 141 与 Cocos 原生模块的
+   ABI 137 冲突（**不要**设 `nodePath`、不要用全局 `cocos`）；中文与空格路径只走工具参数。
+4. **失败模式摘要** —— 见下节 8 条，每条一行 `症状 → 修复`。
+5. 末尾一句指向 `cocos_mcp_list` / `cocos_mcp_call`，并明确「~105 tools NOT registered here」。
+
+`text` 用的是**函数而不是字符串**：`section()` 的 provider 在每次 assembly 时求值，
+所以第一次 `cocos_doctor` 之后，同一会话里的提示会自动从
+`not probed yet — call cocos_doctor` 变成真实的引擎版本与路径（实测
+`E:\A08_AIGC\game\OpenCocos\engine-src v4.0.0-beta.2`），而**不需要重装插件**。
+读取的是 `peekEnvironment()`（缓存快照），所以不会因为装配提示而触发一次探测。
+
+`inject` 因此是 `['tools', 'systemPrompt']`——两者都在 apply 之前必须就绪，
+`systemPrompt` 不能等到第一次用时再惰性取。
+
+### 失败模式与修复（`FAILURE_PLAYBOOK`）
+
+`src/prompt.ts` 的 `FAILURE_PLAYBOOK` 把设计文档 §9 的八种失败模式写成结构化数据
+（`id` / `symptom` / `cause` / `fix` / `automatic`），一处定义、三处使用：
+
+- 渲染进系统提示（每条一行 `症状 → 修复`）；
+- `failureHint(text)` 在**工具失败时**把对应修复命令追加到结果末尾
+  （`cocos_build` 的 failed 分支用 `errorLine + reason`、`cocos_mcp_call` 与
+  `cocos_mcp_status` 用错误文案匹配），模型不必回头再读提示；
+- `explainFailure(text)` 供测试与将来的诊断工具按 id 取整行。
+
+| id | 症状 | 谁负责兜住 |
+| --- | --- | --- |
+| `system-node` | `NODE_MODULE_VERSION 137 vs 141` | 探测层直接拒绝 ABI 不匹配的 Node，`cocos_doctor` 报错并要求移除 `nodePath` |
+| `engine-uncompiled` | `requiredFiles` 缺 `bin/*.js` 或 `.declarations/` | `cocos_doctor` 同时给出两条命令：CLI 根 `npm run compiler:engine`、引擎根 `npm run build:declaration` |
+| `toolchain-missing` | `static/tools` 不完整 / 构建末期找不到可执行文件 | `cocos_doctor` 点名缺失工具并建议 `npm run setup:cli`（它内含 `download-tools`） |
+| `empty-project` | `Build parameter startScene("") validation failed`（exit 34） | `cocos_create` 建骨架时顺手建启动场景；`cocos_build` 的失败文案会提示补 `cocos_scene_create` |
+| `port-conflict` | `EADDRINUSE` 或握手超时 | 拉起前先挑空闲端口（9527 → 随机 10000-60000），`cocos_mcp_status` 回报实际端口 |
+| `daemon-crash` | `cocos_mcp_call` 传输错误 / 握手超时 | 每个失败预算自动重启 1 次；用尽后构建降级到冷路径，`cocos_mcp_status { restart: true }` 可手动重置 |
+| `build-timeout` | 任务以 `build.timeout` 结束 | 10 分钟上限，到点杀进程树并**保留 `logPath`**，提示读日志再重试 |
+| `path-encoding` | 明明存在的路径报 `ENOENT` / `spawn EINVAL` | 所有 spawn 一律 argv 数组、不经 shell；这条**故意没有自动匹配**——`ENOENT` 无法与真的缺文件区分 |
+
+`verify:prompt` 断言这 8 条 id 齐全、四字段非空、8 条 `fix` 都出现在渲染文本里，
+并且三条有代表性的错误串（ABI、`startScene`、`EADDRINUSE`）能被 `explainFailure` 命中，
+而无关错误串必须返回 `undefined`（不硬套最像的那条）。
+
+### 会话级开关（`/cocos`）
+
+11 个工具的 schema 约 8–9 KB/步（`cocos_doctor` 一个就约 900 字符），27 行系统提示也只在
+真做 Cocos 任务的会话里有意义。所以插件提供一个**按会话**的开关：不需要时不注册、不改
+profile、不换 agent preset——只在**那个会话的 scope** 上叠一层 restriction。
+
+| 子命令 | 效果 | 输出 |
+| --- | --- | --- |
+| `/cocos` 或 `/cocos status` | 只读，不改状态 | `cocos tools: visible in this session (11 tools). Config default: visible.` |
+| `/cocos off`（同 `hide` / `hidden` / `disable`） | 本会话隐藏 | `... hidden in this session (11 tools). They leave the tool list from the next step; /cocos on brings them back.` |
+| `/cocos off --stop`（同 `-s` / `stop` / `--kill` / `kill`） | 本会话隐藏 **+ 杀掉引擎进程** | 上面那句 + `Stopped 1 MCP daemon(s) and 0 preview server(s); …` |
+| `/cocos --stop`（不带子命令） | **只**杀进程，不改可见性 | `Stopped 1 MCP daemon(s) and 0 preview server(s); …` |
+| `/cocos on`（同 `show` / `visible` / `enable`） | 本会话恢复 | `... visible in this session (11 tools). They are in the tool list from the next step.` |
+| `/cocos reset`（同 `default` / `auto`） | 丢掉本会话的选择，回到 `config.hidden` | `... visible again — back to the config default (visible).` |
+| 其它 | 不静默忽略 | `Unknown subcommand "x". Usage: /cocos [status \| on \| off [--stop] \| reset]` |
+
+#### `--stop`：显式回收引擎进程，没有空闲超时
+
+用户的要求是「不要在后台持续运行，只有 on 才运行」。实现方式是**只给显式指令**：
+插件里**没有任何空闲计时器**，引擎进程的死法只有四种——插件卸载 / DSH 退出、
+`cocos_mcp_status { action: "stop" }`、`cocos_preview { action: "stop" }`、以及
+`/cocos off --stop`。
+
+**什么都不做的时机**（这也是 `hidden: true` 的实际作用）：插件加载、DSH 重启、
+`cocos_ping`、`cocos_doctor`、`cocos_create` 都**不**拉起引擎进程——`cocos_create`
+走 CLI 子进程用完即退，`cocos_doctor` 的报告里明写 `Runtime interfaces: not tested
+(engine is not loaded)`。会拉起的只有 `cocos_scene_*`、`cocos_mcp_*`，以及走 MCP 传输
+的 `cocos_build`。所以隐藏态下模型根本调不到这些工具，也就拉不起来。
+
+**`--stop` 停什么、不停什么：**
+
+| 目标 | `--stop` 的行为 |
+| --- | --- |
+| MCP daemon（`cocos start-mcp-server`，含 scene worker 子进程） | **杀进程树**（Windows 上 `taskkill /T /F`） |
+| 预览 HTTP 服务（7456 端口，进程内） | **关闭** |
+| **正在跑的构建** | **拒绝整个回收**，并在回复里列出 task id |
+
+拒绝的理由：构建持有子进程和一份写了一半的输出目录，中途杀掉会留下用户没要求的坏状态。
+命令会照常把工具隐藏掉，但会明说 `Engine processes were kept: build task build-xxx is
+still running.` 等构建结束再敲一次即可。
+
+**一个容易踩的差异**：`reclaimEngines()` 走的是 `McpService.stopAll()`，**不是** `dispose()`。
+`dispose()` 会把服务标记为已销毁（`#disposed`），之后所有调用都抛
+`the plugin was unloaded`；`stopAll()` 只丢进程，下一次需要引擎的调用会**按需重新拉起**。
+`verify:reclaim` 就是按这个顺序断言的：真起一个 daemon → `/cocos off` 之后它还在 →
+`/cocos off --stop` 之后它没了 → 再调一次工具它又回来了（15 条断言）。
+
+代价要提前知道：杀掉之后第一次调用要等 **20–30 秒冷启动**。所以隐藏工具（便宜、随时切）
+和杀进程（贵、要等）被分成两个动作，`off` 默认只做前者。
+
+**隐藏的是什么。** 两样一起走：11 个 `cocos_*` 工具的 schema 从工具表里消失，
+`dsh-cocos-workbench:cocos` 那段 27 行系统提示同时变成空串（`registerSystemPrompt` 的 `text`
+是 provider，按 `assembleCtx.scope` 决定返回正文还是空串——section 本身无条件注册）。
+**从下一步生效**：当前这一步模型看到的工具表，是进入这一步时就算好的。
+
+**工具始终是全量注册的。** 开关不改注册，只在会话 scope 上
+`ctx.tools.restrict({ deny: [...11 个名字] })`。三个直接后果：
+
+- **全局视图永远是 11 个。** 不带 scope 的 `ctx.tools.schemas()` 看不到任何遮挡——
+  `verify:gating` 专门断言了这一点（隐藏态下全局仍是 11 个）。
+- **关掉再打开是撤销一层 restriction**，不是重新注册。工具对象身份、`execute` 路径、
+  别的插件对它们的引用都不变。
+- **插件本身没被禁用。** daemon 的生命周期不受影响，只是这个会话调不到那些工具而已。
+
+**默认值。** `config.hidden: true` 让**每个新会话**默认隐藏，直到该会话自己 `/cocos on`：
+
+```yaml
+- id: cocos4
+  name: dsh-cocos-workbench
+  config:
+    enabled: true
+    hidden: true
+    cliPath: <workspace>/cocos-cli-main
+    enginePath: <workspace>/engine-src
+```
+
+`hidden` 与 `enabled` 是两件事：`enabled: false` **一个工具都不注册**（整个插件静默，
+连 `cocos_ping` 都没有）；`hidden: true` **全部注册、按会话遮挡**。默认 `hidden: false`，
+也就是**不写这一行时行为和以前完全一样**。
+
+#### 为什么每个 agent 都要自己的 mask（scope 拓扑真相）
+
+设计文档 §7.2.1 假设「父 agent 的 mask 会通过作用域链继承到子 agent」。**这个假设是错的**，
+t27 实测推翻：
+
+- `@deepseek-ai/dsh-agent-presets` 的 `mount()` 与 `composeFrom()` 都执行
+  `bindScopeParent(agentKey, standing.key)`——父 agent 与子 agent 的 scope 都挂在
+  **preset 的 standing composition** 下，互为**兄弟**，不是父子。
+- 实测（父 scope 上加 `restrict({ deny: ['probe_tool'] })`）：
+  `parent chain: ['parent','standing']`、`child chain: ['child','standing']`、
+  `child chain contains parent agent? false`；结果 **父看不到、子仍看得到**。
+
+所以实现不是「给父加 mask 让子继承」，而是：
+
+- **每个 agent（含子 agent）各自在自己的 scope 上加 mask**；
+- 子 agent 的**决策**仍从 session lineage 推导：沿 `session.header.parentSession` 上溯到
+  第一个 `origin !== 'subagent'` 的会话，用那个会话的 ledger 值；找不到就回落 `config.hidden`；
+- 父会话翻开关时走 `reapply()` **全量重算**，所以子 agent 在同一次调用里跟着变，
+  不会出现「工具表变了但命令输出还没变」的中间态。
+
+**用户要的行为没有打折**：父开 → 子可见、父关 → 子不可见、先 spawn 子再关父 → 子下一步
+即不可见、子会话里 `/cocos on` **不能**绕过父的 `off`（只记录自己的选择，状态输出会说
+`inherited from the parent session … The parent decides`）。`verify:gating` 对这四种时序
+都有断言。
+
+判断「是不是子 agent」只看 `session.header.origin === 'subagent'`，**不看 `parentSession`**：
+fork / resume 出来的人类会话同样带 `parentSession`，但它们必须跟自己的开关走。
+
+### 环境探测顺序（`src/env/`）
+
+`cocos_doctor` 与 daemon 启动共用同一个探测层。顺序与 cocos-cli 自身一致，并且
+**候选链里没有任何写死的本机路径**（设计文档 §5 anti-goal 2）：每个候选要么由使用者
+显式指定（插件配置或环境变量），要么从插件自己的安装位置推导出来。
+
+| 目标 | 顺序 |
+| --- | --- |
+| **Node** | ①插件配置 `nodePath` ②`DSH_NODE_EXECUTABLE` ③`DSH_INSTALL_DIR` ④`DSH_RUNTIME_DIR` ⑤宿主可执行文件所在前缀 ⑥环境变量前缀（`DSH_RUNTIME_DIR` / `DSH_INSTALL_ROOT` / `COCOS_DSH_PREFIX`）与用户级约定（`%LOCALAPPDATA%\Programs\DSH`、`%ProgramFiles%\DSH`）。每个候选都拼 `resources/runtime/primary-runtime/dependencies/node/bin/node.exe` 并**实测** `process.version\|process.versions.modules`。 |
+| **CLI** | ①插件配置 `cliPath` ②`COCOS_CLI_PATH` / `COCOS_CLI_HOME` ③从插件位置向上逐级找同级 `cocos-cli-main`（`<plugin>/../`、`<plugin>/../../` … 共 4 级）④`COCOS_DEV_WORKSPACE/cocos-cli-main` ⑤用户级约定（`%USERPROFILE%\cocos-cli`、`$HOME/cocos-cli`、`%LOCALAPPDATA%\cocos-cli`）。接受条件 = 目录存在且 `dist/cli.js` 是文件。 |
+| **Engine** | ①插件配置 `enginePath` ②`COCOS_ENGINE_PATH` ③项目 `settings/cocos.config.json` 的 `engineSdk.path` ④`<cliPath>/config.local.json` 的 `enginePath` ⑤`<cliPath>/packages/engine` ⑥推导位置（`<cliPath>/../engine-src`、`COCOS_DEV_WORKSPACE/engine-src`）。接受条件 = 目录 + `package.json.version` 是字符串。 |
+
+**可覆盖的环境变量**（都在插件配置之后、推导之前生效；它们在探测缓存键里，所以宿主进程里
+值变了下次探测就会重算，不需要重载插件。注意读的是**宿主进程自己的**环境，在别的 shell 里
+`export` 不会影响已经在跑的 DSH——那条路要么重启宿主，要么改用插件配置）：
+
+| 变量 | 作用 |
+| --- | --- |
+| `COCOS_CLI_PATH` | cocos-cli checkout 根目录（也接受 `<root>/dist/cli.js`）。等价于插件配置的 `cliPath`。 |
+| `COCOS_CLI_HOME` | 同上，历史别名。 |
+| `COCOS_ENGINE_PATH` | Engine SDK 根目录。等价于插件配置的 `enginePath`。 |
+| `COCOS_DEV_WORKSPACE` | 开发工作区根目录：从它推导 `cocos-cli-main/` 与 `engine-src/`。**这是唯一一处「本机已知位置」的替代品**——想固定到某个工作区就用它，而不是改源码。 |
+| `DSH_INSTALL_ROOT` / `COCOS_DSH_PREFIX` | DSH 安装根目录，用于定位内置 Node 24。一般不需要：`DSH_NODE_EXECUTABLE` / `DSH_INSTALL_DIR` 已经能推导出来。 |
+
+**绝不静默回退到系统 Node。** ABI 基准取自 DSH 内置二进制的**实测**值（当前 137），
+不是 `process.versions.modules`——因为宿主可能是别的 Node 在跑插件。配置里显式指定
+`nodePath` 而 ABI 不匹配时进 `errors`（硬失败），探测到的候选不匹配只进 `warnings`。
+
+探测结果**进程内缓存**；`cocos_doctor` 传 `refresh: true` 强制重探（缓存键含
+`projectPath` / `cliPath` / `enginePath` / `nodePath` 与上面每一个环境变量）。
+
+#### 5 级顺序，以及第 3 级在 profile 布局下为什么失效
+
+把上面表格里 CLI / Engine 两行摊平就是探测链的完整顺序：
+
+| 级 | 来源 | 谁在用 |
+| --- | --- | --- |
+| ① | 插件配置 `cliPath` / `enginePath`（profile 的 `cordis.patch.yml` 或 `--patch`） | 使用者显式指定 |
+| ② | 同名环境变量 `COCOS_CLI_PATH` / `COCOS_CLI_HOME` / `COCOS_ENGINE_PATH` | 使用者显式指定 |
+| ③ | 从**插件自己的安装位置**向上 4 级（`MAX_WALK_UP = 4`）找同级 `cocos-cli-main` / `engine-src` | 开发期布局 |
+| ④ | `COCOS_DEV_WORKSPACE` 下的 `cocos-cli-main` / `engine-src` | 想固定工作区但不想写配置 |
+| ⑤ | 用户级约定：`%USERPROFILE%\cocos-cli`、`$HOME/cocos-cli`、`%LOCALAPPDATA%\cocos-cli` | 单机全局安装 |
+
+**第 3 级只在开发期成立。** 它假设插件与 checkout 是同级目录：
+
+```
+<workspace>/dsh-cocos-workbench          ← 插件（开发期，直接跑源码）
+<workspace>/cocos-cli-main      ← 第 3 级向上 1 级就命中
+```
+
+一旦 `dsh plugin add` 把它装进 profile，插件变成 `<profile>/node_modules/dsh-cocos-workbench`，
+向上 4 级只到 `<DSH_HOME>`，**没有任何一级是工作区**，第 3 级必然落空。所以装进 profile
+之后必须补第 ①或②级——见下一节「装进 profile 后必须配置 `cliPath` / `enginePath`」。
+
+## 目录结构
+
+```
+dsh-cocos-workbench/
+├── package.json          # type=module，main/types 指向 lib/，dsh.bundle.patch 声明为 bundle
+├── cordis.patch.yml      # 插件自己的 bundle patch：一行 insert，id=cocos4
+├── tsconfig.json         # tsc 从 src/ 编到 lib/（NodeNext + declaration）
+├── src/index.ts          # 插件入口：name / inject / Config / apply(ctx)
+├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（8 条失败模式）+ failureHint
+├── src/gating/           # 会话级开关（/cocos 命令 + 每个 agent 一层 deny mask）
+│   ├── names.ts          # 11 个工具名的单一真相来源（7 个注册点都从此导入）
+│   ├── types.ts          # GateMode / GateSource / GateDecision / AppliedGate
+│   ├── ledger.ts         # 每个 agent 的选择（WeakMap，key 是 agent 对象不是 session id）
+│   ├── gate.ts           # 四个钩子 + 每 agent 一层 restrict + applying 防重入
+│   └── command.ts        # /cocos status | on | off [--stop] | reset
+├── src/reclaim.ts        # 显式回收引擎进程（daemon 树 + preview 服务），被构建拒绝
+├── src/mcp.ts            # 对外门面：McpService + install/get/mcpCall/mcpListTools 单例
+├── src/env/              # 环境探测层（第零层，cocos_doctor 与 daemon 共用）
+│   ├── resolver.ts       # resolveEnvironment() 编排 + 进程内缓存 + 配置默认值注入
+│   ├── node.ts           # DSH 内置 Node 24 探测 + ABI 实测校验（绝不回退系统 Node）
+│   ├── cli.ts            # cocos-cli 根目录探测 + config.local.json 解析
+│   ├── engine.ts         # Engine SDK 探测 + 兼容性策略 + requiredFiles 检查
+│   ├── toolchain.ts      # static/tools 工具链完整性（essential / manifest.json）
+│   ├── doctor.ts         # 调 `node24 dist/cli.js doctor --json` 并解析报告
+│   ├── fixes.ts          # 半装状态 → 带 cwd 的修复命令
+│   ├── process.ts        # 子进程封装：spawn 数组传参、超时、abort、输出截断
+│   ├── fs-util.ts        # BOM 安全的 JSON 读取等
+│   └── types.ts          # EnvironmentSnapshot / Attempt / FixSuggestion 等
+├── src/tools/doctor-tools.ts # 第零层：cocos_doctor
+├── src/tools/create-tools.ts # 第一层 a：cocos_create（建项目 + 初始场景）
+├── src/tools/scene-tools.ts # 第一层：cocos_scene_create / cocos_scene_node / cocos_scene_query
+├── src/tools/build-tools.ts # 第一层 b：cocos_build（异步）
+├── src/tools/preview-tools.ts # 第一层 c：cocos_preview（本地静态预览）
+├── src/tools/mcp-tools.ts   # 第二层：cocos_mcp_status / cocos_mcp_list / cocos_mcp_call
+├── src/create/           # 建项目域（cocos_create 的全部实现）
+│   ├── creator.ts        # 编排：环境 → scaffold → 场景 → session 默认项目
+│   ├── scaffold.ts       # `cocos create`（--engine-path 必须放在子命令之前）
+│   ├── scene.ts          # MCP scene-create + 磁盘校验 + 幂等复用
+│   └── types.ts          # CreateRequest / CreateOutcome / ScaffoldResult / SceneResult
+├── src/preview/          # 预览域（cocos_preview 的全部实现）
+│   ├── manager.ts        # per-(项目,平台) 服务器注册表 + 产物存在性校验 + 卸载清理
+│   ├── server.ts         # 只读静态服务器：MIME、Range、目录 301、路径逃逸防护
+│   ├── mime.ts           # 扩展名 → Content-Type（.js / .wasm / .json / .ttf ...）
+│   └── types.ts          # PreviewStatus / PreviewRequest / PreviewState
+├── src/build/            # 构建域（cocos_build 的全部实现）
+│   ├── manager.ts        # 异步任务注册表：start/status/cancel、单项目串行、完成时推送通知
+│   ├── transport-mcp.ts  # 首选路径：daemon 的 builder-build
+│   ├── transport-cli.ts  # 降级路径：node24 <cli> build（临时 build-config.json 传 options）
+│   ├── outcome.ts        # 双码归一化：信封 code(200/500) vs builder code(0/32/34/36/37/38/50)
+│   ├── log.ts            # builder 日志解析：挖出真因行、进度、日志目录定位
+│   ├── fs.ts             # 目录体积递归测量、字节/时长格式化、project:// 地址解析
+│   ├── logger.ts         # 构建层日志 shim（由 apply 注入 ctx.logger）
+│   └── types.ts          # BuildTask / BuildRequest / NoticeSink
+├── src/daemon/
+│   ├── manager.ts        # CocosDaemon 状态机 + DaemonRegistry（per-project 复用）
+│   ├── client.ts         # 最小 JSON-RPC 2.0 客户端（POST /mcp，SSE 兼容）
+│   ├── port.ts           # 端口探测（9527 被占则随机 10000-60000）
+│   ├── process-tree.ts   # taskkill /T /F 杀进程树（Windows 必须，否则 scene worker 残留）
+│   ├── resolve.ts        # 同步版 Node + cli.js 存在性检查（复用 env/node + env/cli 的候选）
+│   ├── errors.ts         # DaemonError / McpRpcError / McpTransportError
+│   └── types.ts          # DaemonState / DaemonStatus / McpToolInfo / McpToolOutcome
+├── src/workbench/        # Web 工作台宿主侧（12 条 HTTP 路由，见「工作台」一节）
+│   ├── types.ts          # WorkbenchResult 信封 + WB_CODES（18 个码）+ WORKBENCH_PLATFORMS
+│   ├── routes.ts         # 路由基座：defineRoute / envelope / loopback 门 / 405 / statusFor 全量表
+│   ├── routes-run.ts     # POST /run、/build、/preview、/preview/stop + GET /build/status、/build/log
+│   ├── routes-project.ts # GET /projects?sid=、POST /project（项目选择器，只写会话内存）
+│   ├── project-scan.ts   # 工作区扫描：creator.version 判定 / 排除目录 / 深度 3 / 上限 50 / 5 s
+│   ├── routes-settings.ts # GET|POST /settings（单次注册、handler 内按 method 分发）
+│   ├── routes-assets.ts  # GET /assets、/assets/raw（只读，禁重命名/删除/导入）
+│   ├── settings.ts       # project.json 读写：深合并 / 备份 / 原子写 / 回滚 / 分辨率校验
+│   ├── run.ts            # 编排域：构建 + 预览 + 日志窗口（run.* 码答 200）
+│   └── assets.ts         # 资源树扫描（uuid / importer / imported / size）
+├── src/client.js         # 客户端 bundle 源码（构建后成 lib/client.js，由宿主按 dsh.client 加载）
+├── lib/                  # 构建产物（tsc 输出，已 gitignore）
+└── scripts/
+    ├── verify-load.mjs   # 验证 1：手搭 Cordis 上下文，验证 apply + 注册 + 派发 + 卸载
+    ├── verify-prompt.mjs # 验证 1b：系统提示 section（行数 / 内容 / 8 条失败模式 / 卸载）
+    ├── verify-gating.mjs # 验证 1c：会话级开关（restrict 遮挡 / 命令 / 父子继承 / 提示同步 / 卸载）
+    ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 7 个场景（健康 / 半装 / 系统 Node / 缓存）
+    ├── verify-create.mjs # 验证 3：cocos_create 的 6 组场景（真建项目 + 真构建 / 重复调用 / skipScene / 坏工具链 / 本地校验 / daemon 起不来）
+    ├── verify-dsh-boot.mjs # 验证 4：真实 DSH Loader 级 boot，验证整棵插件树能激活
+    ├── verify-daemon.mjs # 验证 5：真实拉起 MCP server，跑状态机 / 工具分层 / 场景工具全生命周期 / 清理
+    ├── verify-build.mjs  # 验证 6：真实构建（成功 / 空项目失败 / 冷路径降级 / 卸载清理）
+    ├── verify-preview.mjs # 验证 7：真实伺服（MIME / Range / 301 / 穿越防护 / 根归一化 / 端口 / 卸载）
+    ├── verify-acceptance.mjs # 验证 8：设计文档 §10 的七条端到端验收（真建项目 / 真构建 / 真预览 / 真 CDP / 残留进程）
+    ├── verify-workbench.mjs  # 验证 9：工作台路由基座（信封 / loopback / 405 / statusFor 全量表 / 只注册一次）
+    ├── verify-wb-settings.mjs # 验证 10：参数页宿主侧（备份 / 原子写 / 回滚 / 分辨率校验 / 深合并）
+    ├── verify-wb-assets.mjs  # 验证 11：资源页（树结构 / uuid / 逃逸防护 / 大小上限）
+    ├── verify-wb-run.mjs     # 验证 12：运行页编排（构建 → 预览 → 日志窗口 → 停止）
+    ├── verify-project-picker.mjs # 验证 13：项目选择器（扫描 / 错误码 / HTTP / 客户端静态 / 真机 GUI 可选）
+    └── acceptance-dsh-child.mjs # 验证 8 的辅助进程：起一棵真实 DSH 树，graceful 或 hold 模式退出
+```
+
+## 构建
+
+```bash
+npm install          # 只装 typescript 与 @types/node
+npm run build        # tsc -p tsconfig.json → lib/
+npm run typecheck    # 只做类型检查，不产出
+npm run watch        # 开发期增量编译
+```
+
+`lib/` 不进版本库，所以**安装前必须先 `npm run build`**。
+
+`package.json` 里虽然有 `prepack: npm run build`，但实测 `file:` 安装**不会**触发它：
+删掉 `lib/` 后直接 `dsh plugin add file:...`，安装照样成功，装完源目录和 profile 里都没有 `lib/`，
+DSH 启动时会因为找不到入口模块而加载失败。
+
+## 验证
+
+**先看这条**：验证脚本里出现的 `E:/A08_AIGC/game/OpenCocos/...` 是**作者开发机的目录布局**，
+作为 fallback 留在代码里。换一台机器跑，用下面这些环境变量覆盖即可，不用改源码：
+
+| 环境变量 | 覆盖什么 | 用在哪 |
+| --- | --- | --- |
+| `COCOS_ENGINE_ROOT` | 引擎 checkout 根 | `verify:acceptance` / `verify:create` / `verify:doctor` |
+| `COCOS_TEST_PROJECTS` | 测试项目父目录 | `verify:acceptance` |
+| `COCOS_TEST_PROJECT` | 单个测试项目（`verify-doctor` 的集成夹具） | `verify:doctor` |
+| `COCOS_CLI_ROOT` | cocos-cli checkout 根 | `verify:doctor` |
+| `RECLAIM_PROJECT` | reclaim 验证用的项目 | `verify:reclaim` |
+| `ACCEPTANCE_PROJECT` | 验收用的新建项目路径 | `verify:acceptance` |
+| `RIGHT_TAB_PROJECT` | 右侧栏 GUI 验证强制选中的项目 | `verify-right-tab` |
+| `DSH_WEB_LOG` | DSH Web 日志（取 GUI token） | `verify-client-ui` |
+
+```bash
+npm run verify        # build + 上面七条 + verify:workbench + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
+# 同一台机器上若有 GUI 宿主常驻的 Cocos daemon，务必用隔离项目跑 verify:all，避免机器级进程过滤假红：
+RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # 上面十条里的前七条 + verify:daemon + verify:build + verify:preview + verify:reclaim（真拉 MCP server、真构建、真伺服、真杀进程）
+npm run verify:load   # 只跑 Cordis 上下文级验证
+npm run verify:prompt # 只跑系统提示 / 失败模式验证
+npm run verify:gating # 只跑会话级开关验证（restrict 遮挡 / 命令 / 父子继承）
+npm run verify:doctor # 只跑 cocos_doctor 场景验证
+npm run verify:create # 只跑 cocos_create 验证（真建项目 + 真构建，约 1 分钟）
+npm run verify:dsh    # 只跑真实 DSH boot 验证
+npm run verify:workbench # 只跑工作台路由基座验证（信封 / loopback / 405 / 状态码全量表）
+npm run verify:project-picker # 只跑项目选择器验证（扫描 / 错误码 / HTTP / 客户端静态；真机 GUI 需额外参数）
+npm run verify:wb-settings # 只跑参数页宿主侧验证（备份 / 原子写 / 回滚 / 分辨率校验）
+npm run verify:wb-assets # 只跑资源页验证（树 / uuid / 逃逸防护）
+npm run verify:wb-run # 只跑运行页编排验证（构建 → 预览 → 日志 → 停止）
+npm run verify:daemon # 只跑 daemon / MCP 客户端端到端验证
+npm run verify:build  # 只跑 cocos_build 验证（真构建，3-5 分钟）
+npm run verify:preview # 只跑 cocos_preview 验证（真起服务器，几秒）
+npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（真建项目、真构建、真预览、真 CDP，约 5.5 分钟）
+```
+
+> **`verify` 与 `verify:all` 的分工**：`verify` 是「改完代码要跑的」——含五条工作台脚本
+> （快，几秒到几十秒），不含真拉引擎的那几条。`verify:all` 是「发布前要跑的」——含 daemon /
+> build / preview / reclaim 四条重活，但**故意不含**工作台五条（它们已经在 `verify` 里跑过）。
+> 两者都天然串行。
+
+> `verify:project-picker` 的组 6（真机 GUI，6.0–6.11）是 **opt-in** 的：不传
+> `--gui-port` / `--gui-token` 时打印一行 `SKIP` 并按「不计入通过」处理，绝不伪造通过。
+> 要跑真机断言，先在工作区根另起一个 Host（`dsh web` 即 web profile），再把它的端口与 token 传进去
+> （见「项目选择器」一节）：不传参数时是 145/145 + 1 SKIP，传齐后是 158/158 全绿
+> （145 条静态 + 13 条真机，即 6.0–6.11 与守卫 6.3a）。**起 Host 时 `cd` 必须是工作区根**：`defaultDirectory`
+> 取进程工作目录，在插件目录里起会扫 `dsh-cocos-workbench/` 自己（那里没有 Cocos 项目），
+> 6.5 就会红——这不是功能问题，是跑法不对。
+
+> ### ⚠️ 必须串行执行，脚本之间不能并行
+>
+> **这些脚本一次只能跑一个。** 同时开两个 shell 跑 `verify:xxx` 会互相抢资源，
+> 出现大面积假红（实测并行跑 `verify:daemon` 时挂出 **54/70 假失败**并卡住不退出，
+> 串行重跑即 70/70 全绿）。两个具体冲突点：
+>
+> 1. **MCP daemon 的首选端口 9527**（`src/daemon/port.ts` 的 `DEFAULT_MCP_PORT`）。
+>    两个脚本各自起 `start-mcp-server` 时会争这个端口；虽然插件有「被占就换随机端口」的
+>    兜底，但两个 daemon 同时抢会让握手与健康检查互相干扰。
+> 2. **scene worker 的 inspector 端口从 9230 起**（`cocos-cli-main/src/core/scene/main-process/scene-worker.ts:81`
+>    的 `getAvailablePort(9230)`，再以 `execArgv: ["--inspect=" + inspectPort]` 交给 `fork`）。两个引擎实例
+>    同时初始化场景进程时，第二个会在 9231/9232… 上重试，冷启动变慢甚至超时。
+>
+> 正确用法：**逐个**跑，等上一条退出再跑下一条。
+>
+> ```bash
+> npm run verify:load && npm run verify:prompt && npm run verify:gating \
+>   && npm run verify:doctor && npm run verify:create && npm run verify:dsh \
+>   && npm run verify:daemon && npm run verify:build && npm run verify:preview \
+>   && npm run verify:reclaim
+> ```
+>
+> 或者直接用 `RECLAIM_PROJECT=E:/A08_AIGC/game/OpenCocos/test-projects/Probe29 npm run verify:all`——它本身就是 `&&` 串起来的，天然串行。
+> **不要**用 `&`、`start`、两个终端、或 `npm-run-all --parallel` 之类的方式并发。
+
+### 断言数量（实测，串行跑完的总数）
+
+| 脚本 | 断言数 | 耗时量级 | 说明 |
+| --- | --- | --- | --- |
+| `verify-load.mjs` | 39 | 秒 | Cordis 上下文级：注册 / 派发 / 注销 |
+| `verify-prompt.mjs` | 38 | 秒 | 系统提示 section 与 8 条失败模式 |
+| `verify-gating.mjs` | 71 | 秒 | 会话级开关：restrict 遮挡、`/cocos` 命令、父子继承、提示同步、`off --stop` 参数解析 |
+| `verify-doctor.mjs` | 49 | 秒 | 七种环境下的 `cocos_doctor` |
+| `verify-create.mjs` | 61 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景 |
+| `verify-dsh-boot.mjs` | 17 | 数十秒 | 真实 `boot()` 加载整棵插件树 |
+| `verify-daemon.mjs` | 84 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s） |
+| `verify-build.mjs` | 100 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
+| `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
+| `verify-reclaim.mjs` | 15 | 约 1 分钟 | **真起引擎再真杀掉**：`/cocos off` 不杀、`off --stop` 杀掉、下次调用重新拉起 |
+| `verify-workbench.mjs` | 93 | 秒 | 路由基座：统一信封、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
+| `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
+| `verify-wb-settings.mjs` | 82 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
+| `verify-wb-assets.mjs` | 83 | 秒 | 资源页：树结构、uuid、路径逃逸防护、大小上限 |
+| `verify-wb-run.mjs` | 83 | 数十秒 | 运行页编排：构建 → 预览 → 日志窗口 → 停止；含「12 条路由一条不少」的整表断言 |
+| `verify-live-preview.mjs` | 61 | 约 1 分钟 | 实时链路编排：改资源 → 400 ms 防抖 → 自动重建 → SSE 推送（实测端到端 26.8 s）；2026-11-27 t3 起第 9 组改为**双断言**（真机壳比 + 游戏 stage 比 + 居中），并含 NC1/NC2/NC3 负向对照 |
+| `verify-live-inject.mjs` | 44 | 秒 | 触摸 polyfill 注入：只注入 `/__device/game/`、原始 `/` 不动、幂等、ASCII 安全 |
+| `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
+| `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
+| `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
+| **`verify:all` 合计** | **593** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
+| **`verify` 合计** | **754** | 约 2-3 分钟 | `verify` 链（七条基础 + 五条工作台）的串行总和；不含 daemon/build/preview/reclaim |
+| `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
+
+全部串行跑完（含验收、工作台与实时预览）= 593 + 69 + 479 + 233 = **约 1374 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+`.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
+
+> 注意 `verify:all` 与 `verify` 有 7 条重叠（load / prompt / gating / doctor / create / dsh），
+> 所以「全部跑一遍」不等于两个合计相加；上面 1374 是「`verify:all` 十条 + 验收 + 五条工作台」的去重总和。
+> 五条工作台脚本合计 93 + 145 + 82 + 83 + 83 = **486**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
+> （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1374 + 44 = 1418）。
+
+`verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
+默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
+跑之前用 `ACCEPTANCE_PROJECT=<新目录>` 指到一个干净路径，例如：
+
+```bash
+ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' npm run verify:acceptance
+```
+
+十条脚本都不碰你真实的 `~/.dsh`（`verify:acceptance` 例外：它会起真实 DSH 子进程，
+但用的是 `.qa-artifacts/` 下自己搭的隔离树，仍然不读写你的 profile）：
+
+- `verify-load.mjs` 直接 `new Context()`，手工 `await ctx.plugin(SystemPrompt)` /
+  `await ctx.plugin(ToolRuntime)`，再 `await ctx.plugin(plugin)`。它证明 `apply` 会执行、
+  工具进得了注册表、`execute` 能派发、`dispose` 能干净注销。
+- `verify-prompt.mjs` 走真实的 `ctx.systemPrompt.assemble()` + `renderPrompt()`，38 条断言覆盖：
+  section 名字与 order 落在 100-199、**排在 persona 之后**、渲染文本 ≤30 行（实测 27 行）、
+  五步流水线各自的工具名都在、三条陷阱的关键词都在、**不含**任何 MCP 目录工具名
+  （`scene-create-node-by-type` / `scene-add-component` 必须不出现）、8 条失败模式 id 齐全
+  且 `fix` 都进了文本、`explainFailure` 对 ABI / `startScene` / `EADDRINUSE` 三种错误串
+  命中且对无关串返回 `undefined`、探测前写 `not probed yet` 而 `resolveEnvironment()`
+  之后自动出现引擎版本与路径、`dispose` 后 section 消失但 persona 仍在。
+- `verify-gating.mjs` 装的是**真实** `CommandRuntime`（`@deepseek-ai/dsh-commands`，
+  只在 devDependencies 里），并用 `createScope()` + `bindScopeParent()` 复刻宿主的真实
+  scope 拓扑——父子 agent 挂在同一个 standing scope 下，**互为兄弟**。44 条断言分七组：
+  1. **名字一致** —— `GATEABLE_TOOLS` 与真实注册表双向比对（既不缺也不多）；
+  2. **默认态** —— 11 个全可见，全局视图也是 11 个；
+  3. **关/开** —— `off` 后本会话 0 个、全局仍 11 个；`on` 后 11 个回来且 `cocos_ping`
+     真的能 `execute`；5 轮开关不留孤儿 mask（叠 5 层 `off` 被一次 `on` 全清）；
+  4. **隔离** —— 两个会话互不影响；`reset` 回到 `config.hidden`；
+  5. **不破坏 turn** —— `agent/pre-step` 在可见与隐藏两种会话里都返回 `kind === 'enter'`；
+  6. **父子继承** —— 父开 + 子 spawn → 子 11 个；父关 + 子 spawn → 子 0 个；先 spawn 再关父 →
+     子立即 0 个、再开又回 11 个；**子 scope 不是父 scope 的子节点**；子内 `/cocos on` 不能
+     绕过父的 `off` 且状态文案含 `inherited`；fork 出来的人类会话（有 `parentSession`
+     但 `origin` 不是 `subagent`）不继承；
+  7. **提示同步** —— 可见时渲染出正文，隐藏时是空串，无 scope 的装配不受影响；
+     `dispose` 后 section 与全部 mask 一起消失。
+- `verify-doctor.mjs` 覆盖 `cocos_doctor` 的七种环境：
+  1. **healthy** —— 本机真实环境，要求 `nodeAbi` 与内置 Node 实测值一致、引擎必需文件齐全；
+  2. **machine-only** —— 不传 `project`，只报机器级状态；
+  3. **system-node** —— 故意把 `nodePath` 指到宿主（系统 Node v25，ABI 141），
+     必须 `ok:false` 且错误文案含 `NODE_MODULE_VERSION`、修复建议要求移除 `nodePath`；
+  4. **half-engine** —— 临时目录只写一个 `package.json`（有版本、无 `bin/`），
+     必须同时给出 `compiler:engine`（cwd = CLI 根）和 `build:declaration`（cwd = 引擎根）
+     **两条不同 cwd 的命令**——它们分属两个仓库，混着写等于让人白跑；
+  5. **half-cli** —— 假 `dist/cli.js` 直接 `exit 1`，必须降级为 warning 而不是崩，
+     并给出 `setup:cli` / `download-tools`；
+  6. **missing-project** —— 不存在的项目路径，错误里必须回显 `ENOENT`；
+  7. **cache** —— 同一上下文连调三次，依次 `fresh` → `cached` → `refresh` 后 `fresh`。
+- `verify-create.mjs` 是**唯一从零建项目**的验证，全部在 `%TEMP%` 下的临时目录里做，
+  跑完即删。六组场景：
+  1. **fresh** —— 新建一个 2d 项目，断言 `ok`/`buildable`/`created`、`sceneUrl`、
+     场景 UUID 与 `.meta` 文件一致、`.scene` 真的在盘、`package.json.type === '2d'`、
+     项目成为 session 默认、用的是内置 Node 24、引擎 override 传给了 CLI；然后**真的跑一次
+     `cocos build -p web-mobile`**，要求 `exit 0` 且产出 `build/web-mobile/index.html`
+     ——这是 `buildable: true` 的唯一可信证据；
+  2. **repeat** —— 同一目录再调一次：`created: false`、不覆盖、场景被幂等复用
+     （`.meta` 里的 uuid 不变）、仍 `buildable`，并回两条 warning 说明发生了什么；
+  3. **skipScene** —— 只建骨架：`ok`/`buildable` 都是 `false`、文案里点名
+     `startScene("")` 与 `exit code 34`、`assets/` 里确实没有场景、项目**仍然**是
+     session 默认（所以修的时候不用再传路径）；紧接着一次普通调用必须把它补成可构建；
+  4. **unusable-toolchain** —— 把 `nodePath` 指到系统 Node v25（ABI 141），必须
+     `ok: false` + 结构化失败（不抛错）+ 文案含 ABI 不匹配 + 指向 `cocos_doctor` +
+     **什么都没创建**；
+  5. **validation** —— `Main.scene`、`Main/Level` 这类资产库用不了的名字在**本地**就被拒绝，
+     不 spawn 任何子进程、不建目录；
+  6. **daemon-cannot-start** —— 把 `startupTimeoutMs` 压到 1ms 让 MCP 握手必然失败：骨架照旧
+     落盘，但结果必须是 `ok: false` / `buildable: false`、`reason` 点名 daemon（不是 CLI）、
+     文案给出 `cocos_mcp_status { action: "start" }` 与 `cocos_doctor` 两条下一步，
+     并且项目**仍然**成为 session 默认（重试不用再传路径）。这条守的是「不假装成功」。
+- `verify-dsh-boot.mjs` 走 `@deepseek-ai/dsh-app-boot` 的 `boot()`，用的是**真实的 Loader、
+  真实的 `cordis.patch.yml` 合成、真实的 `dsh-base` bundle**。它在 `.dsh-verify/home` 下
+  临时造一个 `DSH_HOME`（用 junction 把已装插件链进 `profiles/node_modules`），
+  然后把 `process.env.DSH_HOME` 指向它——因为 `dsh-*` 服务都是惰性解析 `$DSH_HOME` 的，
+  这样 credentials、session、settings 全部落在临时目录里。
+  它证明的是**你真正关心的那件事**：这棵插件树在 DSH 里能激活，`cocos_ping` /
+   `cocos_doctor` / `cocos_create` 进得了模型可见的工具表，`cocos_doctor` 在真实 Loader 下
+  派发出去选中的是内置 Node 24（`nodeAbi === '137'`），而 `cocos_create` 能被真实注册表
+  派发（用一次本地校验的调用，不落盘）。
+  它还断言**系统提示真的进了真实装配结果**：`ctx.systemPrompt.assemble()` 里能找到
+  `dsh-cocos-workbench:cocos`（实测 16 个 section）、渲染文本含五步流水线、**不含** MCP 目录工具名，
+  且真实 `cocos_doctor` 跑过之后引擎行已经从 `not probed yet` 变成
+  `Engine: v4.0.0-beta.2 at E:\A08_AIGC\game\OpenCocos\engine-src`。
+  这一条是 `verify:prompt` 给不了的：后者用的是手工搭的上下文。
+
+> `verify-dsh-boot.mjs` 需要能找到已安装的 DSH 插件包。默认读
+> `$DSH_HOME/profiles/node_modules`；如果你的插件装在别处，用
+> `DSH_PROFILES_MODULES=<dir>` 指过去。
+
+`verify-daemon.mjs` 是**唯一会真的启动 Cocos 引擎**的验证：
+
+- 它用真实 `cocos start-mcp-server` 子进程服务 `test-projects/HelloCocos`，因此会花
+  1-2 分钟（冷启动要跑完 engine init + scene worker + WebGL 初始化）。
+- 环境变量：`COCOS_TEST_PROJECT`（默认上面那个测试项目）、
+  `COCOS_STARTUP_TIMEOUT_MS`（默认 180000；插件自身的默认握手预算是 60s）。
+- 它断言的是真实行为：`idle → starting → ready → busy → ready → stopping → idle` 状态迁移、
+  `tools/list` = 105 个工具、`scene-create` 必须带 `{options:{dbURL,baseName,templateType}}`、
+  **缺参数时 zod issue 数组原样透出**、未知工具错误原样透出、
+  `stop()` 后 pid 消失且 `taskkill /T /F` 没留下 `start-mcp-server` 进程树、
+  插件卸载后工具与进程全部清理。
+- 工具分层也被实测覆盖：本任务负责的 6 个分层工具都在注册表里、105 个 MCP 工具**没有**
+  被逐个注册（`ctx.tools.get('scene-create') === undefined`）、
+  `cocos_mcp_list` 不带 keyword 只回分组计数、带 keyword 只回名字与截断描述
+  （`prefab` 命中约 20 个，不超过 30 行）。
+- 分组计数按**实测**校验，不是按任务书抄的：`scene 36, assets 36, reference-image 8,
+  builder 7, particle 6, prefab 5, file 4, system 2, configuration 1` = 105。
+  （任务书写的 prefab 4 相加只有 104；实测 prefab 是 5 个：
+  `apply-prefab-changes` / `create-prefab-from-node` / `is-prefab-instance` /
+  `revert-prefab` / `unpack-prefab`。）动词开头的 prefab 工具靠"中缀匹配"归组，
+  否则会散成 `apply 1, revert 1, unpack 1, create 1, is 1` 五个没信息量的孤儿桶。
+- 场景工具跑完整生命周期（真实引擎、真实编辑器状态）：
+  `cocos_scene_query` 读空场景与打开后的场景 → `scene-open` 打开 `Main.scene` →
+  按路径读节点 → `cocos_scene_node` 建节点 → 读回属性 → 改名并改 position →
+  读回验证 → 删除 → 再读确认 404 → `cocos_scene_create` 建场景并校验返回的
+  `db://assets/...scene` URL → 拒绝不带 `db://` 的 dbURL。
+- 脚本是**幂等**的：`scene-create` 遇到同名文件会返回 `code 500 ... already exists`，
+  所以开跑前先删掉自己上一轮留下的 `VerifyDaemonScene.scene` /
+  `VerifySceneToolScene.scene`（含 `.meta`）。`scene-create` 的断言也检查
+  `code 200` 而不是只看 `isError`——否则 500 会被误判成通过。
+
+`verify-build.mjs` 是**唯一会真的产生产物**的验证（93 项断言，实测 2 分 20 秒）：
+
+- **A 层：纯函数**，用测试项目里**已经存在的真实日志**当输入，不是造假数据。
+  失败日志（`web-mobile-build-1794908121572.log`）必须挖出
+  `Build parameter startScene("") validation failed`，且这一行短于 200 字符、
+  不能是 `❌ Build failed for ...` 这种没有信息的收尾行；成功日志（50 KB）必须
+  **挖不出**任何 errorLine 且进度 ≥90%。同时覆盖双码判定的七种情形
+  （`data.code` 0 / 32 / 34 / 36 / 信封 `code:200,data:null` / 工具级 500 / 裸信封不当结果）
+  与 CLI 的 0 / 超时 / abort / spawn 失败。
+- **B 层：真实项目真构建**。先用假 agent（记录 `followup` / `inject`）把 `cocos_build`
+  打到 `HelloCocos` 上：断言 start 在 5 秒内返回 `{taskId, status:"running"}`、
+  同项目第二次 start 被 `already running` 拒绝、轮询到 `phase === 'success'`、
+  `exitCode === 0`、`dest === 'project://build/web-mobile'`、`sizeBytes` 与直接递归
+  遍历目录的结果**逐字节相等**、`transport === 'mcp'`、日志确实写在 `temp/builder/log` 下；
+  再断言 agent **只**收到一条通知、走的是 `followup`（agent 空闲时唤醒）、
+  文本含 dest/size/duration 且**不超过 8 行**、`source` 是
+  `{kind:'plugin', plugin:'dsh-cocos-workbench'}`。
+- **B2 层：空项目失败构建**。fixture 是 `.dsh-verify/empty-project`（复制 settings、
+  清空 assets、**换一个 uuid**，否则会和测试项目共用 asset-db 缓存）。断言
+  `phase === 'failed'`、`exitCode === 34`、`errorLine` 含 `startScene("") validation failed`、
+  notes 里**没有**降级记录（真失败不降级）、失败通知含真因与日志路径。
+- **C 层：冷路径**。先停掉**每个** daemon（不是只停默认项目那个），确认无残留
+  `start-mcp-server` 进程，再直接调 `runCliBuild`：断言解析到内置 Node 24 与
+  `dist/cli.js`、`exitCode === 34`、日志按我们指定的路径写出且非空、同样能挖出真因。
+- **D 层：卸载清理**。`dispose` 后工具消失、manager 消失、MCP service 消失、
+  无残留进程，且 `requireBuildManager()` 抛 `build.unavailable`。
+
+环境变量：`COCOS_TEST_PROJECT` / `COCOS_STARTUP_TIMEOUT_MS` / `COCOS_BUILD_TIMEOUT_MS` /
+`COCOS_BUILD_WAIT_MS`。
+
+`verify-preview.mjs` 分五层，全部打真实产物（`build/web-mobile`，34 个文件、44 MB）：
+
+- **A 层：纯函数**。`contentTypeFor` 的 20 多个扩展名（`.js` 必须是
+  `text/javascript`、`.wasm` 必须是 `application/wasm`，否则浏览器拒绝实例化）；
+  `parseRange` 的正常区间、后缀区间、越界、反序、非 `bytes=` 前缀。
+- **A2 层：文档根归一化**。用尾斜杠、`/` 与 `\` 混用、含 `..` 段三种写法构造同一个
+  产物目录，每种都必须能伺服 `index.html`（200 且含 `GameCanvas`）、仍拒绝
+  `..%2fpackage.json`（403/404）、且能干净关闭。这三种写法在只归一化候选路径的旧
+  实现下会误判越界（实测混用写法直接 403），所以这层是该缺陷的回归守卫。
+- **B 层：真实伺服**。`index.html` 的 200/字节数/`text/html`、`style.css`、`src/` 下的
+  SystemJS bundle、import-map、`application.js`、**33 MB 引擎 bundle 的 206 与
+  `Content-Range: bytes 0-1023/33626670`**、不可满足区间的 416、嵌套 asset JSON、
+  目录 301（`/assets` → `/assets/`，Location 是**绝对路径**）、HEAD（无 body 但有
+  `Content-Length`）、POST 的 405 + `Allow`、缺文件 404、**11 种路径穿越**（`..`、
+  `%2e%2e`、`%2f`、反斜杠、NUL、盘符、UNC…）全部 403/404 且**没有泄漏
+  `package.json`**、重复 `start` 复用同一 URL、显式端口、`stop` 后端口释放、
+  `status` 计数随请求递增、`stop` 之后还能重新 `start`。
+- **C 层：缺产物**。`windows` 平台与未知平台的拒绝文案必须含真实目录与
+  `cocos_build`、不存在项目的拒绝、越界端口（99999）的拒绝、停一个从未伺服的平台是
+  无害的 no-op。
+- **D 层：卸载**。`dispose` 后工具消失、manager 消失、**端口真的释放**、原 URL
+  不再应答、`requirePreviewManager()` 抛 `preview.unavailable`。
+
+环境变量：`COCOS_TEST_PROJECT` / `COCOS_PREVIEW_PLATFORM`。
+
+`verify-acceptance.mjs` 是**唯一按设计文档 §10 逐条打勾**的验证（69 项断言，实测 5 分 30 秒）。
+它不测内部实现，只测「用户说一句话能不能拿到可运行产物」：
+
+- **§10.1** `cocos_doctor` 在干净环境返回结构化状态并**指出缺什么**：缺项目时必须
+  `ok:false` + `errors` 里点名那个路径 + 至少一条 `fixes`；再把 `nodePath` 指到系统
+  Node（ABI 141）要求 `nodeAbiMatch:false`、文案含 `NODE_MODULE_VERSION`、修复建议是
+  「移除 `nodePath`」。
+- **§10.2** 一句话建 3D 空项目：`cocos_create` 后 `assets/<scene>.scene` 真的落盘（6027 B）、
+  `.meta` 带 uuid、`__type__` 行里 `cc.SceneAsset` / `cc.Scene` / `cc.DirectionalLight` /
+  `cc.Camera` / `cc.SceneGlobals` 齐全。
+- **§10.3** 构建 web-mobile：`build/web-mobile/index.html` 存在且含 `GameCanvas` 与
+  `System.import('./index.js')`（**不是** `application.js`——那是 native 入口），
+  并且**工具报的 `sizeBytes` 与磁盘实测逐字节相等**、`durationMs` 与墙钟差 < 1 s。
+- **§10.4** 预览真能渲染：`GET /` 必须 200 + `text/html`，然后**无头 Edge 走 CDP** 断言
+  `window.cc` 存在、`GameCanvas` 存在、`cc.director.getScene().name` 非空、`ready:true`，
+  并截图。截图不能当判据：3D 空场景背景是纯黑，只能靠 CDP 读运行时状态。
+- **§10.5** 加节点→保存→重建→可见：`scene-open` → `cocos_scene_node` 建 `Cube` →
+  `scene-save`（**不 save 不会落盘**）→ 校验 `.scene` 里出现 `QaCube` → 重新 build →
+  重启预览 → CDP 的节点列表里必须出现 `QaCube`。
+- **§10.6** 故意传错 platform：必须 `status:failed`、`ok:false`、`succeeded:false`、
+  `exitCode:34`、`errorLine` 非空、渲染文案首行读作失败——**不能**「报成功」。
+- **§10.7** 退出后无残留：先在进程内 `fiber.dispose()` 验 daemon 死掉、端口释放、
+  无 cocos 进程；再用 `acceptance-dsh-child.mjs` 起一棵**真实 DSH 树**，分别用
+  graceful（`ctx.fiber.dispose()`）和 `SIGKILL` 两种方式退出，两次都要求
+  `start-mcp-server` 进程数为 0、7456 端口可再次 bind。
+
+环境变量：`ACCEPTANCE_PROJECT`（默认 `test-projects/Acceptance3D`，**已存在会 `exit 2`**，
+因为这条验收必须从零建项目）。产物落在 `.qa-artifacts/acceptance/`：`report.json`
+（每条断言 + 证据）、`run*.log`、`criterion4-preview.png`、`criterion5-preview.png`。
+它需要 Edge（`C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe`）做 CDP 探针。
+
+## Web 工作台（对话右侧栏 `Cocos` tab）
+
+除了 11 个工具，插件还给 DSH Web GUI 装了一个**图形工作台**：打开**对话右侧栏**，在「开始」面板
+点「Cocos 工作台」guide 卡片（立方体图标），就会打开 `Cocos` tab；它不再常驻左上角
+sidebar 列表，**也不在会话标题栏放图标**。它和工具层是两套独立机制——工具给模型用，工作台给人用，同一个项目、
+同一套引擎探测结果。
+
+```
+对话右侧栏「开始」面板  [Cocos 工作台]  ← 点这张 guide 卡片
+        │
+        └─ 右侧栏 Cocos tab
+             └─ 主面板
+           顶栏：项目名 + [▶ 运行] [■ 停止] [打开预览 ↗]
+           标签：参数 | 资源
+           状态条：引擎版本 / 产物大小 / 构建状态
+```
+
+### 三个区各能做什么
+
+| 区 | 能做什么 | 不能做什么 |
+| --- | --- | --- |
+| **运行** | 点 `▶ 运行` 一步完成「构建 → 起预览服务器 → 内嵌 iframe 显示」；构建中显示 `构建中… 已 <n>s`；结束后有 `打开预览 ↗`（新标签页打开）、`重新运行`、`■ 停止`；可展开看构建日志（默认最后 50 行，`?tail=` 最多 500 行） | 不能改构建参数（那是「参数」页的事）；不能取消已在跑的构建（用 `cocos_build { action: "cancel" }`） |
+| **参数** | 改**设计分辨率**（宽/高，320–7680 的整数）、**构建平台**（10 个已知平台 + 任意字符串透传）、**debug 构建**开关；点 `保存` 写入 `settings/v2/packages/project.json`；`恢复默认` 回到 960×640；下方只读区显示引擎 / CLI / Node（含 ABI）/ 上次构建 | 不能改 `__version__`、`script.preserveSymlinks` 等引擎管理的字段——**只写 `general.designResolution` 一个字段** |
+| **资源** | 浏览 `assets/` 树：目录、`.scene` 文件（带 `scene` 标签与 uuid）、图片缩略图；`刷新` 重新扫描 | **只读**：不重命名、不删除、不导入。要做这些用 `cocos_scene_*` 工具或编辑器 |
+
+参数页的写入是**可回滚**的：每次改分辨率都会先备份成
+`project.json.bak-<YYYYMMDD-HHmmss>`（本地时间，同秒多次写自动加 `-2`、`-3`…），
+再写 `.tmp` 后 rename 原子替换；任何一步失败都会从备份恢复并返回
+`settings.write-failed`（带真实错误与备份路径）。**备份文件不会自动清理**，
+出问题时可以手工 `cp` 回去。
+
+### 右侧栏 tab 的入口是按需打开的（设计 §12 定案）
+
+工作台现在是 `sidebarRightTabs` 注册的右侧栏 tab，入口只在**右侧栏的 guide 卡片**
+（「开始」面板里的「Cocos 工作台」），**既不在左上角 sidebar 列表，也不在会话标题栏放图标**。
+guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没有自己的 `openTab` 调用。
+`keepMounted: true` 让同一个会话内切换右侧栏 tab 时保住构建/预览状态；切到新会话则从 `/state`
+重新读项目状态。没有会话时 guide 卡片不渲染。
+
+`/cocos off` **不会**移除这个入口，只会遮挡 11 个工具。这是有意设计，不是 bug。
+
+理由在 `src/client.js` 的注释里：旧的左栏入口由 **entry metadata** 渲染，组件本身
+返回 `null` 只会留下一个空白但**仍可点**的按钮——比不显示更糟。所以工作台注册在
+`sidebarRightTabs`，工具 gating（`src/gating/`）与它互不影响：
+
+| 你做了什么 | 工具对模型 | 右侧栏 guide 卡片 / `Cocos` tab | 工作台能不能用 |
+| --- | --- | --- | --- |
+| `/cocos off` | 全部隐藏 | **仍在**（有会话时） | 能——工作台不经过工具层 |
+| `/cocos off --stop` | 全部隐藏 + 杀引擎进程 | **仍在**（有会话时） | 能，但下次操作要重新冷启动 |
+| `/cocos on`（或 `/cocos reset`） | 恢复 | 仍在 | 能 |
+
+### HTTP 路由（12 条，全部挂在 `/plugins/dsh-cocos-workbench/`）
+
+工作台是**纯 HTTP 客户端**，没有私有 IPC。所有路由都是 `kind: 'exact'`、只监听
+loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打这些路由即可。
+
+| 方法 | 路径 | 作用 | 实现 |
+| --- | --- | --- | --- |
+| `GET` | `/state` | 当前项目、平台、debug、引擎/CLI/Node 版本、上次构建、预览状态、产物大小 | `src/workbench/routes.ts` |
+| `GET` | `/projects` | 会话工作区里的 Cocos 项目候选（`?sid=`；见「项目选择器」一节） | `src/workbench/routes-project.ts` |
+| `POST` | `/project` | 选定项目：写会话内存里的默认项目 + 环境默认 `projectPath`，返回新的 `/state` | `src/workbench/routes-project.ts` |
+| `POST` | `/run` | 一步编排：构建 → 起预览 → 返回预览 URL（`run.` 前缀的错误码答 200，见下） | `src/workbench/routes-run.ts` |
+| `POST` | `/build` | 只起构建，返回 taskId | `src/workbench/routes-run.ts` |
+| `GET` | `/build/status` | 构建任务列表 / 进行中的任务 | `src/workbench/routes-run.ts` |
+| `GET` | `/build/log` | 构建日志尾部（`?tail=` 默认 50、上限 500） | `src/workbench/routes-run.ts` |
+| `POST` | `/preview` | 起预览服务器，返回 `{url, port}` | `src/workbench/routes-run.ts` |
+| `POST` | `/preview/stop` | 停预览服务器，返回 `{stopped: n}` | `src/workbench/routes-run.ts` |
+| `GET` | `/assets` | `assets/` 目录树（`?path=` 相对路径） | `src/workbench/routes-assets.ts` |
+| `GET` | `/assets/raw` | 取单个资源原文件（只读，防逃逸） | `src/workbench/routes-assets.ts` |
+| `GET` / `POST` | `/settings` | 读 / 写 `settings/v2/packages/project.json` | `src/workbench/routes-settings.ts` |
+
+**同一个路径只注册一次。** DSH 的 `webServer.register()` 用 `(kind, path)` 做键，
+重复注册会抛 `webserver: duplicate exact route "..."`——而插件加载期抛的错会被
+`ctx.inject` 的 try/catch 吞掉，结果是**第二条路由静默消失**（表现为 `/settings`
+的 POST 永远 405）。所以 `GET|POST /settings` 是**一次注册、handler 内按
+`methodOf(req)` 分发**。这条约束对所有后续路由都成立。
+
+### 项目选择器（会话级 / 不持久化）
+
+工作台顶栏原来只有「未选择项目」五个字，用户必须先让模型调 `cocos_create`、或自己
+去改 `cordis.patch.yml`，才能让面板动起来。这一节讲补上的第三条路：**在面板里直接选一个
+已经存在的 Cocos 项目**，不需要模型往返，也不需要打字。
+
+#### 两个入口，一次实现
+
+| 入口 | 出现在 | 行为 |
+| --- | --- | --- |
+| 顶栏「选择文件夹…」 | 当前没有项目时（`/state` 的 `project` 为 `null`） | 打开宿主原生目录选择器；选完立刻生效 |
+| 顶栏「切换」→ 同一个面板 | 已经有项目时，项目名右侧 | 展开候选列表 + 同一个「选择文件夹…」按钮；再点变「收起」 |
+
+两个入口挂的是**同一个 `ProjectPicker` 组件**（`src/client.js`），所以它们不可能
+漂移：一处改了按钮文案，另一处跟着变。空状态页（`NoProject`）把 picker 放在最上面，
+它下面才保留原来的三条静态说明（`cocos_create` / `cordis.patch.yml` 的 `projectPath` /
+直接告诉模型路径）——那三条现在是兜底，不再是唯一路径。
+
+候选行点一下就是选定；当前正在用的那一行是 `disabled`，避免一次无意义的写。
+
+#### 候选从哪来（`GET /projects?sid=<会话 id>`）
+
+宿主侧是 `src/workbench/project-scan.ts` 的 `scanWorkspaceProjects()`，规则全部可枚举：
+
+| 维度 | 规则 |
+| --- | --- |
+| 扫描根 | 优先**本会话的工作目录**（`sessions.get(sid)` → `workingDirectory.get(session)`，后者的 projection 只读会话头的 `cwd`）；sid 查不到（右侧栏 tab 跨会话保活时会抱着旧 id）时先退到宿主**默认目录**，若默认目录**一个 Cocos 项目都没有**，再扫**当前活动会话里第一个真正有项目的工作目录**（`sessions.list()` → `workingDirectory.get(session)`，逐个扫到有项目为止）并标 `rootSource: "session"`；仍一无所获 → 默认目录结果 + `reason`。侧栏 tab 的 `keepMounted` 让旧 sid 常驻，这条兜底正是为它准备的 |
+| `rootSource` | `"session"` / `"default"` / `"none"`——面板底部按三种情况分别写「候选来自本会话的工作目录 / 候选来自宿主默认目录 / 无法确定本会话的工作区目录，请用「选择文件夹…」指定」。走活动会话兜底时也报 `"session"` 并在 `reason` 里说明已改用活动会话工作区 |
+| 什么算 Cocos 项目 | `package.json` 是 JSON 对象，且 `creator` 是对象、`creator.version` 是非空字符串。**只有这一条**——`assets/` 存在与否不算判定依据，它只是候选里的 `hasAssets` 字段 |
+| 排除目录 | `node_modules` `.git` `build` `library` `temp` `dist` `.dsh` `.dsh-verify` `.qa-artifacts` `downloads` `engine-src` `cocos-cli-main` |
+| 深度 | 最多 **3 层**（根算第 0 层）；命中一个项目后**不再往里下钻**，避免把引擎源码里的样例也扫出来 |
+| 数量上限 | 默认 **50** 条；到顶就停并把 `truncated` 置 `true` |
+| 时间预算 | 默认 **5 秒**；超时同样停，`truncated: true` + `reason` |
+| 排序 | 根项目（根目录自己就是 Cocos 项目）钉在第 0 位，其余按 `package.json` 的 mtime **倒序**——刚改过的项目排前面 |
+
+每条候选的形状是 `{ path, name, version, hasAssets, mtimeMs }`：`name` 取
+`package.json` 的 `name`（没有就退回目录名），`version` 是 `creator.version`，
+`path` 是绝对路径（面板用它做 `data-project-path`，GUI 断言就靠这个）。
+
+扫描**永不抛错**：根不存在、根在扫描途中被删、单个目录读不动，都只是少一条候选或
+整个列表为空 + `reason`。这是有意的——「列不出来」不是「工作台坏了」。
+
+#### 选定写两个真相源（`POST /project`）
+
+`{"path": "<绝对或相对目录>"}`，成功后返回**新的 `/state`**（和 `GET /state` 同形状），
+客户端直接拿它 `setState`，不用再发一次请求。宿主侧写两处，缺一处就是「顶栏显示了、
+但工具还是找不到项目」：
+
+| 真相源 | 谁在读 | 写的方式 |
+| --- | --- | --- |
+| MCP 服务的默认项目 | `cocos_build` / `cocos_preview` / `cocos_scene_*` 等工具在不传 `project` 时 | `getMcpService().setDefaultProjectPath(absolute)`（服务不在就跳过，不报错） |
+| 环境默认值 `projectPath` | 工作台的 `/state`、参数页、运行页、`cocos_doctor` 的提示 | `configureEnvironmentDefaults({ ...environmentDefaults(), projectPath: absolute })` |
+
+第二条的**合并写法是关键**：`configureEnvironmentDefaults()` 是**全量替换**语义，
+只传 `{ projectPath }` 会把 `cliPath` / `enginePath` 一起抹掉，表现是「选完项目，
+引擎探测突然要重新找」。所以必须把当前默认值摊开再覆盖一个键。
+`verify-project-picker.mjs` 的断言 4.7 就守这条（把合并式改回单传，它立刻报
+`lost: [["cliPath",…],["enginePath",…]]`）。
+
+写完之后 `/state` 的 `project` / `projectName` / `engine` / `buildOutput` 全部跟着变，
+顶栏项目名、参数页、资源页、`▶ 运行` 都是同一次 `setState` 的结果。
+
+#### 不持久化：这是会话级选择
+
+**`POST /project` 不写任何文件。** 它只改进程内存里的两个默认值：
+
+- 不写 profile 的 `cordis.patch.yml`（那是安装期配置，重装会被覆盖，也不该被 UI 改）；
+- 不写项目的 `package.json` / `settings/`（那是引擎的领域）。
+
+所以：
+
+| 你做了什么 | 结果 |
+| --- | --- |
+| 在同一会话里刷新页面 | 选择**还在**（宿主进程内存里），`/state` 直接答新项目 |
+| 关掉 DSH 再启动 | 选择**没了**，回到 `cordis.patch.yml` 的 `projectPath`（没配就是「未选择项目」） |
+| 换一个新会话 | 新会话的工作目录不同 → 候选列表不同；`/state` 仍然读宿主级的默认项目，所以顶栏通常还是同一个名字 |
+| 想让它长期生效 | 改 `cordis.patch.yml` 的 `projectPath`（安装期配置），见「装进 profile 后必须配置 `cliPath` / `enginePath`」 |
+
+这条取舍的理由是**最小惊讶**：面板里点一下是「这次我要看这个项目」，不是「以后所有
+会话都改用它」。要改长期配置，用户应该去改配置文件——那是一处他能看见、能 review、
+能进版本库的地方。
+
+#### 错误码与 hint
+
+| 情况 | `code` | HTTP | `hint` 说什么 |
+| --- | --- | --- | --- |
+| 请求体不是对象 / 没有 `path` | `project.invalid` | 400 | `Send {"path":"<absolute or relative directory>"}` |
+| `path` 不是非空字符串 | `project.invalid` | 400 | 同上 |
+| 路径不存在 | `project.invalid` | 400 | `Check the path for a typo. The folder must already exist.` |
+| 路径是个文件 | `project.invalid` | 400 | `Pick the folder that contains the project, not a file inside it.` |
+| 目录读不动（权限） | `project.invalid` | 400 | `Check the folder permissions, or pick a different folder.` |
+| 目录存在但不是 Cocos 项目 | `project.invalid` | 400 | `Pick the folder that contains package.json with a creator.version field.`；`message` 里带判定失败的具体原因（`not a Cocos project (no creator object)` / `(no creator.version string)`） |
+| 宿主没有目录选择器 | `uiWorkspace.unavailable` | — | 只在**客户端**出现（宿主没提供 `uiWorkspace` 服务时）：提示先手输路径或让模型 `cocos_create` |
+| 拿不到工作区根 | 不是错误 | 200 | 空列表 + `rootSource: "none"` + `reason`（**故意不是 409**，见下） |
+
+`projects.unavailable`（409）**在码表里但当前不触发**：它留给「根存在、却完全无法枚举」
+这种真正的硬失败。当前所有「没有根」的情况都答 200 + 空列表 + 可读的 `reason`——面板
+空着但有话说，比一个 409 更容易让人知道下一步做什么（下一步两种情况下都是「手输路径」）。
+
+#### 排错顺序
+
+1. **面板底部写「候选来自」哪棵树？** 不是你以为的那棵，就是 `sid` 没传对：
+   浏览器侧是 `GET /projects?sid=<会话 id>`，`sid` 空时宿主会退到默认目录。
+2. **候选里应该有项目却没有？** 先确认它的 `package.json` 有 `creator.version`
+   （`isCocosProjectDir` 只认这一条）；再确认它不在排除目录里、且离根不超过 3 层。
+3. **列表末尾写了「已截断」？** 到 50 条上限或 5 秒预算了——把工作区缩小，或直接在
+   面板里手选（选择器不依赖扫描结果）。
+4. **点候选没反应 / 顶栏不变？** 抓一次 `POST /project` 的响应：400 说明路径或项目
+   判定没过（看 `hint`），200 但顶栏没变说明客户端 bundle 是旧的（`npm run build` 后刷新）。
+5. **选完能用，重启又没了？** 这是**设计如此**（会话级，不持久化）。要长期生效改
+   `cordis.patch.yml` 的 `projectPath`。
+
+真机 GUI 断言（组 6）需要额外参数，因为它要一个**另起的** `--profile web` Host：
+
+```bash
+# 终端 A：在工作区根（不是插件目录！）另起一个 Host。
+#   `dsh web` 本身就是 --profile web，再写 --profile web 会报
+#   "option '--profile <name>' argument 'web' is invalid. select a profile only once"。
+#   而 defaultDirectory 取的是进程工作目录：在 dsh-cocos-workbench/ 里起会扫插件自己，
+#   那里没有 Cocos 项目，6.5 必红。主 3080 那棵的 defaultDirectory 是
+#   %LOCALAPPDATA%\dsh-web，也扫不到，所以候选断言必须用下面这一棵。
+cd E:/A08_AIGC/game/OpenCocos
+dsh web --port 9350 --no-open
+
+# 终端 B：把端口与 token 传给脚本（CDP 端口要独立，别抢 scene worker 的 9230+）
+node scripts/verify-project-picker.mjs --gui-port 9350 --gui-token <token> --gui-cdp-port 9360
+```
+
+跑完记得停掉 9350 的 Host；脚本自己会关它 spawn 的 Edge，但不会关 Host。
+
+不传参数时组 6 整组 `SKIP` 且**不计入通过**——它不会假装 GUI 验过了。传齐后脚本自己
+spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀（否则可能连到
+`cocos-cli` 的 scene worker，那是 `node.js/...`），再断言：顶栏有「选择文件夹…」与候选 →
+点一条候选 → `POST /project` 生效、`/state.project` 变化、顶栏显示项目名 → 参数/资源页
+可达 → 点「切换」候选重现且当前行 `disabled` → 把视口缩到 420px 读 `getComputedStyle`
+确认窄栏真的竖排。四张截图落在 `.qa-artifacts/pick-*.png` 并打印 sha256。
+
+
+### 统一信封
+
+成功：
+
+```json
+{ "ok": true, "data": { /* 各路由自己的形状 */ } }
+```
+
+失败：
+
+```json
+{ "ok": false, "code": "settings.invalid", "message": "…", "hint": "…" }
+```
+
+`code` 取自 `src/workbench/types.ts` 的 `WB_CODES`（18 个，值在线上，不能改）：
+
+| code | HTTP | 含义 |
+| --- | --- | --- |
+| `no-project` | 409 | 没有可操作的项目（请求级错误） |
+| `project.invalid` | 400 | `POST /project` 的路径不是目录 / 不存在 / 不是一个 Cocos 项目（见「项目选择器」） |
+| `projects.unavailable` | 409 | **保留未启用**：留给「工作区根存在但完全不可枚举」的硬失败。当前拿不到根时答 200 + 空列表 + `reason`，不抛这个码 |
+| `body.invalid-json` | 400 | 请求体不是合法 JSON 对象，或没有要保存的字段 |
+| `body.too-large` | 413 | 请求体超过 64 KiB |
+| `settings.invalid` | 400 | `project.json` 结构不认，或新值非法（分辨率越界 / 非整数） |
+| `settings.write-failed` | 500 | 写盘失败；**已回滚**，`message` 带真实错误与备份路径 |
+| `settings.no-file` | 409 | 项目里还没有 `settings/v2/packages/project.json`（先用 `cocos_create`） |
+| `assets.outside-project` | 400 | 请求的路径逃出了项目根 |
+| `assets.not-found` | 404 | 资源不存在 |
+| `assets.too-large` | 413 | 单个资源超过直读上限 |
+| `run.build-failed` | **200** | 构建编排失败（见下节） |
+| `run.build-timeout` | **200** | 构建超时（见下节） |
+| `preview.no-build` | 409 | 还没有构建产物，先构建 |
+| `preview.no-index` | 409 | 产物里没有 `index.html` |
+| `method.not-allowed` | 405 | 该方法不在该路由上 |
+| `request.not-loopback` | 403 | 非 loopback 来源，或 `Host` 头不可信 |
+| `internal` | 500 | 未预期的内部错误 |
+
+`statusFor()` 是一张 `Record<WorkbenchCode, number>` **全量表**（`src/workbench/routes.ts`），
+18 个码一个不落——新增码时编译器会强制你补一行。注意路由层还有一道**本地覆盖**：
+`WorkbenchHttpError` 自带的 `status` 优先于这张表（`POST /project` 的三类路径错误就是靠它
+把 `project.invalid` 答成 400，而不是表里的默认值）。
+
+### `run.no-project` 与 `no-project` 为什么不一样
+
+这是**设计取舍**，不是不一致：
+
+- **`no-project`（409）**：请求级错误。「你现在没有项目可操作」——工作台自己不知道
+  该对谁动手，请求本身没意义。
+- **`run.build-failed` / `run.build-timeout`（200）**：编排级结果。「我按你说的做了，
+  构建跑了，它失败了」——**请求本身是成功的**，失败信息是 payload 的一部分。
+  编排请求把「构建失败」当成结果而不是错误，因为它需要带上完整上下文
+  （taskId、日志路径、退出码、错误行），塞进 HTTP 错误体不合适。
+
+同理，`run.` 前缀是**服务端**用来把编排域与请求域分组的手段（`statusFor` 据此决定
+200 还是 4xx）。**客户端不解析这个前缀**——`src/client.js` 只看
+`body.ok` / `body.code` / `body.message` / `body.hint`，`startsWith` 之类一次都没用。
+所以新增 `run.*` 码时，服务端改 `statusFor`，客户端不用动。
+
+### 工作台的八条失败模式（与 `FAILURE_PLAYBOOK` 一致）
+
+工作台出问题时，症状与工具层是同一套（引擎、ABI、工具链、端口、路径编码）。
+下表与 `src/prompt.ts` 的 `FAILURE_PLAYBOOK` 逐条对应，`id` 就是模型侧看到的键：
+
+| id | 症状 | 原因 | 修复 |
+| --- | --- | --- | --- |
+| `system-node` | `NODE_MODULE_VERSION 137 vs 141` | Cocos 原生模块按 ABI 137（Node 24）编译，系统 Node 25 是 ABI 141；全局 `cocos` 命令或显式 `nodePath` 指向了它 | 去掉插件配置里的 `nodePath`（用 DSH 内置 Node 24），并删掉全局 `cocos` shim |
+| `engine-uncompiled` | `cocos_doctor` 的 requiredFiles 里缺 `bin/*.js` | 引擎 checkout 存在但没编译过，没有 loader / 没有 TS 声明 | 在 cocos-cli 里 `npm run compiler:engine`，再在引擎里 `npm run build:declaration` |
+| `toolchain-missing` | `static/tools` 不完整，或构建晚期报缺可执行文件 | 工具链下载没跑过，或中途断了 | 在 cocos-cli 里 `npm run setup:cli`（含工具链），或 `npm run download-tools` 单独刷 `static/tools` |
+| `empty-project` | `Build parameter startScene("") validation failed`（exit 34） | 脚手架建出来的项目没有场景，builder 的默认 `startScene` 是空串 | `cocos_scene_create { baseName: "Main" }` 后重新构建；或用 `cocos_create` 建项目（它顺手建场景） |
+| `port-conflict` | `cocos start-mcp-server` 报 `EADDRINUSE`，或握手超时 | 9527 被占（上一个 daemon 或编辑器） | 无需修：`cocos_mcp_status` 报实际端口；插件 `port` 配置只用来固定 base |
+| `daemon-crash` | `cocos_mcp_call` 报 transport error 或握手超时 | `start-mcp-server` 子进程死了（引擎初始化失败 / OOM / 被杀） | 先修根因，再 `cocos_mcp_status { restart: true }` |
+| `build-timeout` | 构建任务以 `build.timeout` 结束 | 单次构建超过 10 分钟（冷启动 / 超大资源 / 卡住的工具） | 读失败任务的 `logPath`，修它指出的那一步，再重新构建 |
+| `path-encoding` | 路径明明存在却 `ENOENT`，或 `spawn EINVAL` | 路径里的中文/空格被拼成 shell 字符串 | 路径作为独立参数传，绝不拼成一个 shell 字符串 |
+
+工作台侧的自动兜底：ABI 不匹配**硬失败**而不是静默降级；端口被占自动换到
+10000–60000 的随机端口；daemon 挂了一次自动重启，额度用完则降级到冷 `cocos build` CLI 路径；
+所有 spawn 都传 argv 数组，不过 shell。
+
+### 工作台不生效时，按这个顺序查
+
+1. **`package.json` 的 `dsh.client.platform` 是不是 `web`？** 不是的话宿主不会把
+   客户端 bundle 发给浏览器。当前是 `"platform": "web"`，`exports` 里有
+   `"./client": "./lib/client.js"`。
+2. **`lib/client.js` 存在吗？** `file:` 安装装的是**构建快照**——改了 `src/client.js`
+   但没 `npm run build`，装进去的还是旧的。`ls -l lib/client.js` 应看到约 68 KB（69756 字节）。
+3. **重装后 `node_modules/.ignored/` 里是否躺着被移走的 bundle？** pnpm 有时会把
+   未在 `package.json` 里声明的包挪到 `.ignored/`（本机是
+   `dsh-vscode-file-links` / `dsh-vscode-open-external` / `dsh-webview-clipboard`）。
+   它们在 `.ignored/` 里时，对应的侧栏功能会消失。手工 `mv` 回 `node_modules/`，
+   见「[安装后必须检查 `.ignored`](#安装后必须检查-node_modulesignored)」。
+4. **浏览器需要刷新。** 客户端 bundle 是随页面加载的，不是 HMR；宿主侧的插件改动
+   要刷新页面才看得到。刷新前先在 DevTools console 看有没有 `[dsh-cocos-workbench]` 报错。
+
+如果四步都过了还是看不到右侧栏的 Cocos 工作台 guide 卡片 / tab，抓一次 `GET /plugins/dsh-cocos-workbench/state`：
+返回 200 说明**宿主侧**（插件 + 路由）是好的，问题在**客户端**（bundle 没加载 / 没刷新）；
+返回 404 说明宿主侧插件没起来。
+
+### 内嵌 iframe 的三个「假故障」与一条真因（本机实测 + 独立探针，2026-11-24）
+
+工作台的 `▶ 运行` 能走完全程（构建成功、预览服务器起来、iframe 挂上、`errors: 0`）。
+但如果你**用父页面的探针去读 iframe 里的游戏**，会看到三个很像故障的现象——
+实测（`scripts/probe-iframe.mjs`，20/20）证明**它们全是测量假象，不是产品缺陷**：
+
+| 你看到的 | 真实原因 | 怎么正确判定 |
+| --- | --- | --- |
+| `iframe.contentDocument` / `canvas` 是 **null** | 跨源 iframe 在 Chromium 里是 **out-of-process** 的：父页面的 frame tree 看不到、也读不到它的 document。`null` 只说明「我看不进去」，不说明「里面没有 canvas」。父页面自己造一个 `<iframe src="7456">` 也会全程 `canvas: null`——同一个假象 | 用 CDP `Target.setAutoAttach` 单独挂到子进程再读。这样读到的 cross-origin iframe 一切正常：`inited=true`、`scene=Main`、帧在推进 |
+| `cc.game.isPaused() === true` | `document.hidden`——headless 或后台标签页会让 Cocos 主动暂停。iframe 继承顶层页面的可见性 | 把标签页切到前台再看。真实用户在面板前操作时不会 paused |
+| canvas 像素 `nonBlack: 0`（全黑） | WebGL 没有开 `preserveDrawingBuffer` 时，用 `drawImage` 读回来**恒为黑**。像素采样会诬告一个正常渲染的引擎 | **不要数像素**。用 `cc.director.getTotalFrames()` 是否随时间递增来判断渲染是否在推进（注意是 **`director`**，`cc.game.getTotalFrames` 不存在，`typeof` 为 `undefined`） |
+| iframe 高度只有 **150px** | **这一条是真因**：`src/client.js` 的 `.cw-frame { flex: 1 1 auto }` 只在 flex 容器里生效，而父级 `.cw-body` 是 `display: block`（`.cw-body-flush` 只清了 padding，没把它变成 flex column）。iframe 因此退回 replaced-element 的默认 150px 高 | 已在 t47 修（首次加载前就给对高度）。手工验证：运行时把父级改成 `display:flex; flex-direction:column`，iframe 立刻从 `1296×150` 变成 `1296×754` |
+
+还有一条**必须保持**的约束：iframe 的 `sandbox` 里 **`allow-same-origin` 不能去掉**。
+去掉它子页面拿到 opaque origin，canvas 会变成 `0×0`、`cc` 根本起不来。
+现有 `client.js` 已经带了这个属性，别在「收紧 sandbox」时把它删掉。
+
+> **结论**：iframe 里看到 `canvas=null` / `paused=true` / 全黑，**不代表游戏没渲染**。
+> 请用 `cc.director.getTotalFrames()` 递增判断（`cc.game.getTotalFrames` 不存在）。
+> 同一 build 直连 `http://127.0.0.1:7456/` 时 canvas 撑满视口、画面完整，也是这条链路的旁证。
+
+### 冒烟证据（本机实测，2026-11-24）
+
+六步全过、`errors: 0`。截图在 `.qa-artifacts/`（`sha256  size`）：
+
+```
+a2e2f5e0c16ad296c13624360b38e111032cd61ea75dd315ce18007a069704a3   81453 B  wb-t36-01-panel.png
+2792a81289abce0e75a40008f389e69e88a34ebd3966178f97486a159bf61cf0   67692 B  wb-t36-03-assets.png
+c3123d6f373db9080baa8853a8f81005304a76757332d6a676633019492f9fa7   59696 B  wb-t36-04-run.png
+22ccf404d4804824d5ff3a0e257aa70092a462a6ebff9ed24af50c5725ca5836   67621 B  wb-t36-06-after-stop.png
+7ab756cad6dd6065fa5d045c25ae5d4e1a5acd0bd3f54d3cc9bd141de4a34d0b   67279 B  wb-t36-08-direct-late.png   ← 直连 7456，画面完整
+acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t36-15-iframe-paint.png  ← iframe 内，全黑
+```
+
+| 步骤 | 实测结果 |
+| --- | --- |
+| 右侧栏 guide 卡片 → `Cocos` tab | `.cw-root` 出现，标签 `["参数","资源"]`，顶栏 `MyCocos4Game` |
+| 参数页 | 分辨率输入框 `960` / `640`，平台 `web-mobile` |
+| 资源页 | `scripts/`（directory, uuid `312cf9b4…`）+ `Main.scene`（scene, `850276f3`, 12 KB） |
+| `▶ 运行` | 47.8 s 后 `ready`，`iframe src=http://127.0.0.1:7456/`，`exit 0`，产物 32 MB |
+| `■ 停止` | `iframes: 0`，回到 `["参数","资源"]` |
+| 全程 | `Runtime.exceptionThrown` + `Network.loadingFailed` 合计 **0** |
+
+## 实时预览与手机壳（右侧栏 `Cocos` tab → `▶ 运行`）
+
+工作台的 `▶ 运行` 不只是「构建一次、给你一个链接」。它是一条闭环：
+**改资源 → 自动重建 → 手机壳里静默换帧**，同时把键盘游戏变成能用手机玩的游戏。
+这一节讲清这条链路的六件事，全部本机实测（2026-11-24）。
+
+### 一、这条链路在做什么
+
+```
+你点 ▶ 运行
+   │
+   ├─ 构建（cocos build -j <project> -p <platform>）         ← 复用 daemon 层，见「异步构建」
+   │
+   ├─ 预览服务器起在 127.0.0.1:7456
+   │     ├─ /            原始产物（原样伺服，不做任何注入）
+   │     └─ /__device/   手机壳页面（注入触摸 polyfill + 虚拟按键）
+   │
+   ├─ 工作台 iframe 默认加载 /__device/（「实时 开」）
+   │
+   └─ 资源监听（400 ms 防抖）→ 检测到 assets/ 变化 → 自动重建 → SSE 通知页面换帧
+```
+
+三处刻意的不对称，都是设计决定而不是遗漏：
+
+| 决定 | 理由 |
+| --- | --- |
+| **`/` 原样伺服，不注入任何东西** | 「这个 build 到底是什么」要能被独立验证。往原始产物里塞脚本会让「构建产物」和「预览效果」变成两回事，之后所有排错都失去基准 |
+| **注入只发生在 `/__device/game/`** | 触摸 polyfill 是手机壳的需要，不是游戏的需要。桌面浏览器直接看 `/` 时不该看到它 |
+| **`live` 默认开** | 改一行资源就自动重建，是这个面板存在的主要理由。想看「纯产物」时点「实时 关」即可，同一个 URL 立刻回到 `/` |
+
+### 二、手机壳做了什么（`src/preview/device.ts`）
+
+手机壳是**一个自包含的 HTML 页面**：一个内联 `<style>` + 一个内联 `<script>`，不引用任何外部资源
+（`verify-live-device.mjs` 的 S16 断言「不拉任何外部脚本/样式」）。它做六件事：
+
+**外框比例与游戏画面彻底解耦（2026-11-27 定案）。** `.cw-screen` 是**真机屏幕**：宽高比取
+`PHONE_FRAME_RATIO`（横屏 `19.5/9 ≈ 2.1667`、竖屏 `9/19.5 ≈ 0.4615`，来源用户拍板的
+19.5:9 现代全面屏），不再跟随设计分辨率。`.cw-stage` 是**游戏画面层**：比例恒为
+`CONFIG.design.w / CONFIG.design.h`（默认 960×640 = 1.5），由 `fitStage()` 按
+`min(screenW, screenH × gameRatio)` 等比居中，画面**绝不拉伸**。壳与游戏比例不同留下的
+上下/左右黑边是**游戏设计设置的结果**，插件不旋转游戏、不裁切画面：默认横屏 1.5 游戏画面
+放进 2.1667 壳里，左右留黑边；切到竖屏后同一横屏游戏画面上下留黑边（这是预期外观，不是 bug）。
+比例切换由工具栏「横屏 / 竖屏」按钮控制：`applyOrientation()` 改 `data-orientation` 与
+`--cw-ratio`，摄像头同步从横屏右侧纵药丸变到竖屏顶部靠左的横刘海，`ResizeObserver` / `resize` /
+`requestAnimationFrame` 会重新 `fitStage()`，无需重建或刷新页面。
+
+1. **两个 iframe 交叉淡入**（`data-slot="a"` / `"b"`，180 ms）。换帧时先把新帧加载好，
+   等它 `load` 完成再淡入，旧的淡出后**才**清 `src`——所以任何时刻最多只有一个帧持有文档，
+   不会「每保存一次就多一个在跑的游戏实例」。
+2. **五个虚拟按键**：`▲ ◀ ▼ ▶` 映射 `KeyW/KeyA/KeyS/KeyD`，`●` 映射 `Space`。
+   按下时向**游戏 iframe 的 canvas** 派发真实 `KeyboardEvent`（`bubbles/cancelable/composed` 全开），
+   不是向自己派发——后者引擎收不到。
+3. **按住连发**：`pointerdown` 起 100 ms 定时器，重复发 `repeat: true` 的 `keydown`；
+   `pointerup`/`pointercancel` 先清定时器再发 `keyup`。所以「按住前进」比「点一下」走得远得多
+   （实测 105.20 px vs 28.76 px）。
+4. **SSE 订阅** `/__device/events`：收到 `rebuilt` 就换帧，收到失败就变红并显示错误行，
+   **失败不换帧**（保留上一个能跑的画面，而不是给用户一片白）。
+5. **前置摄像头（药丸 / 灵动岛）**：`.cw-camera` 是纯装饰层（`z-index: 4`、`pointer-events: none`），
+   横屏时在屏幕右侧中部呈纵向药丸（22px 宽），切到竖屏后移到**顶部靠左**呈横向刘海药丸
+   （`clamp(72px, 40%, 140px)` 宽 × 26px 高，距上/左各 10px）；内含一颗小镜头点。
+   它不接收点击、不遮挡虚拟键或 canvas 输入（浏览器断言用 `elementFromPoint` 验命中）。
+6. **「真机」按钮 → 二维码面板**：点一下 `POST /__device/lan`，把返回的 `url` 显示成可点链接、
+   把 `qr`（SVG path 字符串）用 `createElementNS` 建成真正的 `<svg><path>` 插进面板；
+   再点一下（或点面板里的「关闭真机链路」）`POST /__device/lan/stop` 收起。
+   没有局域网地址时服务器答 **409** `lan.unavailable`，页面把**服务器自己的那句话**显示出来
+   （「Connect this machine to the same Wi-Fi…」），而不是一句「失败了」——这个状态用户能自己修。
+   `verify-live-device.mjs` 的 P1–P13 十三条覆盖这条链路的每个可观察状态，包括 409 分支。
+
+**按键布局必须保持「两个独立块」**——这不是样式偏好，是一个已修复缺陷的回归约束：
+
+- `.cw-pad` 是 flex 容器，`.cw-dpad`（132×132，内含 4 个方向键）和 `.cw-fire`（72×72 圆）是它的
+  **两个并列 flex item**。
+- 曾经的写法是 fire 也在 `.cw-dpad` 内部、用 `left/top` 绝对定位，结果 72×72 的圆盖住了
+  132 盒子的右上角：**点 `▲` 的中心会命中 `●`（开火）**，实测 9 个采样点里 6 个命中 `Space`，
+  只有最右一列能按到「上」。
+- 现在 `.cw-fire` 是 `position: relative; flex: 0 0 auto; margin-bottom: 30px`，不参与 d-pad 的定位盒。
+  `verify-live-device.mjs` 用 `elementFromPoint` 逐个键断言「每个键的中心点命中的必须是它自己」，
+  并断言「没有任何键的中心落进别的键」——**改 CSS 时这条会立刻变红**，别用 `dispatchEvent` 绕过它
+  （那样测不出遮挡：`dispatchEvent` 不做命中测试，这正是缺陷当初能活下来的原因）。
+
+### 三、手机壳页面的 HTTP 路由（挂在**预览服务器**，不是工作台）
+
+这些路由属于 `127.0.0.1:7456`，不是 `/plugins/dsh-cocos-workbench/` 那一组。
+在工作台端口上访问它们会 404/405，这是正确行为。
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET/HEAD | `/__device/` | 手机壳页面本身（约 14 KB，含内联样式与脚本） |
+| GET/HEAD | `/__device/game/` | 游戏产物 + 注入的触摸 polyfill（`<meta charset>` 之前插入一行 ASCII `<script>`） |
+| GET | `/__device/events` | SSE：`rebuilt` / `failed` 事件 |
+| GET/HEAD | `/__device/state` | JSON：`ready/building/lastBuiltAt/lastError/designWidth/designHeight/deviceUrl/lanUrl` |
+| POST | `/__device/rebuild` | 手动触发一次重建（页面上的「刷新」走这里） |
+| POST | `/__device/lan` | 开真机链路，返回 `{url, port, qr}` |
+| POST | `/__device/lan/stop` | 关真机链路 |
+
+### 四、真机链路：手机扫二维码就能玩（`src/lan.ts`）
+
+`POST /__device/lan` 依次做四件事。前三件（挑地址、起监听、生成口令）在服务器端完成，
+第四件（渲染二维码）在手机壳页面里完成——这是刻意的分工，下面逐条写明谁做什么、
+以及哪些有本机实测证据：
+
+1. **挑一个局域网地址**（`lanAddress()` 遍历网卡，跳过 loopback/APIPA/virtual）。
+   本机实测 `192.168.71.218`。
+2. **起第二个监听端口，绑定到上一步挑出的那一个具体 IPv4**，端口随机（实测 60912 /
+   55182 两次不同，**永远不等于 7456**）。这样手机访问的入口和桌面预览是两个独立
+   listener，关掉真机链路不影响桌面预览。
+   **从不用 `0.0.0.0`**：`src/lan.ts` 的 JSDoc 写明了原因——绑 `0.0.0.0` 会把构建产物
+   暴露给这台机器所在的**每一个**网络（咖啡厅 Wi-Fi、虚拟机网桥、VPN），而真机链路
+   只需要手机所在的那一个网段。绑具体地址 + 口令，暴露面才和设计意图一致。
+3. **生成 128 hex 字符的随机口令**（`TOKEN_HEX_LENGTH = 128`，即 64 字节 / 512 bit 熵）。
+   设计文档写「128 位」，验收写「长度 128 hex」——两者不一致时以**能被检查的那条**为准，
+   更长的口令除了二维码更密没有任何代价。
+4. **把 URL 编码成二维码**，返回 SVG path 数据（`qrPath()`，实测 19384 字符）。
+   渲染发生在**手机壳页面里**：点「真机」后页面 `fetch` 到 `url`/`qr`，用
+   `document.createElementNS` 建真正的 `<svg><path d="…">` 元素插进 `#cw-qr`，
+   viewBox 由 path 里最大的 `M` 坐标推出（`0 0 <size+8> <size+8>`，即模块数加两侧各 4
+   的静区），**不写死 61**——URL 变长时二维码版本会变，写死就会裁掉边缘。整个过程
+   不依赖任何外部库，也不向网络请求任何东西。
+   服务器本身只产出 path 字符串，它不渲染、也不需要知道二维码怎么显示。
+
+**安全模型**（三层，缺一不可）：
+
+| 层 | 行为 | 实测 |
+| --- | --- | --- |
+| 口令 | 只接受 `?k=<128 hex>` 或它换来的 cookie | 错口令 → **403**，响应体**不含**真口令、**不含** cookie 名 |
+| Cookie | 首次带对 `?k=` 后发 `dshcocos=<token>; Path=/__device; SameSite=Lax`，之后仅靠 cookie | 仅带 cookie → **200**；错 cookie → **403** |
+| 空闲超时 | 30 分钟无请求自动关闭 LAN 监听（`LAN_IDLE_MS = 30 * 60 * 1000`） | — |
+
+**默认不监听局域网**：不调 `POST /__device/lan` 之前，插件只绑 `127.0.0.1`。
+在共享网络里笔记本不会因为装了插件就被暴露。
+
+### 五、资源监听与自动重建（`src/preview/watcher.ts`）
+
+- 监听 `<project>/assets/`，**400 ms 防抖**（`DEFAULT_DEBOUNCE_MS`）——一次保存往往触发多个
+  文件系统事件，不防抖会连着重构好几次。400 ms 高于本机单次保存事件间隔，同时短到感觉是即时的。
+- 上限 5 个窗口（2 s）内持续变化仍会 flush，不会因为一直有事件而永远不触发。
+- 忽略规则（`shouldIgnoreAssetPath`）跳过 `library/`、`temp/`、`build/`、`profiles/`、
+  `.meta` 之外的临时文件等——只关心真正影响产物的路径。
+- 重建走和 `▶ 运行` 同一条构建通道，所以「手动运行」和「自动重建」不可能产出不同的东西。
+
+### 六、`实时 开` / `实时 关` 到底切了什么
+
+只切 **iframe 的 src**，其它一切不变：
+
+| | iframe src | 你看到的 |
+| --- | --- | --- |
+| 实时 **开**（默认） | `<preview>/__device/` | 手机壳 + 虚拟按键 + 自动换帧 |
+| 实时 **关** | `<preview>/` | 原始产物，无注入、无按键，手动刷新才更新 |
+
+两种模式共用同一个预览服务器、同一个端口、同一份产物。切回去不需要重启任何东西。
+
+### 实测证据（2026-11-24，本机，`errors: 0`）
+
+HTTP 层（`node24` + `fetch`，不用 curl）：
+
+| 检查 | 结果 |
+| --- | --- |
+| `POST /run` | 200（36 ms）→ `{phase:'building', taskId:'build-mwua5hq1-01'}` |
+| 轮询 `/build/status` | 19.5 s 后 `phase:'success'`、`exitCode:0`、`durationMs:43336`、`sizeBytes:33693389` |
+| `POST /preview` | 200 → `{url:'http://127.0.0.1:7456/', port:7456, state:'listening'}` |
+| `GET /__device/`（7456） | 200 / text/html / **14044 B**，5 个 `data-key` 齐 |
+| `GET /__device/game/` | 200 / 2203 B，含触摸 polyfill |
+| `GET /`（原始产物） | 200 / 2090 B，**不含** polyfill |
+| `GET /__device/state` | 200，`designWidth:960 / designHeight:640 / lanUrl:null` |
+| `POST /__device/lan` | 200，`port:55182`（≠7456）、`qr` 长 19384 |
+| 错口令 / 对口令 / 仅 cookie / 错 cookie | **403 / 200(14044 B) / 200 / 403** |
+| `POST /__device/lan/stop` | 200 `{stopped:true}`，`lanUrl` 回 `null` |
+
+GUI 层（Edge CDP，真实鼠标事件）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| 右侧栏 guide 卡片 → `Cocos` tab | `.cw-root` 出现，标签 `["参数","资源"]`，顶栏 `MyCocos4Game` |
+| 参数页 | 输入框 `960` / `640`，平台 `web-mobile` |
+| 资源页 | `scripts/`（dir `312cf9b4…`）+ `Main.scene`（scene `850276f3`，12 KB） |
+| `▶ 运行` | **43.9 s** 后 `ready`（`exit 0`、产物 33.7 MB），iframe `src=…/__device/`，尺寸 **1296×788**（不是 150 px） |
+| 手机壳状态 | `state: ready`、5 键齐、`frame 864×576` |
+| 键位命中测试 | 5 个键各自中心点 `elementFromPoint` **都命中自己**：`KeyW(436,608) 44×44`、`KeyA(392,652)`、`KeyS(436,696)`、`KeyD(480,652)`、`Space(1170,652) 72×72` |
+| **按住虚拟 `▲` 1.6 s** | 玩家 `y: 90 → 158`（`x` 不变），`data-held: true → null`；**同时子弹数保持 0**（遮挡缺陷的回归判据） |
+| **点虚拟 `●`** | 子弹 `0 → peak 2`（20 ms 采样 24 次取峰值；子弹撞砖即销毁，单次采样会漏） |
+| 帧数推进 | `63 → 158`（`cc.director.getTotalFrames()`） |
+| `■ 停止` | `iframes: 0`，回到 `["参数","资源"]` |
+| 全程 | `Runtime.exceptionThrown` + `Network.loadingFailed` = **0** |
+
+截图（`.qa-artifacts/`，`sha256  size  name`；键位修复**之后**重拍）：
+
+```
+1adb7c88eebc1307ad1b0ac47f73cb19dd144f1a8a583c1b2726be81dcd7dea6   82371 B  1576x908  live-preview-01-panel.png
+07cbbf4ab3283182b6338789b296fe11ff1f96e1ad5cfa861ffebc1aa41a1855   76708 B  1576x908  live-preview-03-shell.png
+fe66f70c0aead8f1e3501796f85ecfaea450784d2ea9a7d6ee45066376034e5b   46738 B  1576x874  live-preview-04-key-held.png
+9df49e31a77d5525996f7416f399df18b8c8c687159280b7fc0c0e6aba7b7b61   46843 B  1576x874  live-preview-05-after-release.png
+fd1f61723b692108d65ac2a2433e27e68a8a4d564ed1d9a56cb1f8e19675214b   37527 B   840x1040 live-preview-06-qr.png
+```
+
+2026-11-27 t3 真机壳重拍（976×634，脚本自起临时服务器加载磁盘新壳生成，未占用 3080/7456/7457/9333/9350/9222）：
+
+```
+1d1a516fe0dc59dbd9959c5fdd5758ed0f2d3070102ff5793f74d42312e67f49   44738 B  976x634  device-shell-landscape.png
+12c937e35fdc82c143f6005015dd907973e3d66278a6a3b3ea32e44fef4685b1   25726 B  976x634  device-shell-portrait.png
+```
+
+> 说明：上面两个 sha256 是 t3 当时那一次运行的快照。截图拍的是运行中的游戏帧，重跑脚本会重拍并覆盖这张图、hash 必然变化（例如 t5 复审重跑后为 `13e8e0d4…` / `3456d9dd…`）。它们不是运行时断言，hash 对不上不代表功能回归；几何/比例/摄像头/letterbox 的正确性由脚本里的断言保证。
+
+目视核对：横屏 2.1667 修长壳 + 右侧纵药丸摄像头 + 游戏画面左右黑边；竖屏 0.4615 修长壳 +
+顶部横药丸 + 同一横屏游戏画面上下黑边（不旋转、不拉伸）。截图脚本在
+`verify-live-device.mjs` 浏览器层末尾，横竖各拍一张后复位为横屏。
+
+真机链路（LAN）实测：`POST /__device/lan` → 200，端口每次随机（见过 `60912` / `55182` / `58690`，都 ≠ 7456），`qr` 载荷 19056–19384 字符；错口令 403 且不回显 token、不泄漏 cookie 名。
+
+### 这一层不生效时，按这个顺序查
+
+1. **iframe 里没有画面，但 `/` 直连是好的** → 说明产物没问题，问题在手机壳。
+   先看 `GET /__device/state` 的 `ready` 与 `lastError`。
+2. **`▶ 运行` 后一直是「构建中…」** → 看 `/build/status` 与 `/build/log`；
+   构建失败会**先清空 `build/<platform>/` 再编译**，所以失败后 `index.html` 会消失，
+   之后所有预览都是「nothing to preview」。重新点运行即可（这条是 Cocos CLI 的真实行为，不是插件 bug）。
+3. **虚拟键按了没反应** → 在手机壳页控制台看 `dispatchKey` 是否真的派发到
+   `frame.contentDocument.getElementById('GameCanvas')`；再看游戏的按键处理是否读 `event.code`。
+   如果是「按上却开火」，那是键位遮挡——见上面第二节的布局约束。
+4. **手机扫码 403** → 链接里的 `?k=` 被截断/改写过。重新 `POST /__device/lan` 拿新链接；
+   旧链接在 `lan/stop` 后立即失效。
+5. **手机能打开页面但没画面** → 手机和电脑不在同一网段，或防火墙挡了那个随机端口
+   （不是 7456，是 `POST /__device/lan` 返回的 `port`）。
+
+### 七、已知边界（先把做不到的说清楚）
+
+**Goal-1「端到端 ≤20 秒」没有达成，实测 26.8–36.6 秒。** 设计文档 §3 的目标是「改 `assets/**` 后 ≤20 秒自动更新（含 12 s 构建）」，本机实测却是 26.8 s（早期）到 36.6 s（最近一轮，日志原文 `MEASUREMENT end-to-end rebuild — 36606 ms`）。拆开看：构建本身占 18–36 s（九成以上），插件能控制的 watcher 去抖 + SSE 推送只有 **0.65–0.67 s**。**20 s 预算来自早期对 Cocos 构建的估算，实际构建比估算慢**——瓶颈在 Cocos CLI 的脚本打包（`run build task Package scripts` 单项 12–18 s），不在插件链路。要再快只能改构建本身（更快的打包方式或真正的增量编译），不在本插件范围内。
+
+**§10.6 因此拆成两段验收**：watcher 响应 ≤2 s 是**严格断言**（实测 653–672 ms，超时即 FAIL）；端到端重建时间只作 `MEASUREMENT` 记录，**不计 pass/fail、也不做 warning**。理由同上——构建耗时不是插件可控变量，若把 20 s 硬判成断言，验收链会周期性假红，反而掩盖真问题。这个取舍原本只写在 `scripts/verify-live-preview.mjs:45-56` 的注释里，这里明确写出来，避免读者从验证表里的秒数误以为目标已达成。
+
+**七条非目标（设计 §4，明确不做，不是遗漏）**：
+
+1. **不做真 HMR**（模块级热替换）。引擎虽有开发态 loader 和 `q-bundled://` 细粒度模块表，但要自写 dev server 伺服该协议 + HMR 客户端，等于重写 IDE 的预览层；官方明写 `Preview sessions belong to the IDE package`。代价是每次改动都要整包重建。
+2. **不做场景可视化编辑器**（拖节点、连线、属性面板）。场景变更走已有的 `cocos_scene_*` 工具和 105 个 MCP 工具，用对话或工具调用完成。
+3. **不做场景编辑器状态的热重载**。改场景后必须重建，走同一条自动重建链路。
+4. **不做公网隧道**，只做局域网。真机链路绑一个具体 LAN IPv4 + 128 hex 随机口令，不穿透 NAT。
+5. **不做多设备同时投屏 / 遥控**。一次只服务一台手机。
+6. **不做手机壳的额外拟真外观**（刘海、状态栏、品牌 logo）——只有窄银边金属边框（`44px` 外圆角 /
+   `5px` 边宽，银灰渐变模拟参考图的机身）、药丸摄像头，
+   以及**固定的真机宽高比**（与游戏设计分辨率无关）。letterbox 黑边属于游戏设置
+  （游戏画面按自身比例居中），不是插件要消除的缺陷。
+7. **不自动改项目代码来适配触摸**。触摸 polyfill 让桌面鼠标和手机触摸被 Cocos 识别，但游戏若只读键盘、不读触摸，触摸仍不会生效——那是游戏本身的事，插件不改游戏源码。
+
+## 挂载到 DSH（开发期）
+
+### 前置：`dsh plugin` 需要 PATH 上有 pnpm
+
+`dsh plugin` 是 pnpm 的薄封装（`spawnSync("pnpm", ...)`）。本机系统 PATH 上没有 pnpm，
+所以直接跑会得到：
+
+```
+'pnpm' is not recognized as an internal or external command
+dsh: pnpm failed in profile directory ...
+```
+
+DSH 自带了一份 pnpm，但没有导出到 PATH。两种解法，任选：
+
+**A. 用 DSH 自带 pnpm 造一个 shim**（不改全局环境，推荐开发期用）
+
+```bash
+mkdir -p /c/Users/$USER/AppData/Local/Temp/dshpnpm
+cat > /c/Users/$USER/AppData/Local/Temp/dshpnpm/pnpm.cmd <<'EOF'
+@echo off
+"D:/B01_software/DSH/resources/runtime/primary-runtime/dependencies/node/bin/node.exe" "D:/B01_software/DSH/resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs" %*
+EOF
+export PATH="/c/Users/$USER/AppData/Local/Temp/dshpnpm:$PATH"
+pnpm --version   # 11.28.5
+```
+
+**B. 全局装 pnpm**：`npm i -g pnpm`。注意版本要与 DSH 自带的一致或兼容（11.x）。
+
+### 安装到 profile
+
+```bash
+dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench"
+```
+
+`dsh plugin add` 除了装依赖，还会**自动协调** profile 的 `dsh.profile.bundles`：
+只要装上的包声明了 `dsh.bundle`，它就会被追加进 bundles 列表。实测结果：
+
+```jsonc
+// ~/.dsh/profiles/web/package.json
+{
+  "dependencies": { "dsh-cocos-workbench": "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench" },
+  "dsh": { "profile": { "bundles": [ "@deepseek-ai/dsh-base", "...", "dsh-cocos-workbench" ] } }
+}
+```
+
+**entry 行不用手写**——插件的 `dsh.bundle.patch` 已经带着 `insert` 行了，`bundles` 里
+有它就会挂上。（反过来说：**不要**把插件 `cordis.patch.yml` 里的 `insert` 块抄进 profile 的
+`cordis.patch.yml`，那会重复 entry id。）
+
+但**配置**必须手写：下一节要在 profile 的 `cordis.patch.yml` 里给同一个 `id: cocos4`
+补 `cliPath` / `enginePath`，否则插件找不到 CLI 与引擎。
+
+### 装进 profile 后必须配置 `cliPath` / `enginePath`
+
+**装完必须做这一步**，否则 `cocos_doctor` 会报 `cocos-cli: NOT FOUND`，`cocos_create` /
+`cocos_build` 直接以 `the Cocos toolchain could not be resolved` 失败。
+
+原因在探测链的第 3 级（从插件自己的安装位置向上找同级 checkout）。开发期布局是
+`<workspace>/dsh-cocos-workbench` 与 `<workspace>/cocos-cli-main` 并列，向上 1 级就命中；
+装进 profile 之后插件落在 `<profile>/node_modules/dsh-cocos-workbench`，向上 4 级分别是
+
+```
+<profile>/node_modules/    <profile>/    <DSH_HOME>/profiles/    <DSH_HOME>/
+```
+
+没有一级是工作区，所以第 3 级必然落空。这时只能靠第 1 级（插件配置）或第 2 级（环境变量）。
+
+#### 写到哪个文件
+
+profile 的**用户 patch 层** `<DSH_HOME>/profiles/<profile>/cordis.patch.yml`——
+不是插件自己的 `cordis.patch.yml`，也不是 `package.json`：
+
+```bash
+# 定位它（Windows 下 $DSH_HOME 一般是 C:/Users/<你>/.dsh）
+echo "$DSH_HOME/profiles/web/cordis.patch.yml"
+# 或者反查当前合成结果里的 cocos4 这一行
+dsh --profile web --dump-config | grep -n -A4 'id: cocos4'
+```
+
+在文件末尾追加（`id` 必须与插件 bundle patch 里的 row id 一致，都是 `cocos4`；写成别的 id
+会**新增**一个 entry，而不是给这一个补 config）：
+
+```yaml
+- id: cocos4
+  name: dsh-cocos-workbench
+  config:
+    enabled: true
+    cliPath: E:/A08_AIGC/game/OpenCocos/cocos-cli-main
+    enginePath: E:/A08_AIGC/game/OpenCocos/engine-src
+```
+
+上面两行是**本机示例路径**，换成你自己的工作区。用正斜杠；路径含空格时按 YAML 规则加引号
+（`cliPath: "C:/Program Files/cocos-cli"`）。
+
+#### 两个路径各指什么
+
+| 字段 | 指向 | 接受条件（探测层真正检查的） |
+| --- | --- | --- |
+| `cliPath` | cocos-cli 的 **checkout 根目录** | `<root>/dist/cli.js` 是文件。写成 `<root>/dist/cli.js` 也会被归一化回根目录 |
+| `enginePath` | Engine SDK 的 **根目录** | 目录 + `package.json.version` 是字符串。要能构建还需要 `bin/.declarations/cc.d.ts` 等必需文件（`cocos_doctor` 的 `required files` 行会逐项报） |
+
+#### 改完怎么生效
+
+`cordis.patch.yml` 在 HMR 的监听范围内（见「生效时机」一节），保存后插件会被重新合成，
+**不需要重启 DSH**。用 `cocos_doctor` 复验：`cocos-cli:` 与 `engine:` 两行应显示真实路径与版本
+（`engine:` 括号里的来源会从 `cli-config-local` 变成 `config`，那说明走的是这一级）。
+
+#### 替代方案：环境变量
+
+不想写 patch 文件就用同名环境变量（优先级在 ①插件配置之后、③推导之前）：
+
+| 变量 | 等价于 | 备注 |
+| --- | --- | --- |
+| `COCOS_CLI_PATH` | `cliPath` | 也接受 `<root>/dist/cli.js`；历史别名 `COCOS_CLI_HOME` |
+| `COCOS_ENGINE_PATH` | `enginePath` | — |
+| `COCOS_DEV_WORKSPACE` | 只给工作区根目录 | 由它推导 `<ws>/cocos-cli-main` 与 `<ws>/engine-src`，一次配两个 |
+
+注意环境变量读的是**宿主进程自己的环境**：DSH 已经在跑之后再 `export`（或在系统设置里改）
+它看不到，必须重启宿主。patch 文件是热生效的，所以日常更推荐 patch。
+
+#### 安装后必须检查 `node_modules/.ignored`
+
+profile 里常有一些**声明了 `dsh.bundle` 但不在 `dependencies` 里**的包（本机 9 个：
+`dsh-mnemon-strategy-*` 4 个、`dsh-muv-*` 2 个、`dsh-vscode-*` 2 个、`dsh-webview-clipboard`）。
+它们是被别的途径塞进 `node_modules` 的，pnpm 不认识。任何一次 `dsh plugin add` / `remove`
+都会触发 pnpm 的 reconcile，把这些包**搬进 `node_modules/.ignored/`**：
+
+```
+[WARN] Moving dsh-vscode-open-external to "node_modules\\.ignored\\dsh-vscode-open-external".
+       It is not in the dependency tree and pnpm has no record of installing it.
+```
+
+危险点：`dsh.profile.bundles` **不会**同步摘掉它们（`reconcilePlugins` 只增删它自己装的包），
+于是下次启动会因为「bundles 里有、`node_modules` 里没有」而加载失败。
+
+每次 `dsh plugin add` / `remove` 之后都跑一遍：
+
+```bash
+cd "$DSH_HOME/profiles/web"
+ls node_modules/.ignored 2>/dev/null        # 有内容就必须搬回去
+for p in node_modules/.ignored/*; do
+  [ -e "$p" ] || continue
+  mv "$p" "node_modules/$(basename "$p")"
+done
+rmdir node_modules/.ignored 2>/dev/null || true
+```
+
+实测（本次安装）：被搬走 3 个（`dsh-vscode-file-links`、`dsh-vscode-open-external`、
+`dsh-webview-clipboard`），逐个 `mv` 回去后包清单 = 171（基线 170 + `dsh-cocos-workbench`），
+`bundles` 的 36 项全部能找到实体目录，`.ignored` 清空。
+
+### 生效时机：热挂载，还是必须重启
+
+结论先说：**`dsh plugin add` 之后通常不用重启**——DSH 的 HMR 服务会自己把新 bundle 合成进
+正在跑的插件树；但**改了插件源码就必须重装**（`file:` 装的是快照，见下一节），
+必要时再重启。
+
+依据在 asar 内的 `@deepseek-ai/dsh-hmr`（`[Service.init]` 里）：
+
+```js
+const manifestPath = join(profile.dir, 'package.json')
+const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME)]
+let lastBundles = JSON.stringify(profile.startedBundles)
+const refresh = async (manifestOnly) => {
+  const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
+  if (manifestOnly && bundles === lastBundles) return   // bundles 没变就什么都不做
+  ...
+  const { warnings, pending, restartReason } = await this.reconcileProfile()
+}
+for (const filename of patchFiles) await this.watchConfig(filename, () => refresh(false))
+await this.watchConfig(manifestPath, () => refresh(true))   // ← profile 的 package.json 也在监听
+```
+
+也就是说：**profile 的 `package.json`（bundles 列表）和两个 `cordis.patch.yml` 都在监听范围内**。
+`dsh plugin add` 会把 `dsh-cocos-workbench` 追加进 `dsh.profile.bundles`，bundles 一变就触发
+`hmr.reconcileProfile()`：重算清单 → 停掉受影响的 entry → 用新文件重新 `import` 并激活。
+
+实测（2026-11-17 23:54 安装）：**没有重启任何进程**，同一个 PID 34224 的宿主进程里
+`cocos_ping` 立刻返回 `dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)`，
+`cordis_inspect_query` 的工具表里已列出 11 个 `cocos_*`。
+
+反过来，这几种情况**必须重启**：
+
+| 情况 | 为什么 |
+|---|---|
+| 改了插件源码（`src/` → `lib/`） | web profile 的 hmr 配置是 `root: []`，不监听模块文件；`reconcileProfile()` 只在 manifest / patch 变化时才跑 |
+| 启动日志出现 `restart required: module-comparison` 或 `package-moved` | hmr 判定模块替换不安全 |
+| 启动日志出现 `changed modules keep running their previous code until a restart` | 有 `pending` 模块（`host-module` / `unmanaged-plugin` / `module-comparison`） |
+| `id: hmr` 这一行带 `disabled:`（`dsh --profile web --dump-config` 可看） | 没有 HMR 服务就没人调 `reconcileProfile()` |
+| 手改了 `dependencies` 但没跑 `pnpm install` | 包不在 `node_modules` 里，热挂载也无从加载 |
+
+改完源码的标准流程（`file:` 安装）：
+
+```bash
+npm run build                                              # 1) 重新编译 lib/
+dsh plugin --profile web remove dsh-cocos-workbench                 # 2) 重取快照
+#    抢救 .ignored（见上一节），再 add
+dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench"
+```
+
+重装本身会触发 bundles 变化 → 热挂载，所以**通常不必重启**。
+只有上表里的那几种情况（尤其日志出现 `restart required` / `keep running their previous code`）
+才需要重启 DSH。
+
+#### `file:` 与 `link:` 的差别（实测）
+
+两种协议都会自动把插件写进 profile 的 `dsh.profile.bundles`，也都不需要手改
+`cordis.patch.yml`。区别在于 profile 的 `node_modules/dsh-cocos-workbench` 到底是什么：
+
+| | `file:` | `link:` |
+|---|---|---|
+| `node_modules/dsh-cocos-workbench` | **`add` 那一刻的快照**（同盘可能硬链接、跨盘是复制，见下节） | 真 symlink（`isSymbolicLink() === true`） |
+| 之后源目录再变 | pnpm 不再跟踪 | 实时可见 |
+| 改**已有**文件后 `tsc` 重建 | 同盘硬链接会同步；**跨盘副本不同步** | 同步 |
+| **新增**文件（如新的 `lib/foo.js`） | **不同步** | 实时可见 |
+| peer 依赖解析 | 正常 | pnpm 警告不从目标 `node_modules` 解析 peer |
+
+所以用 `file:` 时，最稳的做法是**改了源码就重装**（见下一节）。开发期想彻底免掉这一步就用 `link:`：
+
+```bash
+dsh plugin --profile web add "link:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench"
+```
+
+### 重新安装（`file:` 装的是快照）
+
+#### 快照，不是活链接
+
+`dsh plugin add "file:<path>"` 把包**复制**进 profile 的 `node_modules/`——准确地说是
+「`add` 那一刻的快照」。之后 pnpm 不再看源目录，两边是两套文件。
+
+同一个包里 pnpm 到底用硬链接还是真复制，**由 pnpm 自己判定，两次安装可能不同**。本机两种都见过：
+
+| 时刻 | `lib/index.js` 源 / 副本 | 结论 |
+| --- | --- | --- |
+| 2026-11-17 23:54 首次 `add` | inode `281474977563590` / `281474977563590`（相同）、`nlink=2` | 硬链接，同盘时源改动会跟着变 |
+| 2026-11-18 02:40 `remove` + `add` 之后 | inode `6473924465197339` / `6755399443228925`（不同）、`nlink=1`、`dev` 也不同（`109819808` vs `3808150862`） | 独立副本，源怎么改都不变 |
+
+另外，`tsc` 重建时**就地覆写**同一个 inode（实测 `lib/a.js` 重建前后 inode 与 birthtime 都不变），
+所以同盘硬链接确实会跟着更新；但**新增文件**永远不在快照里。
+
+**不要依赖第一种情况。** 可靠的心智模型只有一句：
+**装进 profile 的是一份快照，源目录改了就得重装。**
+
+#### 什么时候必须重装
+
+| 改了什么 | 要做什么 |
+| --- | --- |
+| `src/*.ts`（哪怕只改已有文件） | `npm run build` → **重装** |
+| 新增 `src/**/*.ts`（`tsc` 会产出新的 `lib/*.js`） | `npm run build` → **重装**（快照里没有这个条目，等多久都不会出现） |
+| `package.json`（版本、依赖、`dsh.bundle.patch`） | **重装**（profile 的 `dependencies` 记的是 `file:` 路径，不会自动跟随） |
+| 插件自己的 `cordis.patch.yml` | **重装**（它是快照里的一个文件） |
+| 只改 README / 注释 | 不用管 |
+
+重装的标准命令（先 `remove` 再 `add`）：
+
+```bash
+export PATH="/c/Users/Deaf/AppData/Local/Temp/dshpnpm:$PATH"   # 见「前置」
+dsh plugin --profile web remove dsh-cocos-workbench
+dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench"
+```
+
+`remove` 之后必须再 `add` 一次：依赖已存在时 `pnpm add` 只打印 `Already up to date`
+并跳过重新取快照（加 `--force` 也一样，实测无效），只有先 `remove` 才会真的重新复制。
+
+**不要**改成 `rm -rf "$DSH_HOME/profiles/web/node_modules/dsh-cocos-workbench"` 再 `add`：
+
+- `node_modules` 下的删除常被沙箱/审批策略判为敏感操作，直接被拦；
+- 即使删成功，profile 的 `package.json` 与 `pnpm-lock.yaml` 还记着这个依赖，
+  而 pnpm 的记账里没有「被手工删过」这件事，后续 `remove` 可能报
+  `ERR_PNPM_CANNOT_REMOVE_MISSING_DEP`。
+
+`remove` / `add` 之后**必须**再跑一遍
+「安装后必须检查 `node_modules/.ignored`」那段抢救脚本——
+每一次 pnpm reconcile 都会重新搬走那几个 untracked bundle。
+
+#### 重装之后，还要确认宿主真的把 entry 拉起来了
+
+`remove` + `add` 只改 `node_modules` 和 profile 的 `package.json`。**宿主是在自己启动时建立
+entry 集的**，如果它没有重新对账，就会出现「配置里明明有 `- id: cocos4`、`--dump-config` 也认得，
+但 11 个工具和 `/cocos` 全都不存在」的状态。本机实测过一次：宿主 09:16 启动、插件 10:28 重装，
+此后 `/cocos` 一直被当成普通聊天，直到手工逼它重新对账（见下）。
+
+**判定方法**：
+
+```
+cordis_inspect_query  platform=host  provider=Config  method=listConfigs
+input: { "name": "dsh-cocos-workbench" }
+```
+
+| 返回 | 含义 |
+| --- | --- |
+| `{ entries: [], total: 0 }` | **entry 不在运行时 Loader 里**——插件根本没加载，工具与命令都不会有 |
+| `total: 1`（`status` 可能是 `"absent"`） | entry 在 Loader 里，正常。`absent` 只表示「没有可投影的 Config schema」，与加载无关——`windows-mcp-plugin` 也是 `absent` 而工具照常可用 |
+
+**恢复方法**（按顺序试）：
+
+1. **touch profile 的 `cordis.patch.yml`**：追加一个换行再立刻撤回，净字节不变、只更新 mtime。
+   宿主 watcher 会重新对账，数秒后 `total` 从 0 变 1。
+   ```bash
+   cd "$DSH_HOME/profiles/web" && echo >> cordis.patch.yml && truncate -s -1 cordis.patch.yml
+   ```
+2. 仍不行就**重启 DSH**——这是唯一能保证 entry 集重建的动作。
+
+改动 `cordis.patch.yml` 里的 `config`（例如 `hidden`）走的是另一条路径：那是 patch 层内容变化，
+宿主会立即重建该 entry、**不需要重启**（实测 `hidden: true → false → true` 三次切换，
+宿主 pid 全程不变）。
+
+#### 验证重装真的换了新代码
+
+不要看 `pid`（热挂载前后 pid 不变）。比 `lib/` 的逐文件 hash，或看 `cocos_ping` 自报的版本：
+
+```bash
+node -e "const fs=require('fs'),p=require('path'),c=require('crypto');
+const w=(d,b='')=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?w(p.join(d,e.name),b?b+'/'+e.name:e.name):[b?b+'/'+e.name:e.name]);
+const h=x=>c.createHash('sha256').update(fs.readFileSync(x)).digest('hex');
+const s='E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench/lib', t='C:/Users/Deaf/.dsh/profiles/web/node_modules/dsh-cocos-workbench/lib';
+const a=w(s).sort(), b=w(t).sort();
+console.log('src',a.length,'dst',b.length,
+  'only-src',a.filter(x=>!b.includes(x)).length,
+  'only-dst',b.filter(x=>!a.includes(x)).length,
+  'diff',a.filter(x=>b.includes(x)&&h(s+'/'+x)!==h(t+'/'+x)).length);"
+```
+
+三个差异计数都是 `0` 才算同步完成（本机 168 个文件，实测全 0）。
+
+### 验证挂上了
+
+让 agent 调一次 `cocos_ping`，或直接看工具表里有没有它：
+
+```
+cocos_ping → dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)
+```
+
+`pid` 是**宿主进程**的 pid（插件跑在宿主里），它回答的是「插件在哪一个进程里活着」，
+**不能**用来判断有没有重启过——热挂载前后 pid 是同一个。
+
+要判断跑的是不是最新代码，看 `version`（来自插件自己的 `package.json`），
+或者直接 `cocos_doctor` 看探测结果对不对。
+
+也可以不开 GUI，直接检查配置合成：
+
+```bash
+dsh --profile web --dump-config | grep -A3 cocos4
+# - id: cocos4
+#   name: dsh-cocos-workbench
+#   config:
+#     enabled: true
+```
+
+#### 本次安装的冒烟记录（2026-11-17 / 2026-11-18）
+
+装进 web profile 后**未重启宿主进程**（PID 34224，启动于 15:20:19，安装发生在 23:54），
+当场做了五项检查：
+
+| 检查 | 命令 / 方式 | 结果 |
+|---|---|---|
+| 插件活着 | `cocos_ping` | `dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)` |
+| 环境探测可用 | `cocos_doctor {project: ".../HelloCocos"}` | `Environment OK.` + node v24.21.0 (ABI 137) / cocos-cli 0.2.0-beta.2 / engine 4.0.0-beta.2 / required files PASS / toolchain complete |
+| 工具进了模型可见的工具表 | `cordis_inspect_query` → `host/Tool.listTools` | 158 个工具里含全部 **11 个 `cocos_*`**，description 与源码一致 |
+| 系统提示段也热挂上了 | 同一会话的系统提示里直接读 | 出现 `## Cocos Creator 4 (dsh-cocos-workbench)` 段（27 行），`Project:` 与 `Engine:` 已填上真实路径与 `v4.0.0-beta.2` |
+| 配置层没被污染 | `diff cordis.patch.yml.before cordis.patch.yml` | 逐字节相同（3557 行） |
+
+11 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_create`、
+`cocos_scene_create`、`cocos_scene_node`、`cocos_scene_query`、`cocos_build`、
+`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、`cocos_mcp_call`。
+
+### 临时挂载（不改 profile）
+
+不想动 profile 的话，可以用 overlay patch 直接 boot：
+
+```bash
+dsh --profile web --patch ./cocos4-overlay.yml
+```
+
+```yaml
+# cocos4-overlay.yml
+- insert:
+    - id: cocos4
+      name: 'dsh-cocos-workbench'
+```
+
+插件包仍要能被解析到（`$DSH_HOME/profiles/node_modules` 或 profile 的 `node_modules`）。
+
+### 卸载与回滚
+
+```bash
+dsh plugin --profile web remove dsh-cocos-workbench
+```
+
+`reconcilePlugins` 会同时把它从 `dsh.profile.bundles` 里摘掉，`hmr` 会把对应 entry 停掉
+（同样不需要重启）。**但 `remove` 也会触发 pnpm reconcile，务必再跑一遍
+「安装后必须检查 `node_modules/.ignored`」那段抢救脚本**，否则被搬走的 untracked bundle
+会让下次启动失败。
+
+彻底回到安装前的状态：
+
+```bash
+cd "$DSH_HOME/profiles/web"
+dsh plugin remove dsh-cocos-workbench
+# 1) 抢救被 pnpm 搬走的包
+for p in node_modules/.ignored/*; do [ -e "$p" ] && mv "$p" "node_modules/$(basename "$p")"; done
+rmdir node_modules/.ignored 2>/dev/null || true
+# 2) 确认依赖与 bundles 里都没有残留
+grep -n "dsh-cocos-workbench" package.json pnpm-lock.yaml   # 应该没有任何输出
+# 3) 确认 patch 层没被污染（安装不会写它）
+diff -u "$BASELINE/cordis.patch.yml.before" cordis.patch.yml   # 应该没有差异
+```
+
+本机做这次安装时留了基线备份在 `C:/Users/Deaf/AppData/Local/Temp/t10-baseline/`：
+`package.json.before`（25 deps / 35 bundles）、`cordis.patch.yml.before`（3557 行）、
+`node_modules.before.txt`、`packages.before.txt`（170 个包），可以逐项对比。
+
+安装侧的可核对项（本次实测值）：
+
+| 项 | 安装后 |
+|---|---|
+| `dependencies.dsh-cocos-workbench` | `file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbench` |
+| `dsh.profile.bundles` | 35 → 36 项，只新增 `dsh-cocos-workbench` |
+| `node_modules/dsh-cocos-workbench` | 硬链接副本（`isSymbolicLink() === false`） |
+| `node_modules` 包数 | 170 → 171 |
+| `cordis.patch.yml` | 逐字节未变（3557 行） |
+| `dsh --profile web --dump-config` | `- id: cocos4` / `name: dsh-cocos-workbench` / `config: enabled: true` |
+
+## 设计约定（后续任务必须遵守）
+
+- **`inject` 只列真正用到的服务。** 现在是 `['tools', 'systemPrompt']`。`tools` 由
+  `@deepseek-ai/dsh-tools` 提供，它自己也 `inject: ['systemPrompt']`；但插件**直接**调用
+  `ctx.systemPrompt.section()`，所以 `systemPrompt` 必须自己声明——靠别人先把它拉起来是
+  隐式依赖，`dsh-tools` 换实现就会静默失效。
+- **row id 是稳定身份。** `cordis.patch.yml` 里 `id: cocos4` 是这行在配置树里的身份，
+  后续层（用户 profile patch、`$DSH_HOME/cordis.patch.yml`、`--patch`）按 id 覆盖，
+  而且是**整个 `config` 替换，不做深合并**。
+- **`name` 必须三处一致**：npm 包名、`cordis.patch.yml` 的 `name`、`src/index.ts` 导出的 `name`。
+- **工具注册返回 disposer。** `ctx.tools.register()` 返回的 disposer 由 Cordis 绑到插件的
+  fiber 上，禁用或重载插件时工具自动注销——不需要手写清理。
+- **不要静态 `import` `@deepseek-ai/dsh-app-boot`。** 它不是插件依赖，装上它等于把整个
+  Harness 拖进依赖树。验证脚本里用动态 `import()` 从 DSH 安装目录按绝对路径加载。
+- **Node 版本**：构建与运行都建议用 DSH 自带的 Node（`resources/runtime/primary-runtime/dependencies/node`），
+  系统 Node 版本不同会撞 `NODE_MODULE_VERSION` 不匹配（原生模块 ABI）。插件运行期由
+  `src/env/node.ts` 强制选内置 Node，`cocos_doctor` 会把实测 ABI 与期望 ABI 都打印出来。
+
+### 系统提示层（`src/prompt.ts`）的约定
+
+- **提示是「纪律」，不是「目录」。** 系统提示只写跨工具的顺序与陷阱，绝不枚举 MCP 工具名：
+  常驻上下文的每一个 token 都要为每一轮付费，而 105 个工具的 schema 是 ~496 KB。
+  用 `cocos_mcp_list` 按需发现。
+- **行数是硬约束。** `MAX_PROMPT_LINES = 30`，`verify:prompt` 与 `verify:dsh` 都断言。
+  8 条失败模式每条压成一行，就是为了让形状不随文案变长而漂移。
+- **`text` 用 provider，不用字符串。** 提示要在第一次 `cocos_doctor` 之后自动带上引擎版本
+  与路径；写成常量字符串就只能等插件重装。provider 读的是 `peekEnvironment()` 缓存快照，
+  **不会**因为装配提示而触发一次探测。
+- **`inject` 必须显式含 `systemPrompt`。** `dsh-tools` 自己也 `inject: ['systemPrompt']`，
+  但那是它的依赖；插件直接调 `ctx.systemPrompt.section()`，靠别人的 inject 把它拉起来是
+  隐式依赖，换个 tools 实现就静默失效。
+- **失败模式只定义一次。** `FAILURE_PLAYBOOK` 同时喂系统提示、`failureHint()`（工具失败时
+  追加修复命令）与 `explainFailure()`（测试与将来的诊断工具）。三处各写一份必然漂移。
+- **不确定就不猜。** `path-encoding` 故意没有 `matches`：`ENOENT` 无法与「文件真的不存在」
+  区分，硬套会把用户引向错误的修复。`failureHint()` 对未匹配的错误返回空串。
+
+### 会话级开关（`src/gating/`）的约定
+
+- **先全量注册，再 restrict 遮挡。** 绝不在隐藏态跳过 `ctx.tools.register()`——那样就退化成
+  「换个 profile」，工具无法在会话内恢复，且全局视图也不对。
+- **不用 `guard()` 代替 `restrict()`。** `guard` 是**执行期**拒绝：工具仍在 schema 里，
+  模型照样为它付上下文，也照样会去调。要省上下文只能用 `restrict`。
+- **restrict 只能加在 `agent.ctx` 上。** 插件自己的 `ctx` 是全局的——在那里 `restrict`
+  会把工具对所有会话一起遮掉。取法是 `agent.ctx.get('tools') ?? agent.ctx.tools`，
+  且必须确认 `typeof restrict === 'function'`（宿主可能换了 tools 实现）。
+- **`applying` 必须断递归。** `restrict()` 与它的 disposer 都会走 `ScopedLayers.effect`，
+  **同步**发 `tools/change`；监听器若重入 `reapply()`，每层就会多叠一个 `restrict()`，
+  除最外层外每层都丢掉 disposer——孤儿 deny mask 会永久留在那个 scope 上，
+  表现为「关掉之后再也打不开」。
+- **`agent/pre-step` 必须 `return next()`。** 它是 Cordis 的 **WATERFALL**，不把链交回去
+  等于否决内置决策；返回 `undefined` 会让 loop 抛
+  `Cannot read properties of undefined (reading 'kind')` 并杀掉每一个 turn。
+- **每个 agent 各自一层 mask，子 agent 也不例外。** 子 scope 与父 scope 是**兄弟**
+  （`bindScopeParent(agentKey, standing.key)`），父的 restriction 到不了子；
+  继承只能在 `decisionFor()` 里沿 session lineage 重推。详见「scope 拓扑真相」。
+- **可选服务走 `ctx.inject([...])` 子 fiber，不要写进插件级 `inject`。** `commands` 就是例子：
+  写进 `export const inject` 后，宿主（或测试）没有该服务时整个插件永久 pending，
+  `apply` 根本不跑——实测 `verify:load` 从 39/39 掉到 12/39。子 fiber pending 则只影响命令。
+- **不传空数组、不传未注册名。** `restrict({})` 与 `restrict({ deny: [] })` 都会抛；
+  未注册名同样抛。名字的单一真相来源是 `src/gating/names.ts`，7 个注册点都从那里导入，
+  所以「注册名」与「遮挡名」不可能漂移。
+- **开关是视图，不是第二套决策。** `/cocos` 只写 ledger 然后让 gate 重算，所以「命令改的」
+  和「`agent/pre-step` 修好的」最终落在同一个状态上。不要在命令里直接调 `restrict()`。
+- **回收走 `stopAll()`，不要走 `dispose()`。** `dispose()` 会把 `McpService` 标成已销毁
+  （`#assertAlive()` 之后所有调用都抛 `the plugin was unloaded`），那等于把插件废掉；
+  `stopAll()` 只丢进程、保留服务，下一次需要引擎的调用会按需重建 daemon。
+  `reclaimEngines()`（`src/reclaim.ts`）就是 `stopAll()` 的包装。
+- **收回调必须延迟求值。** `registerCocosCommand()` 在 `apply()` 里装在整个 daemon
+  `ctx.effect` **之前**，注册时 `getMcpService()` 还不存在。`src/reclaim.ts` 只在被调用时
+  才 `hasMcpService()` / `getMcpService()`，不要在注册那一刻抓服务引用。
+- **判定回收成功要用 pid，不要用 state。** `McpService.statuses()` 里一个「创建过但从未
+  拉起」的 daemon 也是 `idle`；`reclaimEngines()` 只在 `pid !== undefined && state !== 'idle'
+  && state !== 'failed'` 时才算「杀了一个」，否则「没东西可杀」会被误报成「杀了 N 个」。
+
+### 工具分层（t7）的约定
+
+- **105 个 MCP 工具绝不逐个注册。** 服务端 `tools/list` 约 496 KB；全量注册等于把这份
+  schema 常驻进模型上下文。只注册三个高频场景工具 + 目录 + 逃生舱，其余按需发现。
+- **只有两层，没有第三层。** 设计文档 §8.3 的「MCP Resources 桥接」**未实现**：没有
+  `resources/list` / `resources/read`，也没有把 `db://` 资源变成对话引用的通道。
+  发现能力一律走 `tools/list`。要补先补 `src/daemon/client.ts` 的资源方法，
+  并在 README 与系统提示里同时声明——不要只在代码里加一半。
+- **第一层只放「模型每次都要用」的动词。** 建场景、改节点、读场景——这三件事几乎每个
+  场景任务都会做。加新工具前先问：它能不能用 `cocos_mcp_call` 走通？能就别加。
+- **包装工具负责抹平三件服务端的丑事**：`{options:{...}}` 包裹、`db://` URL 语义、
+  `nodeType` 的 37 个枚举值。让模型看见扁平参数，是我们存在的理由。
+- **本地校验先于网络。** 缺 `nodeType`、空 update、`dbURL` 不以 `db://` 开头，都在插件里
+  直接返回失败，不花 20 秒去问引擎。校验消息要写成「怎么改」，不是「哪里错了」。
+- **工具名 `cocos_mcp_list`、参数 `keyword`**（不是 `list_tools` / `filter`）——契约名，
+  别改名。`cocos_mcp_call` 的参数是 `arguments`（不是 `args`），因为它要和 MCP 协议同名。
+- **目录搜索必须给出下一步。** 不带 keyword 回分组计数、带 keyword 回名字+截断描述、
+  零匹配时提示换更宽的词——模型据此自己往下走，不需要再猜。
+- **失败也是数据。** 场景工具把 JSON-RPC 错误（含 zod issue 数组）转成 `ok:false` +
+  `reason` 返回，而不是抛异常——模型读得到原文才能自我修正。
+
+### 环境探测层（`src/env/`）的约定
+
+后续任务（`cocos_build` / `cocos_preview` 之类）**只允许**通过
+`src/env/resolver.ts` 的 `resolveEnvironment()` / `resolveLaunchFromEnvironment()` 拿
+Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` 就是这么做的
+（`src/create/creator.ts` 第一步）。
+
+- **Node 只有一种正确答案。** Cocos 的原生模块按内置 Node 24（ABI 137）编译，
+  系统 Node 25（ABI 141）会 `NODE_MODULE_VERSION` 崩。所以探测层只返回内置 runtime，
+  找不到就明确报错——**静默回退到 `process.execPath` 是最坏的失败方式**（它在构建期看着能跑，
+  到引擎初始化才炸）。
+- **ABI 基准必须实测。** 宿主跑插件的可能是任意 Node，所以 `expectedAbi` 来自对内置
+  二进制执行 `-e "process.version|process.versions.modules"` 的结果，不是 `process.versions.modules`。
+- **配置优先于探测，探测优先于推导。** `config.nodePath` / `cliPath` / `enginePath`
+  永远第一顺位，紧随其后的是同名环境变量（`COCOS_CLI_PATH` / `COCOS_ENGINE_PATH` /
+  `COCOS_DEV_WORKSPACE` 等）；用户显式配错要报硬错（进 `errors`），探测到的候选不合格只算 warning。
+- **候选链里不许出现写死的本机路径。** 这是设计文档 §5 anti-goal 2 的红线：
+  每个候选要么由使用者显式指定（插件配置 / 环境变量），要么从插件自身位置推导
+  （向上找同级 `cocos-cli-main`、`<cliPath>/../engine-src`）或来自平台约定
+  （`%LOCALAPPDATA%\Programs\DSH`）。要固定到某台机器的某个工作区，用
+  `COCOS_DEV_WORKSPACE` 注入，不要改源码。
+- **`ok` 只看 `errors`。** warnings 是「能跑但不完美」（引擎 revision 未记录、工具链缺可选件、
+  引擎来自 `packages/engine`）；errors 是「现在跑不了」（Node 缺失/ABI 不符、CLI 缺失、
+  引擎缺失、必需文件缺失、引擎版本不受支持）。
+- **`resolveEnvironment()` 永不 throw。** 失败也是数据：它返回带 `errors` + `fixes` 的快照。
+  只有 `resolveLaunchFromEnvironment()`（daemon 启动用）在拿不到 Node/CLI 时 throw。
+- **修复建议必须带 cwd。** `compiler:engine` 属于 cocos-cli 仓库，`build:declaration`
+  属于引擎仓库。`FixSuggestion` 里 `cwd` 和 `command` 是同一等重要的字段。
+- **子进程一律 `spawn(cmd, argsArray)`。** 路径含中文与空格（`E:\A08_AIGC\game\OpenCocos`），
+  拼字符串必然碎。`src/env/process.ts` 是唯一入口，且永不 reject。
+- **工具输出必须做投影。** registry 用 `additionalProperties: false` 校验 `output.schema`，
+  内部结构（如 `FixSuggestion.argv`）多带一个字段就会被判
+  `returned invalid output: ... is not a declared property`。所以 `doctor-tools.ts` 里有
+  `toFixView()` 这层显式投影。
+
+### 建项目（`src/create/`）的约定
+
+- **`cocos create` 不是完整答案。** 它只写 `package.json` + `settings/`，没有 `assets/`；
+  没有场景的项目 `cocos build` 必死（`startScene("")` → exit 34）。所以 `cocos_create`
+  的定义是「scaffold **+ 一个场景**」，不是「scaffold」。
+- **两步分开写、分开报错。** `scaffold.ts`（CLI）与 `scene.ts`（MCP）失败原因完全不同，
+  合并成一个 try 会让「引擎没装」和「MCP 起不来」变成同一条消息。
+- **`--engine-path` 必须在子命令之前。** 它是 `dist/cli.js` 的全局选项；写成
+  `create ... --engine-path` 会被 commander 当未知子命令选项，Node 直接
+  `bad option: --engine-path` + exit 9。参数数组的顺序是 `[cli.js, '--engine-path', p, 'create', '-j', proj, '-t', type]`。
+- **`-t` 只认 `2d`。** CLI 的判定是 `options.type === '2d' ? '2d' : '3d'`，其它任何值都
+  静默变 `3d`，所以在 `normaliseType()` 里先归一，别让 CLI 猜。
+- **不覆盖已有项目，但要能修它。** 目标目录已有 `package.json` 时跳过 `cocos create`
+  （CLI 会打堆栈 + exit 1），只跑场景步骤并回 warning——这是「CLI 建过但 build 死在
+  startScene」的修复路径。真正的「拒绝」只发生在场景名非法这种本地校验上。
+- **session 默认项目在场景步骤之前设置。** 场景失败时模型仍指向刚建的项目，可以自己补场景；
+  反过来则会让模型拿着一个「不知道在哪儿」的失败。
+- **`buildable` 以磁盘为准。** 场景步骤用 `isFile()` 验证 `.scene` 真的存在，不信 MCP 信封
+  的 `code: 200`。`code: 500` + `already exists` + 文件在盘 = 成功（幂等），并加 warning。
+- **两个超时分开。** `timeoutMs`（默认 120s）给 CLI，`sceneTimeoutMs`（默认 300s）给
+  MCP——首次 `scene-create` 要付 22-40s 的冷启动。
+
+### 常驻 MCP 桥（daemon 层）的约定
+
+后续任务（场景工具、`cocos_build`、`cocos_preview`）**只允许**通过 `src/mcp.ts` 的
+`mcpCall(name, args)` / `mcpListTools()` 访问 MCP，不要直接 `new CocosDaemon()` 或
+`new McpClient()`——进程生命周期、重启预算、健康检查都收在那一个门面里。
+（`src/create/scene.ts` 与 `src/build/transport-mcp.ts` 就是这么做的；后者只额外把
+`McpTransportError` / `DaemonStartError` 翻译成"daemon 不可用"的降级信号。）
+
+- **per-project 一个进程。** 引擎持有 per-project 的编辑器状态（打开的场景、资产库句柄），
+  多项目共用进程会互相踩。`DaemonRegistry` 按绝对项目路径复用实例。
+- **调用串行化。** 同一个 daemon 的 `call()` 走 `#callChain` 队列。服务端是有状态编辑器，
+  并发请求会让场景变更交错。需要并行的场景操作请自己串行，不要绕过。
+- **加载时不启动进程。** `apply()` 只 `installMcpService()`，第一次工具调用才 spawn。
+  会话启动不该背 20-100 秒的引擎初始化。
+- **端口必须自己先探测。** CLI 遇到 `EADDRINUSE` 会自己 `port+1` 重试，如果我们只轮询
+  `-p` 传进去的端口，就会永远等不到握手。`pickFreePort()` 用 `net.listen` 实测。
+- **`Accept` 头两个都要。** 缺 `text/event-stream` 或 `application/json` 任一个，服务端回
+  406 `Not Acceptable: Client must accept both ...`。
+- **服务端是无状态的。** 响应里没有 `mcp-session-id`；`initialize` 不是必需品（实测直接
+  `tools/list` 也行），但我们仍然做一次握手，因为它是**就绪的正信号**，也为将来 stateful 留口子。
+- **`tools/list` 约 496 KB。** 健康检查不能每次调用都拉——只在空闲超过 `healthIdleMs`
+  （默认 30s）或重启后探一次。`cocos_mcp_list` 不带 `keyword` 时也只回分组计数。
+- **错误消息绝不改写。** 参数校验失败时服务端把 zod issue 数组塞在 `error.message` 里，
+  那是模型唯一能据此修正参数的线索。`McpRpcError` 原样带 `rpcCode` + `message` 抛出。
+- **Windows 必须 `taskkill /T /F`。** `child.kill()` 只杀直接子进程，`cocos` 的 scene worker
+  会活下来继续占着 `temp/` 和端口。`killProcessTree()` 是唯一的终止入口。
+- **`ctx.effect` 持有生命周期。** 插件卸载/重载时 `disposeMcpService()` 杀掉所有进程树，
+  否则热重载会不断堆积引擎进程。
+
+### 异步构建（`src/build/`）的约定
+
+- **工具绝不等构建。** `cocos_build` 只把请求交给 `BuildManager` 并立刻返回 task handle。
+  一次 `web-mobile` 构建实测 2m41s，任何"等它跑完再回"的写法都会撞上工具调用超时。
+- **`exec.signal` 不能交给后台任务。** 它是**这次工具调用**的取消信号，工具一返回就可能
+  已经 abort。`BuildManager` 用自己的 `AbortController`，只有 `action: "cancel"`
+  和插件卸载会 abort 它。
+- **通知走 `exec.agent`，动态 import。** 完成时用
+  `await import('@deepseek-ai/dsh-llm')` 取 `createUserMessage`，`source` 用
+  `{kind:'plugin', plugin:'dsh-cocos-workbench'}`，然后 `agent.status === 'idle' ? followup : inject`。
+  `dsh-llm` / `dsh-agent` **不是**本包的声明依赖，所以只能运行时按需 import；
+  import 失败或没有 agent 时降级为只写日志（`cocos_build status` 仍能查到结果）。
+- **一个项目同时只跑一个构建。** Cocos builder 本身串行，第二个并发请求只会白等一分钟
+  然后报 `BUILD_BUSY` (37)，不如直接拒绝并给出正在跑的那个 taskId。
+- **降级只针对传输层。** 只有 `McpTransportError` / `DaemonStartError` / 没有 service
+  才降级到冷路径；构建真的失败（`data.code` 非 0）**不降级**——CLI 会以同样方式失败，
+  只会再花三分钟。
+- **日志路径自己指定。** MCP 与 CLI 两条路径都传绝对 `logDest`（`SchemaBuildRuntimeOptions`
+  有这个字段），所以日志位置是已知的，不需要猜 `<platform>-build-<时间戳>.log` 的名字。
+- **失败只回真因。** `src/build/log.ts` 从日志里按"根因形状"打分挑行，丢掉进度条、
+  `❌ Build failed` 这类无信息收尾行，也丢掉 `will use default value` 这种"builder 自己
+  修好了参数"的 WARN。回给模型的是一行原因 + 日志路径，不是整份日志。
+- **双码靠取值范围区分。** MCP 信封的 `code`（200/500）和 builder 的 `code`
+  （0/32/34/36/37/38/50）同名，`extractBuildResult` 用 `BUILDER_CODES` 白名单分辨，
+  否则 `{code:200,data:null}` 会被误读成"构建成功"。
+- **`ok` 跟随构建结果，`succeeded` 是唯一的成功判据。** `ok` 曾经只表示"请求被接受"，
+  结果模型看到 `ok:true` 就以为构建成功了（设计文档 §10.6 验收因此失败）。现在
+  `viewOf()` 里 `ok = task.phase !== 'failed'`、`succeeded = task.phase === 'success'`，
+  被拒请求两者都是 `false`。列表视图（`status` 不带 `taskId`）没有单一任务，`ok` 跟随
+  最近一个已结束的任务，且**不输出** `succeeded`。**新增任何"成功/失败"字段时，必须同时
+  改 `BUILD_OUTPUT_SCHEMA` 的 description——schema 是模型唯一能看到的契约。**
+
+### Web 工作台（`src/workbench/` + `src/client.js`）的约定
+
+- **同一 `(kind, path)` 只能注册一次。** DSH 的 `webServer.register()` 遇到重复会抛
+  `webserver: duplicate exact route "..."`，而插件加载期抛的错会被 `ctx.inject` 的
+  try/catch 吞掉——结果是**第二条路由静默消失**（表现为 `POST /settings` 永远 405）。
+  GET+POST 同一路径必须**一次注册、handler 内按 `methodOf(req)` 分发**。
+- **`statusFor()` 是 `Record<WorkbenchCode, number>` 全量表。** 18 个码一个不落，
+  新增码时编译器强制补行。`run.*` 前缀的码**故意答 200**（编排结果不是请求错误）。
+  路由里抛 `WorkbenchHttpError` 时**它的 `status` 覆盖全量表**——`project.invalid` 在表里
+  是 400，但 `POST /project` 的每一处抛错都显式写了 `status: 400`，这样即使有人把表改成
+  200 兜底，请求也仍然是 400（`verify-project-picker.mjs` 的负向对照 B 就守这条）。
+- **`settings.no-file` 在 `WB_CODES` 里，不在 `settings.ts` 里。** 线上值是
+  `'settings.no-file'`，逐字符不能改；放在 `types.ts` 让状态码映射只有一张表可读。
+- **写 `project.json` 只碰 `general.designResolution`。** 深合并：
+  `{...raw, general: {...raw.general, designResolution: {...raw.general?.designResolution, ...next}}}`。
+  写成 `{...raw, general: {designResolution: next}}` 会丢掉 `general` 的其它字段。
+- **先备份，再原子写，失败必须回滚。** 顺序是「读 → 校验 → `copyFileSync` 备份 →
+  写 `.tmp` → `renameSync` → 重读校验」，任一步失败从备份 `copyFileSync` 回去。
+  备份名 `<file>.bak-<YYYYMMDD-HHmmss>`（本地时间，同秒冲突加 `-2`..`-999`），
+  **永不自动清理**。
+- **序列化用 4 空格。** 与引擎自己的 `safeOutputJSON(file, data, { spaces: 4 })` 一致。
+  用 2 空格会让引擎下次保存时产生整文件 diff，把备份与人工 review 都变成噪音。
+- **客户端不解析 `code` 前缀。** `src/client.js` 只读 `body.ok` / `body.code` /
+  `body.message` / `body.hint`；`run.` 前缀是**服务端**分组手段。新增 `run.*` 码只改
+  `statusFor`，客户端不用动。
+- **路由基座的东西从 `routes.ts` 拿，别复制。** `json()` / `err()` / `readBody()` /
+  `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；复制一份就会
+  在信封格式或 loopback 判定上漂移。
+
+## 预览（`src/preview/`）的约定
+
+- **只伺服，不构建。** 产物目录或 `index.html` 缺失就直接拒绝并给出目录与
+  `cocos_build` 提示。返回一个必然 404 的 URL 是最坏的失败方式——模型会去猜为什么白屏。
+- **目录 URL 必须 301 到带尾斜杠的形式。** web-mobile 的 `index.html` 全是相对引用
+  （`style.css`、`src/import-map.json`、`System.import('./index.js')`），少了尾斜杠
+  浏览器会把相对路径解析到上一层。Location 用**绝对路径**（`/assets/`），
+  这样无论请求怎么来都对。
+- **路径逃逸防护分两道。** 先按文本拦（`..` 分段、反斜杠、NUL、盘符、UNC），
+  再 `resolve` 之后比前缀，最后 `realpathSync` **再比一次**——符号链接是文本检查
+  抓不到的第三条路。比前缀时 **root 与候选路径两边都要 `resolve`**：root 带尾斜杠、
+  混用 `/` 与 `\`、或含 `..` 段时仍指同一目录，只归一化候选会把它们误判成越界
+  （`isInside()` 曾漏掉这一步，`verify-preview.mjs` 的 A2 层就是它的回归守卫）。
+- **`127.0.0.1` + 只读。** 只绑回环，只接受 `GET`/`HEAD`；`Cache-Control: no-cache`
+  保证改完产物刷新就能看到，`X-Content-Type-Options: nosniff` 防止浏览器把
+  `text/javascript` 猜成别的。
+- **`Accept-Ranges` 是必需的。** 引擎 bundle 有 33 MB，浏览器会带 `Range` 请求；
+  不回 206 就得整包重下，预览会明显卡住。
+- **同一 `(项目, 平台)` 只一个服务器。** 重复 `start` 返回同一个 URL，不叠端口；
+  端口优先 7456，被占顺序扫 24 个，再被占交 OS（`notes` 记录实际端口）。
+- **生命周期挂在 `ctx.effect` 上。** `disposePreviewManager()` 关闭所有 socket 并
+  `closeAllConnections()`，`verify-preview.mjs` 的 D 层断言端口真的能再次 bind。
+- **注入只发生在 `/__device/game/`，原始 `/` 一个字节都不改。** 触摸 polyfill 是手机壳的需要，
+  不是游戏的需要；往原始产物里塞脚本会让「构建产物」与「预览效果」变成两回事，之后所有排错
+  失去基准。`verify-live-inject.mjs` 的 44 条断言里有专门两条对比这两个路径。
+- **手机壳的两个 iframe 最多只有一个持有文档。** 换帧顺序是「新帧 load 完成 → 淡入 → 旧的
+  淡出后**才**清 `src`」。顺序反了就会每保存一次多一个在跑的游戏实例（`verify-live-device.mjs`
+  的 7b/7c 断言这条）。
+- **真机比例与游戏比例分层。** `.cw-screen` 恒用 `PHONE_FRAME_RATIO`（横 2.1667 / 竖 0.4615），
+  与 `CONFIG.design.w/h` 解耦；`.cw-stage` 用 `fitStage()` 按设计比等比居中，黑边来自游戏设置。
+  旧断言「壳比 = 设计比」已反转，`verify-live-device.mjs` 的 S12a–f 与 `verify-live-preview.mjs`
+  第 9 组双断言一起守住这条（`NC1/NC2` 负向对照：改回 1.5 壳比或拉伸 stage 必翻红）。
+- **虚拟按键必须让「每个键的中心点命中它自己」。** `.cw-dpad`（132×132，4 个方向键）与
+  `.cw-fire`（72×72 圆）是 `.cw-pad` 下的两个**并列 flex item**，fire 绝不能是 dpad 的子元素
+  并用 `left/top` 定位——那样它会盖住 dpad 右上角，点 `▲` 中心会开火（本机实测 9 个采样点
+  6 个命中 `Space`，已修）。回归断言用 `elementFromPoint` 逐个键验，**不要用 `dispatchEvent`
+  代替**：它不做命中测试，遮挡缺陷正是这样活下来的。
+- **局域网默认关闭。** 不调 `POST /__device/lan` 之前只绑 `127.0.0.1`；开启后口令只认
+  `?k=<128 hex>` 或它换来的 `dshcocos` cookie，错口令 403 且响应体不泄漏真口令与 cookie 名；
+  30 分钟无请求自动关闭。
+- **资源监听 400 ms 防抖，忽略 `library/` `temp/` `build/` `profiles/`。** 一次保存会触发多个
+  文件系统事件，不防抖会连着重构；同时保留 5 个窗口（2 s）的持续变化仍会 flush，不会因为
+  一直有事件而永远不触发。
+
+## 排错
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `cocos_ping` 报 unknown tool | 插件没加载 | 确认 `dsh.profile.bundles` 含 `dsh-cocos-workbench`；装了 bundle 后 hmr 会自动热挂载，若 `dsh plugin add` 把依赖装进了 `node_modules` 但 `bundles` 没变（少见），**重启 DSH** 一次 |
+| `cocos_doctor` 报 `Cannot find the DSH-bundled Node 24 runtime` | 探测不到内置 runtime | 检查 `DSH_NODE_EXECUTABLE` / `DSH_INSTALL_DIR` 是否指向真实安装；或在插件配置里显式给 `nodePath` |
+| `cocos_doctor` 报 `reports NODE_MODULE_VERSION 141, but ... 137` | 插件配置的 `nodePath` 指到了系统 Node | 删掉配置里的 `nodePath`，用内置 runtime |
+| `cocos_doctor` 说 `required files: MISSING` | 引擎源码没编译 | 按 `fix` 行给的命令跑（`compiler:engine` 在 CLI 仓库、`build:declaration` 在引擎仓库） |
+| `cocos_doctor` 说 `toolchain: incomplete` | `static/tools` 缺 essential 工具 | 在 cocos-cli 仓库跑 `npm run download-tools` |
+| `cocos_doctor` 警告 `engine-sdk.json is absent` | 引擎是源码树，未打包 SDK | 想消除警告就在 cocos-cli 仓库跑 `npm run pack:engine-sdk`；不跑也能构建 |
+| 会话里看不到 Cocos 提示段 | 插件没加载，或 `inject` 缺 `systemPrompt` | 先 `cocos_ping`；插件活着时 section 会在**下一个模型步**出现（本会话已实测，无需重启）；`verify:prompt` 可独立验证 section 是否注册 |
+| 提示里的 `Project:` / `Engine:` 仍是 `not probed yet` | 本会话还没调过 `cocos_doctor` | 正常：section 的 `text` 是 provider，首轮 doctor 之后自动补上版本与路径，无需重装 |
+| `pending (waiting for service: tools)` | 插件树里没有 tools 服务 | `dsh-base` 没作为 bundle 挂上；检查 profile 的 `bundles` |
+| `pending (waiting for service: systemPrompt)` | 插件树里没有 system-prompt 服务 | 同上：`dsh-base` 里 `id: system-prompt` 那行没进合成结果 |
+| `'pnpm' is not recognized` | PATH 无 pnpm | 见上文「前置」 |
+| `NODE_MODULE_VERSION 137 vs 141` | Node ABI 不匹配 | 用 DSH 自带 Node |
+| 改了源码没变化 | 三件事都可能：①没 `npm run build`；②`file:` 装进 profile 的是快照，源改了副本不变（见「重新安装」）；③hmr 只监听 profile 的 package.json / cordis.patch.yml，**不监听插件模块文件**（web profile 的 `hmr.root` 是 `[]`） | 先 `npm run build`，再重装（跨盘快照不同步）；若日志里有 `changed modules keep running their previous code until a restart` 则重启 DSH |
+| 插件树报 `credential ... must be a string` | `~/.dsh/.credentials.yaml` 格式问题 | 与本插件无关；验证脚本已用临时 `DSH_HOME` 隔离 |
+| `daemon.start-failed: ... did not answer initialize within 60s` | 冷启动超预算（实测 20-100s，取决于引擎与磁盘） | 调大 `startupTimeoutMs`；用 `cocos_mcp_status` 看 `logTail` |
+| `did not answer initialize` 且 log 里有 `NODE_MODULE_VERSION` | 用系统 Node 跑了 CLI | 配置 `nodePath` 指向 DSH 自带 Node 24 |
+| 406 `Not Acceptable: Client must accept both ...` | `Accept` 头缺一个类型 | 用 `McpClient`，不要自己写 fetch |
+| 端口 9527 上跑着旧进程 | 之前的 daemon 没清掉 | `cocos_mcp_status` 带 `action: "stop"`，或 `taskkill /T /F` 那个 pid |
+| `MCP error -32602: Invalid arguments ... "options" Required` | 该工具的参数包在 `options` 里 | 看报错里的 zod issue，改成 `{options:{...}}`；或改用 `cocos_scene_*` 包装工具 |
+| `cocos_mcp_list` 返回 0 个匹配 | 关键词太窄 | 不带 keyword 先看分组计数，再换更宽的词（`scene` / `assets` / `prefab`） |
+| `node not found at path: X` | 节点路径不存在或场景没打开 | 先 `cocos_scene_query`（`target: "current"`）确认场景已打开，再按路径读 |
+| 引擎进程残留（`start-mcp-server` 还在） | 只杀了直接子进程 | 只能走 `killProcessTree()`；手杀用 `taskkill /PID <pid> /T /F` |
+| `cocos_build` 秒回 `running` 但很久没通知 | 构建本来就要 1-3 分钟；也可能没有 agent 通道 | `cocos_build` 带 `taskId` 查 `status`；插件在非 agent 环境（脚本）里只写日志 |
+| `cocos_build` 失败只说 `Build failed!` | 日志里没挖到根因行 | 按返回的 `logPath` 打开日志；`errorLine` 为空说明 builder 在写日志前就挂了 |
+| 空项目构建报 `startScene("") validation failed` | 项目里没有场景资产 | 先 `cocos_scene_create` 建一个场景（或让 `cocos_create` 自动补），再构建 |
+| `cocos_create` 报 `A Cocos project already exists at ...` | 目标目录已有 `package.json` | 正常：不会覆盖。换个目录，或直接再调一次 `cocos_create` 让它只补场景 |
+| `cocos_create` 报 `Pass the scene name without the ".scene" extension` | `sceneName` 带了扩展名 | `sceneName` 只要基名（`Main`，不是 `Main.scene`） |
+| `cocos_create` 报 `contains a character the asset database cannot use` | 场景名含 `\ / : * ? " < > \|` | 换成资产库能当文件名的名字 |
+| `cocos_create` 报 `the Cocos toolchain could not be resolved` | 内置 Node / CLI / 引擎探测失败 | 先跑 `cocos_doctor`，按它给的带 cwd 的修复命令处理 |
+| `cocos_create` 成功但 `buildable: false` | 场景步骤失败（MCP 没起来 / 模板不存在） | 看 `reason`：MCP 问题用 `cocos_mcp_status`；随后再调一次 `cocos_create` 补场景 |
+| `cocos_create` 卡很久才返回 | 首次 `scene-create` 要付 MCP 冷启动（22-40s）+ 引擎初始化 | 正常；预算由 `sceneTimeoutMs`（默认 300s）控制 |
+| `cocos_create` 返回 `Main.scene already existed; reused it.` | 场景已存在，幂等复用 | 正常 warning，不是失败 |
+| 右侧栏没有 `Cocos` 工作台 guide 卡片 / tab（会话标题栏本就**不该**有图标） | 客户端 bundle 没加载（宿主侧通常没问题） | 按「[工作台不生效时，按这个顺序查](#工作台不生效时按这个顺序查)」四步走：`dsh.client.platform` → `lib/client.js` 是否存在 → `.ignored` 是否躺着被移走的 bundle → 刷新页面 |
+| 工作台打不开，`GET /plugins/dsh-cocos-workbench/state` 返回 404 | 宿主侧插件没起来（不是客户端问题） | 先 `cocos_ping`；再 `dsh --profile web --dump-config \| grep -A6 'id: cocos4'` 确认 entry 在合成结果里 |
+| 工作台显示「未选择项目」 | profile 的 `cocos4` 条目里没有 `projectPath` | 在 profile 的 `cordis.patch.yml` 里给 `- id: cocos4` 加 `projectPath`，或先用 `cocos_create` 让项目成为 session 默认 |
+| 参数页点保存报 `settings.no-file` | 项目里没有 `settings/v2/packages/project.json` | 先用 `cocos_create` 建项目（它写这些 settings） |
+| 参数页点保存报 `settings.write-failed` | 写盘失败（本机实测过一次 `EPERM: rename ...tmp -> project.json`） | **已自动回滚**，`message` 里有备份路径；再点一次通常就成功（瞬时冲突）。要手工恢复就 `cp <file>.bak-<ts> <file>` |
+| `▶ 运行` 后 iframe 一片白，但直连 `http://127.0.0.1:7456/` 是好的 | 产物没问题，问题在手机壳 | 看 `GET /__device/state` 的 `ready` 与 `lastError`；再确认 iframe 高度不是 150 px（`.cw-body` 必须是 flex column） |
+| 预览提示「nothing to preview」/ 404 | **构建失败会先清空 `build/<platform>/` 再编译**，失败后 `index.html` 一起没了 | 这是 Cocos CLI 的真实行为，不是插件 bug。重新点运行（或 `cocos_build { action: "start" }`）重建 |
+| 点虚拟 `▲` 却在开火 | 键位遮挡：`.cw-fire` 曾是 `.cw-dpad` 子元素，72×72 圆盖住 132 盒右上角 | 已修（fire 改为并列 flex item）。回归断言在 `verify-live-device.mjs` 的 1b/1c，用 `elementFromPoint` 验，别用 `dispatchEvent` |
+| 手机扫码 403 | 链接里的 `?k=` 被截断/改写，或 `lan/stop` 后旧链接失效 | 重新 `POST /__device/lan` 拿新链接 |
+| 手机能打开页面但没画面 | 不在同一网段，或防火墙挡了随机端口 | 端口是 `POST /__device/lan` 返回的 `port`（**不是 7456**），放行它 |
+| 改资源后不自动重建 | `实时 关`，或改的路径在忽略列表里（`library/` `temp/` `build/` `profiles/`） | 点「实时 开」；只改 `assets/` 下的文件才会触发 |
+| 参数页改了分辨率但引擎不认 | 引擎读的是自己那份 settings | 保存后重新构建；`project.json` 的其它字段一律没动，所以不会破结构 |
+| `POST /settings` 永远 405 | 同一路径注册了两次，第二条被宿主拒绝后静默丢弃 | 只在 handler 内按 method 分发，见「[Web 工作台的约定](#web-工作台srcworkbench--srcclientjs的约定)」 |
+| 工作台内嵌 iframe 里 `canvas` 是 null / `paused: true` / 截图全黑 | **三个都是测量假象**：跨源 iframe 在 Chromium 里是 out-of-process（父页面读不到 contentDocument）、`document.hidden` 让 Cocos 主动暂停、WebGL 无 `preserveDrawingBuffer` 时 `drawImage` 读回恒黑 | **不要据此判定游戏没渲染**。用 CDP `Target.setAutoAttach` 挂到子进程读，并用 `cc.game.getTotalFrames()` 是否递增判断。详见「[内嵌 iframe 的三个假故障](#内嵌-iframe-的三个假故障与一条真因本机实测--独立探针2026-11-24)」 |
+| 工作台内嵌 iframe 只有 150px 高 | 真因：`.cw-body` 是 `display:block`，`.cw-frame` 的 `flex: 1 1 auto` 不生效，iframe 退回默认 150px | 已修（t47）；临时验证可用 `打开预览 ↗` 直连 7456 |
+| 去掉 iframe 的 `allow-same-origin` 后 canvas 变 0×0、`cc` 起不来 | 去掉后子页面是 opaque origin，引擎初始化失败 | **不要删这个属性**；收紧 sandbox 时保持 `allow-same-origin` |
+| `POST /run` 返回 `ok:true` 但 `code: "run.build-failed"` | **设计如此**：编排结果不是请求错误，HTTP 200 + payload 里的 `code` | 读 `data.logPath` 与 `errorLine`；`run.*` 前缀只在服务端用于分组 |
+| `cocos_build` 报 `build.busy` | 同项目已有一个构建在跑 | 等它结束，或用返回的 taskId `cancel` |
+| `cocos_build` 返回 `ok:true` 但其实构建失败了 | 读到的是旧版本插件（`ok` 曾只表示"请求被接受"） | 读 `succeeded`（只有它才是成功判据），并确认插件已重新 `npm run build` + 重装；新版 `ok` 在 `phase==='failed'` 时是 `false` |
+| `cocos_build` 走了 `cli` 而不是 `mcp` | daemon 不可用（没起、起失败、传输错） | 看 `notes` 里的降级原因；先 `cocos_mcp_status`（`action:"start"`）把 daemon 拉起来 |
+| `cocos_build` 超时（10 分钟） | 原生平台（android/ios）构建可能更久 | 传更大的 `timeoutMs` |
+| 构建产物大小是 `approximate` | 目录项超过 20000 或深度超过 12 | 正常，`notes` 会说明；只影响体积统计不影响产物 |
+| `cocos_preview` 报 `preview.no-build` | 产物目录不存在 | 先 `cocos_build`（同一个 `platform`），再 `cocos_preview` |
+| `cocos_preview` 报 `preview.no-index` | 该平台产物没有 `index.html`（原生平台） | 预览只对 web 产物有意义，用 `web-mobile` / `web-desktop` |
+| **改完代码后预览突然「nothing to preview」，页面 404** | **上一次构建失败把 `build/<platform>/` 清空了。** Cocos CLI 的构建流程是「先清目录，再编译」——一次失败构建（脚本语法错、`startScene("")` 的 exit 34、工具链中途失败）会把已经产出的 `index.html` 一起删掉，所以之后所有预览都看不到东西。**这是 Cocos 构建流程的真实行为，不是插件 bug** | 重新点一次「运行」或 `cocos_build { action: "start" }` 重建；产物缺失时 `cocos_preview` 会明确回 `preview.no-build`（而不是给你一个必然 404 的 URL），按它的提示重建即可 |
+| 预览页面白屏、控制台 404 | 直接访问了不带尾斜杠的目录 URL，或产物被改过 | 用返回的 `url`（已带尾斜杠）；改完产物刷新即可，响应是 `no-cache` |
+| `cocos_preview` 用了非 7456 端口 | 7456 被占（Cocos 编辑器常占） | 正常，`notes` 会说明；也可显式传 `port` |
+| 预览 URL 打不开 | 服务器只绑 `127.0.0.1` | 这是有意的；从别的机器访问请用端口转发 |
+| `preview.unavailable` | 插件没加载 | 先 `cocos_ping` 确认插件活着；没活就按上一条处理（查 `bundles` → 必要时重启） |
+| `cocos-cli: NOT FOUND`（装进 profile 之后） | 探测链第 3 级在 profile 布局下必然落空，且没配第 ①/② 级 | 在 profile 的 `cordis.patch.yml` 里补 `cliPath` / `enginePath`，或导出 `COCOS_CLI_PATH` / `COCOS_ENGINE_PATH`；见「装进 profile 后必须配置」 |
+| 改了源码、`npm run build` 通过，但插件行为没变 | `file:` 装进 profile 的是**快照**，源目录改了它不会跟着变（跨盘时连已有文件也不同步） | `dsh plugin remove dsh-cocos-workbench` → `dsh plugin add "file:<绝对路径>"` 重装；见「重新安装」一节 |
+| `dsh plugin remove` + `add` 之后，11 个工具和 `/cocos` **一起消失**，而 `dsh --profile web --dump-config` 里明明有 `- id: cocos4` | 合成配置正确，但**运行时 Loader 里没有这个 entry**：宿主启动时建立 entry 集，那次 `remove`/`add` 改的是 `node_modules`，宿主没有重新对账就还是只认启动快照。实测：宿主 09:16 启动、插件 10:28 重装，此后 `/cocos` 二十多分钟一直当普通聊天 | 先判定：`cordis_inspect_query` host `Config/listConfigs { name: "dsh-cocos-workbench" }` 返回 **`total: 0` = 根本没加载**。`total: 1` 才算在 Loader 里；`status: "absent"` 只表示「没有可投影的 Config schema」，不代表没加载（`windows-mcp-plugin` 也是 `absent` 而工具正常）。修法：`touch` profile 的 `cordis.patch.yml`（追加一个换行再立刻撤回，净字节不变、只更新 mtime）逼 watcher 重新对账，数秒后 `total` 变 1；仍不行就重启 DSH |
+| 主会话 `/cocos off` 了，但队员（子 agent）还能调 `cocos_*` | 只给父 scope 加了 mask，没给子 scope 加——子 scope 与父是**兄弟**（`bindScopeParent(agentKey, standing.key)`），父的 restriction 到不了子 | 每个 agent 都要在自己的 `agent.ctx` 上加 mask（`src/gating/gate.ts` 的 `applyToAgent`）；继承靠 session lineage 逐 agent 重推，别指望 scope 链；见「scope 拓扑真相」 |
+| `/cocos off` 之后 `/cocos on` 拿不回工具 | 叠了孤儿 mask：`restrict()` 同步触发 `tools/change`，监听器重入 `reapply()` 时每层多叠一个、丢了 disposer | 新版用 `applying` 断递归；确认没有别的插件也在该 scope 上 `restrict` 同一批名字 |
+| `/cocos` 命令不存在，但工具正常 | 宿主没提供 `commands` 服务；命令走的是 `ctx.inject(['commands'])` 子 fiber（pending 不影响主插件） | 确认 `dsh-base` 里 `dsh-commands` 那行进了合成结果：`dsh --profile <p> --dump-config \| grep -n dsh-commands` |
+| `/cocos off` 敲下去变成了普通聊天，模型收到一条内容为 `/cocos off` 的消息 | 描述符没声明 `input`。客户端 `dsh-client-ui-commands` 的 `matchEnter` 里 `if (desc.input !== void 0) return { claim: leadingClaim(desc, session) }`，紧接着 `if (!bare) return void 0`——**带参数又没有 `input` 的行会被让给模型** | 注册时必须有 `input: { hint: '[status \| on \| off [--stop] \| reset]' }`（`src/gating/command.ts`）。不带参数时本来就能进（`bare` 分支），所以只测 `/cocos` 发现不了这个 bug。`verify:gating` 有一条专门断言描述符带 `input` 且 hint 含 `off`；对照 `/compact` 就是没有 `input` 的反例 |
+| `/cocos off` 之后系统提示还在 | 读到的是旧版插件（`registerSystemPrompt` 的 `text` 还是常量字符串） | `npm run build` 后重装（`file:` 装的是快照），再看 `verify:gating` 的第 7 组断言 |
+| `/cocos off --stop` 说 `Engine processes were kept: build task … is still running` | 有构建在跑。构建持有子进程和写了一半的输出目录，中途杀掉会留下坏状态 | 等构建结束（`cocos_build { action: "status", taskId }`）再敲一次；工具已经按 `off` 隐藏了，这只是没杀进程 |
+| `/cocos off --stop` 之后第一次场景操作卡 20–30 秒 | 正常：daemon 被杀光了，这一次调用要冷启动一个新的 | 想避免冷启动就别用 `--stop`，只用 `off` 隐藏工具（进程保留，随时可用） |
+| `--stop` 之后引擎进程还在 | 要么回收被构建拒绝了（看回复里有没有 `were kept`），要么匹配到了别的会话的 daemon | `Get-CimInstance Win32_Process -Filter "Name='node.exe'" \| ? CommandLine -like '*start-mcp-server*'` 对照项目路径；`cocos_mcp_status { action: "status" }` 看本会话还有几条 |
+| 装了 `hidden: true` 但新会话照样看得到工具 | profile patch 里 `id` 写错（覆盖不到 `cocos4` 那行），或改的是插件的 bundle patch 而不是 profile 的 patch | `dsh --profile <p> --dump-config \| grep -n -A5 "id: cocos4"` 确认 `hidden: true` 真的在合成结果里 |
+| 装/卸插件后某些插件静默失效 | pnpm reconcile 把 untracked bundle 搬进了 `node_modules/.ignored/`，但它们仍在 `bundles` 里 | 把 `.ignored/` 下各目录 `mv` 回 `node_modules/`；见「安装后必须检查」 |
+
+## License
+
+MIT

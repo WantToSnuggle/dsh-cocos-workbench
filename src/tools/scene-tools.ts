@@ -1,0 +1,453 @@
+/**
+ * Model-facing scene tools — the **first layer** of the tool layering.
+ *
+ * The Cocos MCP server exposes 105 tools. Registering all of them would flood
+ * the model's context with schemas it almost never needs, so only the three
+ * high-frequency scene operations are registered directly:
+ *
+ * - `cocos_scene_create` — create a scene asset (`scene-create`).
+ * - `cocos_scene_node` — create / update / delete one node
+ *   (`scene-create-node-by-type`, `scene-update-node`, `scene-delete-node`,
+ *   merged behind one `action` argument).
+ * - `cocos_scene_query` — read the open scene or one node
+ *   (`scene-query-current`, `scene-query-node`).
+ *
+ * Everything else stays reachable through the escape hatch
+ * (`cocos_mcp_call`) after discovery through `cocos_mcp_list`.
+ *
+ * Two server quirks these wrappers hide:
+ *
+ * 1. **`options` nesting.** Most Cocos tools declare a single `options`
+ *    parameter, so the wire arguments are `{ options: {...} }`, not flat.
+ * 2. **`db://` URLs.** Asset locations are `db://` URLs rooted at the project's
+ *    asset database: a directory is `db://assets`, an asset is
+ *    `db://assets/Main.scene`. Only `[A-Za-z0-9_-./]` may follow `db://`.
+ *
+ * @module dsh-cocos-workbench/tools/scene-tools
+ */
+
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-tools'
+import type { Context } from '@deepseek-ai/cordis'
+import type { McpToolOutcome } from '../daemon/types.js'
+import { getMcpService } from '../mcp.js'
+import { COCOS_SCENE_CREATE, COCOS_SCENE_NODE, COCOS_SCENE_QUERY } from '../gating/names.js'
+import { describeError } from './mcp-tools.js'
+
+/**
+ * `NodeType` values accepted by `scene-create-node-by-type`.
+ *
+ * Mirrors `src/core/scene/common/node.ts` in cocos-cli; the server rejects any
+ * other spelling, so the enum is closed here as well.
+ */
+const NODE_TYPES = [
+  'Empty',
+  'Terrain',
+  'Camera',
+  'Sprite',
+  'SpriteSplash',
+  'Graphics',
+  'Label',
+  'Mask',
+  'Particle',
+  'TiledMap',
+  'Capsule',
+  'Cone',
+  'Cube',
+  'Cylinder',
+  'Plane',
+  'Quad',
+  'Sphere',
+  'Torus',
+  'Button',
+  'Canvas',
+  'EditBox',
+  'Layout',
+  'PageView',
+  'ProgressBar',
+  'RichText',
+  'ScrollView',
+  'Slider',
+  'Toggle',
+  'ToggleGroup',
+  'VideoPlayer',
+  'WebView',
+  'Widget',
+  'Light-Directional',
+  'Light-Sphere',
+  'Light-Spot',
+  'Light-Probe-Group',
+  'Light-Reflection-Probe',
+] as const
+
+/** Render budget for one scene payload; deeper queries stay on the escape hatch. */
+const RENDER_LIMIT = 6_000
+
+/** A `{x,y,z}` triple, as accepted by node position/rotation/scale. */
+interface Vec3 {
+  x: number
+  y: number
+  z: number
+}
+
+/** Flattened Cocos result envelope, shared by the three scene tools. */
+interface SceneOutcome {
+  ok: boolean
+  tool: string
+  code?: number
+  reason?: string
+  data?: JsonValue
+  text?: string
+}
+
+/** Output schema shared by every scene tool (kept literal for the validator). */
+const SCENE_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', description: 'True when the Cocos operation reported success (code < 400).' },
+    tool: { type: 'string', description: 'Underlying MCP tool that was invoked.' },
+    code: { type: 'integer', description: 'Business status code from the Cocos result envelope (200 = success).' },
+    reason: { type: 'string', description: 'Failure reason from the Cocos result envelope.' },
+    data: { type: 'json', description: 'Business payload returned by the Cocos tool.' },
+    text: { type: 'string', description: 'Raw server text, set only when there is no structured payload.' },
+  },
+} as const
+
+/** Project one MCP outcome onto the scene tools' output shape. */
+function toSceneOutcome(tool: string, outcome: McpToolOutcome): SceneOutcome {
+  const output: SceneOutcome = { ok: outcome.ok, tool }
+  if (outcome.code !== undefined) output.code = outcome.code
+  if (outcome.reason !== undefined) output.reason = outcome.reason
+  if (outcome.data !== undefined) output.data = outcome.data as JsonValue
+  else if (outcome.text !== '') output.text = outcome.text
+  return output
+}
+
+/** Failure shape for local validation and transport errors. */
+function failure(tool: string, reason: string): SceneOutcome {
+  return { ok: false, tool, reason }
+}
+
+/** One-line/JSON renderer shared by the scene tools. */
+function renderSceneOutcome(_args: unknown, value: SceneOutcome) {
+  if (!value.ok) {
+    const code = value.code === undefined ? '' : ` (code ${value.code})`
+    return [{ type: 'text' as const, text: `${value.tool} failed${code}: ${value.reason ?? 'no reason given'}` }]
+  }
+  const header = `${value.tool} ok${value.code === undefined ? '' : ` (code ${value.code})`}`
+  const payload = value.data === undefined
+    ? (value.text ?? '')
+    : JSON.stringify(value.data, null, 2)
+  const body = payload.length > RENDER_LIMIT
+    ? `${payload.slice(0, RENDER_LIMIT)}\n… (truncated; call cocos_mcp_call with a narrower query for the rest)`
+    : payload
+  return [{ type: 'text' as const, text: `${header}\n${body}` }]
+}
+
+/**
+ * Call one MCP tool, converting a thrown RPC/transport error into a result.
+ *
+ * Business failures already come back as `ok: false`; this only catches the
+ * JSON-RPC layer (unknown tool, zod argument rejection, dead server), whose
+ * message is passed through verbatim because it carries the zod issue array.
+ */
+async function callScene(
+  tool: string,
+  args: Record<string, unknown>,
+  options: { project?: string; timeoutMs?: number; signal?: AbortSignal },
+): Promise<SceneOutcome> {
+  const callOptions: { projectPath?: string; timeoutMs?: number; signal?: AbortSignal } = {}
+  if (options.project !== undefined) callOptions.projectPath = options.project
+  if (options.timeoutMs !== undefined) callOptions.timeoutMs = options.timeoutMs
+  if (options.signal !== undefined) callOptions.signal = options.signal
+  try {
+    const outcome = await getMcpService().mcpCall(tool, args, callOptions)
+    return toSceneOutcome(tool, outcome)
+  } catch (error) {
+    return failure(tool, describeError(error))
+  }
+}
+
+/** Drop `undefined` entries so the server sees only the arguments we mean. */
+function compact(source: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
+/** `cocos_scene_create`: create a scene asset from a Cocos template. */
+const sceneCreateTool = defineTool({
+  name: COCOS_SCENE_CREATE,
+  description:
+    'Create a new scene asset in a Cocos Creator project (MCP tool `scene-create`). '
+    + '`dbURL` is the target folder as an asset-database URL: the project asset root is `db://assets`, '
+    + 'a subfolder is `db://assets/scenes`. Only characters A-Z a-z 0-9 _ - . / may follow `db://`. '
+    + '`baseName` is the asset name without the `.scene` extension. `templateType` picks the template: '
+    + '"2d" (UI scene, the default), "3d" (3D scene) or "quality" (high-quality pipeline). '
+    + 'Returns {assetName, assetUuid, assetUrl, assetType}; use assetUrl with `cocos_mcp_call` → '
+    + '`scene-open` to open it. Creating a scene does NOT open it.',
+  parameters: {
+    baseName: {
+      type: 'string',
+      required: true,
+      description: 'Scene asset name without extension, e.g. "Main". Must be unique in the target folder.',
+    },
+    dbURL: {
+      type: 'string',
+      description: 'Target folder as a db:// URL. Defaults to "db://assets" (the project asset root).',
+    },
+    templateType: {
+      type: 'string',
+      enum: ['2d', '3d', 'quality'],
+      description: 'Scene template. Defaults to "2d".',
+    },
+    project: {
+      type: 'string',
+      description: 'Absolute path to the Cocos project. Defaults to the session project.',
+    },
+    timeoutMs: {
+      type: 'integer',
+      description: 'Timeout in milliseconds. Defaults to 120000.',
+    },
+  },
+  output: {
+    schema: SCENE_OUTPUT_SCHEMA,
+    render: renderSceneOutcome,
+  },
+  async execute(args, exec) {
+    const dbURL = args.dbURL ?? 'db://assets'
+    if (!dbURL.startsWith('db://')) {
+      return failure('scene-create', `dbURL must start with "db://" (for example "db://assets"), got "${dbURL}".`)
+    }
+    return callScene(
+      'scene-create',
+      { options: compact({ dbURL, baseName: args.baseName, templateType: args.templateType }) },
+      { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal },
+    )
+  },
+  presentCall(args) {
+    return { card: 'generic', title: `cocos_scene_create ${args.baseName}`, kind: 'execute' }
+  },
+})
+
+/** `cocos_scene_node`: create, update or delete one node in the open scene. */
+const sceneNodeTool = defineTool({
+  name: COCOS_SCENE_NODE,
+  description:
+    'Create, update or delete ONE node in the scene that is currently open in the Cocos editor. '
+    + 'Pick the operation with `action`:\n'
+    + '- "create" → `scene-create-node-by-type`. `path` is the PARENT path ("/" is the scene root, '
+    + '"Canvas" is a child of the root); pass `insertSide` ("before"/"after") to instead place the new '
+    + 'node beside the sibling at `path`. `nodeType` is required (e.g. "Sprite", "Label", "Canvas", '
+    + '"Camera", "Empty"). Missing intermediate nodes are created automatically.\n'
+    + '- "update" → `scene-update-node`. `path` is the node itself; supply `name` to rename and/or any of '
+    + '`position`, `rotation` (Euler angles, degrees), `scale`, `active`, `layer`, `mobility`.\n'
+    + '- "delete" → `scene-delete-node`. `path` is the node itself.\n'
+    + 'Paths are node paths only — never append a component type (not "Canvas/Node1/cc.Label"); use '
+    + '`cocos_mcp_call` → `scene-query-component` for components. Names may not contain / \\ : * ? " < > |. '
+    + 'A scene must be open first (`scene-open`); node creation returns the new node path.',
+  parameters: {
+    action: {
+      type: 'string',
+      required: true,
+      enum: ['create', 'update', 'delete'],
+      description: 'Operation to perform: create, update or delete.',
+    },
+    path: {
+      type: 'string',
+      required: true,
+      description:
+        'Node path. For "create": the parent path ("/" = scene root, "Canvas" = child of root), or the '
+        + 'sibling anchor when insertSide is set. For "update"/"delete": the node path itself.',
+    },
+    nodeType: {
+      type: 'string',
+      enum: NODE_TYPES,
+      description: 'Node type for "create" (required there), e.g. "Sprite", "Label", "Canvas", "Empty".',
+    },
+    name: {
+      type: 'string',
+      description: 'Node name for "create"; new name for "update". Characters / \\ : * ? " < > | are not allowed.',
+    },
+    insertSide: {
+      type: 'string',
+      enum: ['before', 'after'],
+      description: 'For "create": insert beside the sibling at `path` instead of appending inside it.',
+    },
+    workMode: {
+      type: 'string',
+      enum: ['2d', '3d'],
+      description: 'For "create": 2D or 3D node mode. Defaults to the project/scene mode.',
+    },
+    keepWorldTransform: {
+      type: 'boolean',
+      description: 'For "create"/"delete": preserve the world transform across the operation.',
+    },
+    position: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        x: { type: 'number', description: 'X in local space.' },
+        y: { type: 'number', description: 'Y in local space.' },
+        z: { type: 'number', description: 'Z in local space.' },
+      },
+      description: 'Position for "create" (initial) or "update" (new value).',
+    },
+    rotation: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        x: { type: 'number', description: 'Euler angle around X, in degrees.' },
+        y: { type: 'number', description: 'Euler angle around Y, in degrees.' },
+        z: { type: 'number', description: 'Euler angle around Z, in degrees.' },
+      },
+      description: 'Euler rotation (degrees) for "update".',
+    },
+    scale: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        x: { type: 'number', description: 'X scale.' },
+        y: { type: 'number', description: 'Y scale.' },
+        z: { type: 'number', description: 'Z scale.' },
+      },
+      description: 'Local scale for "update".',
+    },
+    active: { type: 'boolean', description: 'For "update": node active flag.' },
+    layer: { type: 'integer', description: 'For "update": layer bitmask the node belongs to.' },
+    mobility: {
+      type: 'integer',
+      enum: [0, 1, 2],
+      description: 'For "update": 0 = Static, 1 = Stationary, 2 = Movable.',
+    },
+    project: {
+      type: 'string',
+      description: 'Absolute path to the Cocos project. Defaults to the session project.',
+    },
+    timeoutMs: { type: 'integer', description: 'Timeout in milliseconds. Defaults to 120000.' },
+  },
+  output: {
+    schema: SCENE_OUTPUT_SCHEMA,
+    render: renderSceneOutcome,
+  },
+  async execute(args, exec) {
+    const options = { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal }
+
+    if (args.action === 'create') {
+      if (args.nodeType === undefined) {
+        return failure('scene-create-node-by-type', 'action "create" requires `nodeType`, e.g. "Sprite" or "Empty".')
+      }
+      const createOptions = compact({
+        path: args.path,
+        nodeType: args.nodeType,
+        name: args.name,
+        insertSide: args.insertSide,
+        workMode: args.workMode,
+        keepWorldTransform: args.keepWorldTransform,
+        position: args.position as Vec3 | undefined,
+      })
+      return callScene('scene-create-node-by-type', { options: createOptions }, options)
+    }
+
+    if (args.action === 'update') {
+      const properties = compact({
+        position: args.position as Vec3 | undefined,
+        rotation: args.rotation as Vec3 | undefined,
+        scale: args.scale as Vec3 | undefined,
+        active: args.active,
+        layer: args.layer,
+        mobility: args.mobility,
+      })
+      if (args.name === undefined && Object.keys(properties).length === 0) {
+        return failure(
+          'scene-update-node',
+          'action "update" needs at least one change: `name` or one of position/rotation/scale/active/layer/mobility.',
+        )
+      }
+      const updateOptions = compact({
+        path: args.path,
+        name: args.name,
+        properties: Object.keys(properties).length === 0 ? undefined : properties,
+      })
+      return callScene('scene-update-node', { options: updateOptions }, options)
+    }
+
+    const deleteOptions = compact({ path: args.path, keepWorldTransform: args.keepWorldTransform })
+    return callScene('scene-delete-node', { options: deleteOptions }, options)
+  },
+  presentCall(args) {
+    return { card: 'generic', title: `cocos_scene_node ${args.action} ${args.path}`, kind: 'execute' }
+  },
+})
+
+/** `cocos_scene_query`: read the open scene, or one node inside it. */
+const sceneQueryTool = defineTool({
+  name: COCOS_SCENE_QUERY,
+  description:
+    'Read the scene that is currently open in the Cocos editor. Pick the scope with `target`:\n'
+    + '- "current" (default) → `scene-query-current`: the open scene/prefab itself. Returns its name, '
+    + 'prefab info and children. When no scene is open the call still succeeds but returns no data and '
+    + 'reason "No scene is currently open.".\n'
+    + '- "node" → `scene-query-node`: one node. `path` is a node path such as "Canvas/Button" ("/" is the '
+    + 'root). Set `includeChildren` to get child identifiers and `includeComponents` to get the component '
+    + 'list. Never append a component type to the path.\n'
+    + 'Use this before `cocos_scene_node` to confirm a path exists. For component details use '
+    + '`cocos_mcp_call` → `scene-query-component`.',
+  parameters: {
+    target: {
+      type: 'string',
+      enum: ['current', 'node'],
+      description: 'What to read: "current" (default) = open scene, "node" = one node at `path`.',
+    },
+    path: {
+      type: 'string',
+      description: 'Node path for target "node", e.g. "Canvas" or "Canvas/Button". "/" is the scene root.',
+    },
+    includeChildren: {
+      type: 'boolean',
+      description: 'For target "node": include the child node identifiers. Defaults to false.',
+    },
+    includeComponents: {
+      type: 'boolean',
+      description: 'For target "node": include the component identifiers. Defaults to false.',
+    },
+    project: {
+      type: 'string',
+      description: 'Absolute path to the Cocos project. Defaults to the session project.',
+    },
+    timeoutMs: { type: 'integer', description: 'Timeout in milliseconds. Defaults to 120000.' },
+  },
+  output: {
+    schema: SCENE_OUTPUT_SCHEMA,
+    render: renderSceneOutcome,
+  },
+  async execute(args, exec) {
+    const options = { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal }
+    if ((args.target ?? 'current') === 'current') {
+      return callScene('scene-query-current', {}, options)
+    }
+    if (args.path === undefined || args.path.trim() === '') {
+      return failure('scene-query-node', 'target "node" requires `path`, e.g. "Canvas/Button" ("/" is the root).')
+    }
+    const queryOptions = compact({
+      path: args.path,
+      includeChildren: args.includeChildren,
+      includeComponents: args.includeComponents,
+    })
+    return callScene('scene-query-node', { options: queryOptions }, options)
+  },
+  presentCall(args) {
+    const scope = (args.target ?? 'current') === 'current' ? 'current' : `node ${args.path}`
+    return { card: 'generic', title: `cocos_scene_query ${scope}`, kind: 'read' }
+  },
+})
+
+/** Register the first-layer scene tools on a context. */
+export function registerSceneTools(ctx: Context): void {
+  ctx.tools.register(sceneCreateTool)
+  ctx.tools.register(sceneNodeTool)
+  ctx.tools.register(sceneQueryTool)
+}

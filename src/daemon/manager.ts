@@ -1,0 +1,737 @@
+/**
+ * Per-project daemon manager for the Cocos MCP server.
+ *
+ * One `cocos start-mcp-server` child per project path. The manager owns the
+ * whole lifecycle: port selection, spawn, `initialize` handshake polling,
+ * health checks, request serialisation, one automatic restart, and process-tree
+ * teardown.
+ *
+ * State machine (as specified):
+ *
+ * ```
+ * idle → starting → ready → busy → ready → stopping → idle
+ *                     ↓
+ *                   failed (restartable once)
+ * ```
+ *
+ * `busy` is not a separate flag: it is derived from the in-flight request count
+ * so a crashed call cannot leave the daemon stuck in `busy`.
+ *
+ * @module dsh-cocos-workbench/daemon/manager
+ */
+
+import { spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+import { resolve as resolvePath } from 'node:path'
+import { McpClient } from './client.js'
+import { DaemonStartError, McpRpcError, McpTransportError } from './errors.js'
+import { pickFreePort } from './port.js'
+import { killProcessTree, stripAnsi } from './process-tree.js'
+import { resolveLaunchPaths } from './resolve.js'
+import type { ResolveHints } from './resolve.js'
+import type { DaemonState, DaemonStatus, McpToolInfo, McpToolOutcome } from './types.js'
+
+/** Readiness budget for the handshake; cold start measured at 30-40 s. */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000
+
+/** Default per-tool-call timeout (builds override this with minutes). */
+export const DEFAULT_CALL_TIMEOUT_MS = 120_000
+
+/**
+ * How long a successful readiness probe keeps the daemon "known healthy".
+ *
+ * The health probe used to be `tools/list`, which returns the full 105-tool
+ * schema — a measured ~496 KB body. Probing that before *every* call would
+ * double the cost of cheap calls. The probe is now the same cheap asset-database
+ * read the readiness gate uses, but the idle window is kept: a daemon that has
+ * been quiet for longer is re-checked before the next call, so a server that
+ * died while idle is caught before the caller's work is dispatched to it.
+ */
+export const DEFAULT_HEALTH_IDLE_MS = 30_000
+
+/**
+ * Budget for the asset-database readiness probe, measured from the handshake.
+ *
+ * The handshake only proves the HTTP server is listening; it says nothing about
+ * whether the project's asset database has been imported. Declaring `ready` on
+ * the handshake alone is what let a cold daemon answer `builder-build` with
+ * `Build parameter startScene("") validation failed` — the build reads the scene
+ * list from the asset database, which was still empty at that moment.
+ *
+ * **The probe observes the import; it does not cause it** (measured, not assumed).
+ * On a cold daemon the probe succeeded 0.02 s after the handshake on its first
+ * attempt, i.e. by the time `initialize` is answered the import is already done:
+ *
+ *     spawn → handshake            27.23 s
+ *     handshake → probe ok          0.02 s  (1 attempt)
+ *     ready → first build done     16.58 s  (code 200)
+ *
+ * So the value of this probe is not that it triggers or accelerates anything —
+ * it is that it redefines `ready` from "the HTTP server answered" to "the asset
+ * database answers", which is the condition callers actually depend on. The
+ * budget is generous (60 s) precisely because a slower machine or a larger
+ * project may widen that gap; the retry loop, not the first attempt, is what
+ * makes the gate correct.
+ */
+export const DEFAULT_READY_PROBE_TIMEOUT_MS = 60_000
+
+/** Interval between readiness probes. */
+export const READY_PROBE_INTERVAL_MS = 500
+
+/**
+ * The readiness probe: one read-only call that answers two questions at once.
+ *
+ * 1. **Is the asset database readable?** `code === 200` and `data.imported ===
+ *    true`. Before the database is imported the tool answers `code: 404` with
+ *    "❌Asset can not be found: db://assets".
+ * 2. **Is this server serving *my* project?** `data.file` is the absolute
+ *    `<project>/assets` path of the database root. A daemon serving another
+ *    project answers with that project's path, so comparing the two catches a
+ *    misrouted or cross-session daemon.
+ *
+ * `db://assets` is the database root, so it exists even in a project whose
+ * `assets/` directory is empty (verified: `file` is still the project's own
+ * path). That makes it usable on a freshly scaffolded project, unlike a probe
+ * that looks for a scene or a build config.
+ *
+ * Why `assets-query-asset-info` and not `builder-query-default-build-config`:
+ * the latter never enumerates scenes — it clones the on-disk config, so its
+ * `scenes` array stays empty forever (measured over 180 s). It cannot signal
+ * readiness at all.
+ */
+const READY_PROBE_TOOL = 'assets-query-asset-info'
+
+/** Arguments for {@link READY_PROBE_TOOL}. The parameter is `urlOrUUIDOrPath`. */
+const READY_PROBE_ARGS = { urlOrUUIDOrPath: 'db://assets' } as const
+
+/**
+ * Uptime after which a crash gets a fresh restart budget.
+ *
+ * A server that ran fine for two minutes and then died is a new incident, not a
+ * crash loop; one that dies immediately after `ready` is a loop.
+ */
+const HEALTHY_RESET_MS = 120_000
+
+/** How many child stdout/stderr lines to retain for diagnostics. */
+const LOG_TAIL_LINES = 80
+
+/** Manager construction options. */
+export interface DaemonOptions extends ResolveHints {
+  /** Absolute project path; must contain `package.json`. */
+  projectPath: string
+  /**
+   * Engine SDK root to force via the CLI's global `--engine-path`.
+   *
+   * Without this the spawned server would resolve the engine on its own
+   * (`config.local.json` → `packages/engine`), which can differ from what the
+   * Env Resolver picked from the plugin config or the project settings — the
+   * two would then build against different engines.
+   */
+  enginePath?: string
+  /** Preferred port; defaults to 9527 and falls back to a random free port. */
+  preferredPort?: number
+  /** Handshake budget in ms; defaults to {@link DEFAULT_STARTUP_TIMEOUT_MS}. */
+  startupTimeoutMs?: number
+  /** Default tool-call budget in ms. */
+  callTimeoutMs?: number
+  /** Automatic restarts allowed after a failure; defaults to 1. */
+  maxRestarts?: number
+  /** Idle window after which a call probes `tools/list` first. */
+  healthIdleMs?: number
+  /**
+   * Budget for the asset-database readiness probe, in ms.
+   *
+   * Measured from the handshake answering. Set to `0` to trust the handshake
+   * alone (only useful to reproduce the cold-start race in a test).
+   */
+  readyProbeTimeoutMs?: number
+  /**
+   * Test hook: replace the readiness probe.
+   *
+   * The real probe calls the live server; a test passes a stub to prove the
+   * retry loop and the failure path without needing a slow machine. Return
+   * `undefined` for "not ready yet".
+   */
+  readyProbe?: (client: McpClient) => Promise<string | undefined>
+}
+
+/** One running server: the child, its client and its port. */
+interface Running {
+  child: ChildProcess
+  client: McpClient
+  port: number
+}
+
+/** Options accepted by {@link CocosDaemon.call}. */
+export interface DaemonCallOptions {
+  /** Per-call timeout in ms. */
+  timeoutMs?: number
+  /** Caller cancellation. */
+  signal?: AbortSignal
+  /** Skip the pre-call health probe (used right after a successful handshake). */
+  skipHealthCheck?: boolean
+}
+
+/**
+ * Manages exactly one Cocos MCP server process for one project.
+ *
+ * Instances are created and disposed by {@link DaemonRegistry}; nothing here
+ * knows about DSH. Call {@link CocosDaemon.stop} (or rely on the plugin's
+ * `ctx.effect` disposer) to tear the process tree down.
+ */
+export class CocosDaemon {
+  /** Absolute project path served by this daemon. */
+  readonly projectPath: string
+  readonly #options: DaemonOptions
+
+  #state: DaemonState = 'idle'
+  #stateSince = Date.now()
+  #running: Running | undefined
+  #starting: Promise<Running> | undefined
+  #stopping: Promise<void> | undefined
+  #restarts = 0
+  #lastError: string | undefined
+  #inflight = 0
+  #logTail: string[] = []
+  /** Epoch ms of the last successful server contact (`tools/list`). */
+  #lastContact = 0
+  /** Epoch ms when the current server reached `ready`. */
+  #readySince = 0
+  /** Spawn→handshake duration of the current/last start, in ms. */
+  #handshakeMs: number | undefined
+  /** Handshake→readiness duration of the current/last start, in ms. */
+  #readyProbeMs: number | undefined
+  /** Probes the current/last start needed before the database was readable. */
+  #readyProbeAttempts = 0
+  /** Serialises calls so a single-flight server never sees overlapping requests. */
+  #callChain: Promise<unknown> = Promise.resolve()
+
+  constructor(options: DaemonOptions) {
+    this.projectPath = options.projectPath
+    this.#options = options
+  }
+
+  /** Current lifecycle state. */
+  get state(): DaemonState {
+    return this.#state
+  }
+
+  /** Port the server listens on, once started. */
+  get port(): number | undefined {
+    return this.#running?.port
+  }
+
+  /** MCP endpoint URL, once started. */
+  get url(): string | undefined {
+    return this.#running?.client.url
+  }
+
+  /** Snapshot for tool output and diagnostics. */
+  status(): DaemonStatus {
+    const running = this.#running
+    const status: DaemonStatus = {
+      projectPath: this.projectPath,
+      state: this.#state,
+      restarts: this.#restarts,
+      inflight: this.#inflight,
+      stateSince: this.#stateSince,
+      logTail: [...this.#logTail],
+      readyProbeAttempts: this.#readyProbeAttempts,
+    }
+    if (this.#handshakeMs !== undefined) status.handshakeMs = this.#handshakeMs
+    if (this.#readyProbeMs !== undefined) status.readyProbeMs = this.#readyProbeMs
+    if (running !== undefined) {
+      status.port = running.port
+      status.url = running.client.url
+      const pid = running.child.pid
+      if (pid !== undefined) status.pid = pid
+    }
+    if (this.#lastError !== undefined) status.lastError = this.#lastError
+    return status
+  }
+
+  /**
+   * Ensure the server is running and return a ready client.
+   *
+   * Concurrent callers share one startup attempt. A `failed` daemon is started
+   * again only while the restart budget lasts.
+   *
+   * @param reason — short label recorded in diagnostics ("tool call", "restart").
+   */
+  async ensureRunning(reason = 'call'): Promise<McpClient> {
+    if (this.#running !== undefined && (this.#state === 'ready' || this.#state === 'busy')) {
+      return this.#running.client
+    }
+    if (this.#starting !== undefined) return (await this.#starting).client
+
+    if (this.#state === 'failed') {
+      const budget = this.#options.maxRestarts ?? 1
+      if (this.#restarts >= budget) {
+        throw new DaemonStartError(
+          `The Cocos MCP server for this project failed and the restart budget (${budget}) is exhausted. `
+          + `Last error: ${this.#lastError ?? 'unknown'}. Fix the underlying problem, then call `
+          + 'cocos_mcp_status with restart=true.',
+          { projectPath: this.projectPath, restarts: this.#restarts, logTail: this.#logTail.slice(-20) },
+        )
+      }
+      this.#restarts += 1
+    }
+
+    const attempt = this.#start(reason)
+    this.#starting = attempt
+    try {
+      return (await attempt).client
+    } finally {
+      this.#starting = undefined
+    }
+  }
+
+  /**
+   * Call one MCP tool on this project's server.
+   *
+   * `busy` is entered for the duration of the call. JSON-RPC errors (including
+   * zod argument-validation failures) are rethrown unchanged so the model sees
+   * the server's own wording.
+   *
+   * @param name — MCP tool name.
+   * @param args — tool arguments.
+   * @param options — timeout, cancellation, health-probe opt-out.
+   */
+  async call(
+    name: string,
+    args: Record<string, unknown> = {},
+    options: DaemonCallOptions = {},
+  ): Promise<McpToolOutcome> {
+    const run = async (): Promise<McpToolOutcome> => {
+      const client = await this.ensureRunning(`tool call ${name}`)
+      if (options.skipHealthCheck !== true) await this.#maybeHealthCheck(client)
+      this.#inflight += 1
+      this.#setState('busy')
+      try {
+        const outcome = await client.callTool(name, args, {
+          timeoutMs: options.timeoutMs ?? this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+        this.#lastContact = Date.now()
+        return outcome
+      } catch (error) {
+        // A transport failure means the process is gone: mark failed so the next
+        // call can use the restart budget, but let the caller see the real error.
+        if (error instanceof McpTransportError) this.#fail(error.message)
+        throw error
+      } finally {
+        this.#inflight -= 1
+        if (this.#state === 'busy' && this.#inflight === 0) this.#setState('ready')
+      }
+    }
+
+    // Serialise: the server keeps per-project editor state, so overlapping
+    // requests would interleave scene mutations.
+    const result = this.#callChain.then(run, run)
+    this.#callChain = result.catch(() => undefined)
+    return result
+  }
+
+  /** `tools/list` through the daemon; also the documented health check. */
+  async listTools(force = false): Promise<McpToolInfo[]> {
+    const client = await this.ensureRunning('tools/list')
+    const tools = await client.listTools(force)
+    this.#lastContact = Date.now()
+    return tools
+  }
+
+  /**
+   * Probe the daemon when it has been idle past the freshness window.
+   *
+   * Uses the same read-only asset-database probe as the readiness check rather
+   * than `tools/list`: the latter returns the full 105-tool schema (~496 KB) and
+   * would dominate the cost of a cheap call. The probe still proves the server is
+   * alive *and* that it is still serving this project.
+   *
+   * @param client — the running client.
+   */
+  async #maybeHealthCheck(client: McpClient): Promise<void> {
+    const idleMs = Date.now() - this.#lastContact
+    if (this.#lastContact !== 0 && idleMs < (this.#options.healthIdleMs ?? DEFAULT_HEALTH_IDLE_MS)) return
+    const probe = this.#options.readyProbe ?? ((target: McpClient) => this.#probeAssetDb(target))
+    let failure: string | undefined
+    try {
+      failure = await probe(client)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    if (failure === undefined) {
+      this.#lastContact = Date.now()
+      return
+    }
+    this.#fail(`health check failed: ${failure}`)
+    throw new DaemonStartError(
+      `The Cocos MCP server for this project stopped answering (${failure}). `
+      + 'It will be restarted on the next call if the restart budget allows.',
+      { projectPath: this.projectPath, url: client.url, logTail: this.#logTail.slice(-20) },
+    )
+  }
+
+  /**
+   * Public health check with the readiness semantics.
+   *
+   * Runs the same probe the daemon uses to decide `ready`, so `cocos_mcp_status`
+   * and the readiness gate cannot disagree about what "healthy" means.
+   */
+  async checkReady(): Promise<DaemonStatus> {
+    const client = await this.ensureRunning('health check')
+    const probe = this.#options.readyProbe ?? ((target: McpClient) => this.#probeAssetDb(target))
+    const failure = await probe(client)
+    if (failure !== undefined) {
+      this.#fail(`health check failed: ${failure}`)
+      throw new DaemonStartError(
+        `The Cocos MCP server for this project is not ready (${failure}).`,
+        { projectPath: this.projectPath, url: client.url, logTail: this.#logTail.slice(-20) },
+      )
+    }
+    this.#lastContact = Date.now()
+    return this.status()
+  }
+
+  /** Spawn the child, poll the handshake, probe readiness, and go `ready`. */
+  async #start(reason: string): Promise<Running> {
+    this.#setState('starting')
+    this.#logTail = []
+    this.#readyProbeAttempts = 0
+    this.#readyProbeMs = undefined
+    this.#handshakeMs = undefined
+
+    let running: Running | undefined
+    try {
+      const paths = resolveLaunchPaths(this.#options)
+      const port = await pickFreePort(this.#options.preferredPort)
+      const url = `http://127.0.0.1:${port}/mcp`
+
+      // Arguments are passed as an array, never assembled into a command
+      // string: project and engine paths routinely contain spaces and CJK
+      // characters, and shell quoting is the classic way to break them.
+      const args = [paths.cliPath, 'start-mcp-server', '-j', this.projectPath, '-p', String(port)]
+      if (this.#options.enginePath !== undefined) args.push('--engine-path', this.#options.enginePath)
+      const spawnedAt = Date.now()
+      const child = spawn(paths.nodePath, args, {
+        cwd: this.projectPath,
+        windowsHide: true,
+        // `detached` on POSIX lets us kill the whole process group; Windows uses taskkill /T.
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, DSH_COCOS4_MCP: '1' },
+      })
+
+      this.#attachLogs(child)
+
+      const client = new McpClient(url, this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS)
+      running = { child, client, port }
+      this.#running = running
+
+      await this.#waitForHandshake(child, client, url, reason)
+      this.#handshakeMs = Date.now() - spawnedAt
+
+      // The handshake only proves the HTTP server is listening. Wait until the
+      // asset database is actually readable before declaring the daemon ready;
+      // see READY_PROBE_* for why and what the probe checks.
+      await this.#waitForAssetDb(client, url)
+    } catch (error) {
+      this.#running = undefined
+      if (running !== undefined) await killProcessTree(running.child)
+      const message = error instanceof Error ? error.message : String(error)
+      this.#fail(message)
+      if (error instanceof DaemonStartError) throw error
+      throw new DaemonStartError(message, { projectPath: this.projectPath }, error)
+    }
+
+    this.#readySince = Date.now()
+    this.#lastContact = Date.now()
+    this.#setState('ready')
+    return running
+  }
+
+  /**
+   * Poll the readiness probe until the asset database is readable.
+   *
+   * This closes the cold-start race: a freshly spawned server answers
+   * `initialize` while the asset database is still importing, so the first real
+   * call (`builder-build`, `scene-create`) would read a half-imported database —
+   * observed as `Build parameter startScene("") validation failed` 5.6 s into a
+   * build on a cold daemon, then succeeding on the second attempt 30 s later.
+   *
+   * The probe is a plain read-only tool call, so it neither triggers nor speeds
+   * up the import; it only *observes* it. Its value is redefining "ready" from
+   * "the HTTP server answered" to "the asset database answers", which is the
+   * condition callers actually depend on.
+   *
+   * A budget of `0` skips the probe entirely (test hook).
+   *
+   * @param client — the client whose server just handshaked.
+   * @param url — endpoint URL, for diagnostics.
+   */
+  async #waitForAssetDb(client: McpClient, url: string): Promise<void> {
+    const budget = this.#options.readyProbeTimeoutMs ?? DEFAULT_READY_PROBE_TIMEOUT_MS
+    if (budget <= 0) return
+
+    const probe = this.#options.readyProbe ?? ((target: McpClient) => this.#probeAssetDb(target))
+    const deadline = Date.now() + budget
+    const probingStarted = Date.now()
+    let lastError: string | undefined
+
+    for (;;) {
+      this.#readyProbeAttempts += 1
+      let failure: string | undefined
+      try {
+        failure = await probe(client)
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+      }
+      if (failure === undefined) {
+        this.#readyProbeMs = Date.now() - probingStarted
+        return
+      }
+      lastError = failure
+      if (Date.now() >= deadline) break
+      await new Promise<void>((resolve) => setTimeout(resolve, READY_PROBE_INTERVAL_MS).unref())
+    }
+
+    throw new DaemonStartError(
+      `The Cocos MCP server for this project answered the handshake but its asset database did not become `
+      + `readable within ${Math.round(budget / 1000)}s (${this.#readyProbeAttempts} probe(s)). `
+      + `Last probe error: ${lastError ?? 'unknown'}. A call issued now would read a half-imported `
+      + 'database, so the daemon is reported as failed instead. Check the server log for import errors.',
+      {
+        projectPath: this.projectPath,
+        url,
+        readyProbeAttempts: this.#readyProbeAttempts,
+        logTail: this.#logTail.slice(-40),
+      },
+    )
+  }
+
+  /**
+   * The default readiness probe: read the asset-database root.
+   *
+   * Returns `undefined` when the database is ready, or a human-readable reason
+   * when it is not. Two independent conditions must hold:
+   *
+   * 1. the call succeeds and reports `imported: true`;
+   * 2. the reported `file` is *this* project's `assets` directory.
+   *
+   * Condition 2 is what catches a daemon serving a different project: it would
+   * answer 200 with another project's path. Comparing paths keeps a misrouted
+   * daemon from silently mutating the wrong project.
+   */
+  async #probeAssetDb(client: McpClient): Promise<string | undefined> {
+    const outcome = await client.callTool(READY_PROBE_TOOL, { ...READY_PROBE_ARGS })
+    if (!outcome.ok) {
+      return `asset database not readable yet (code ${String(outcome.code)}: ${outcome.reason ?? outcome.text.slice(0, 200)})`
+    }
+    const data = outcome.data
+    if (typeof data !== 'object' || data === null) {
+      return `${READY_PROBE_TOOL} returned no asset information`
+    }
+    const record = data as { imported?: unknown; file?: unknown }
+    if (record.imported !== true) {
+      return 'the asset database root is not imported yet'
+    }
+    if (typeof record.file !== 'string') {
+      return `${READY_PROBE_TOOL} did not report the database path`
+    }
+    const reported = resolvePath(record.file).toLowerCase()
+    const expected = resolvePath(this.projectPath, 'assets').toLowerCase()
+    if (reported !== expected) {
+      return `this server serves a different project (its asset database is ${record.file}, expected ${expected})`
+    }
+    return undefined
+  }
+
+  /**
+   * Poll `initialize` until the server answers or the budget expires.
+   *
+   * The cold start spends its time in engine init and scene-worker startup
+   * (measured 30-40 s), so a single long request would race the OS connect
+   * timeout; short polls with a fixed interval are more predictable.
+   */
+  async #waitForHandshake(
+    child: ChildProcess,
+    client: McpClient,
+    url: string,
+    reason: string,
+  ): Promise<void> {
+    const timeoutMs = this.#options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    const deadline = Date.now() + timeoutMs
+    let lastError: unknown
+    let exited: { code: number | null; signal: NodeJS.Signals | null } | undefined
+
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      exited = { code, signal }
+    }
+    child.once('exit', onExit)
+
+    try {
+      while (Date.now() < deadline) {
+        if (exited !== undefined) {
+          throw new DaemonStartError(
+            `The Cocos MCP server exited before it was ready (code ${String(exited.code)}, `
+            + `signal ${String(exited.signal)}). Last output: ${this.#logTail.slice(-8).join(' | ') || '(none)'}`,
+            { projectPath: this.projectPath, url, exitCode: exited.code, logTail: this.#logTail.slice(-40) },
+          )
+        }
+        try {
+          await client.initialize(Math.min(15_000, Math.max(1_000, deadline - Date.now())))
+          return
+        } catch (error) {
+          lastError = error
+          // A refused connection is expected while the engine boots; keep polling.
+          await new Promise<void>((resolve) => setTimeout(resolve, 750).unref())
+        }
+      }
+      throw new DaemonStartError(
+        `The Cocos MCP server for this project did not answer initialize within ${Math.round(timeoutMs / 1000)}s `
+        + `(${reason}). Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}. `
+        + 'Cold start normally takes 30-40s; if it keeps timing out, check that the engine SDK is built and that '
+        + 'the CLI runs under Node 24.',
+        { projectPath: this.projectPath, url, timeoutMs, logTail: this.#logTail.slice(-40) },
+      )
+    } finally {
+      child.off('exit', onExit)
+    }
+  }
+
+  /** Buffer the child's output, keeping only the last {@link LOG_TAIL_LINES} lines. */
+  #attachLogs(child: ChildProcess): void {
+    const push = (chunk: Buffer): void => {
+      const lines = stripAnsi(chunk.toString('utf8')).split(/\r?\n/)
+      for (const line of lines) {
+        const trimmed = line.trimEnd()
+        if (trimmed === '') continue
+        this.#logTail.push(trimmed)
+      }
+      if (this.#logTail.length > LOG_TAIL_LINES) {
+        this.#logTail.splice(0, this.#logTail.length - LOG_TAIL_LINES)
+      }
+    }
+    child.stdout?.on('data', push)
+    child.stderr?.on('data', push)
+    child.once('error', (error) => {
+      this.#lastError = `spawn failed: ${error.message}`
+    })
+    child.once('exit', (code, signal) => {
+      // Unexpected exit while serving: the process is gone, so future calls must restart.
+      if (this.#state === 'ready' || this.#state === 'busy' || this.#state === 'starting') {
+        this.#fail(`the MCP server exited unexpectedly (code ${String(code)}, signal ${String(signal)})`)
+      }
+    })
+  }
+
+  /** Transition to `failed`, recording the reason and refunding a long uptime's budget. */
+  #fail(message: string): void {
+    this.#lastError = message
+    this.#running = undefined
+    // A server that served fine for a while and then died is a fresh incident.
+    if (this.#readySince !== 0 && Date.now() - this.#readySince > HEALTHY_RESET_MS) {
+      this.#restarts = 0
+    }
+    this.#readySince = 0
+    this.#setState('failed')
+  }
+
+  /** Set the state and its timestamp. */
+  #setState(state: DaemonState): void {
+    if (this.#state === state) return
+    this.#state = state
+    this.#stateSince = Date.now()
+  }
+
+  /**
+   * Stop the server and kill the process tree.
+   *
+   * Idempotent: concurrent callers await the same teardown. On Windows the kill
+   * uses `taskkill /T /F` because the CLI leaves a scene worker behind otherwise.
+   */
+  async stop(): Promise<void> {
+    const inProgress = this.#stopping
+    if (inProgress !== undefined) return inProgress
+
+    const running = this.#running
+    if (running === undefined) {
+      this.#setState('idle')
+      return
+    }
+
+    this.#setState('stopping')
+    const teardown = (async (): Promise<void> => {
+      try {
+        await killProcessTree(running.child)
+      } finally {
+        this.#running = undefined
+        this.#inflight = 0
+        this.#readySince = 0
+        this.#lastContact = 0
+        this.#setState('idle')
+        this.#stopping = undefined
+      }
+    })()
+    this.#stopping = teardown
+    return teardown
+  }
+
+  /** Restart unconditionally, resetting the restart budget. */
+  async restart(): Promise<DaemonStatus> {
+    await this.stop()
+    this.#restarts = 0
+    this.#lastError = undefined
+    await this.ensureRunning('restart')
+    return this.status()
+  }
+}
+
+/**
+ * Registry of daemons keyed by absolute project path.
+ *
+ * The plugin holds one registry; tools resolve their daemon from the project
+ * path in their arguments, so several projects can be served in one session.
+ */
+export class DaemonRegistry {
+  readonly #daemons = new Map<string, CocosDaemon>()
+  readonly #defaults: Omit<DaemonOptions, 'projectPath'>
+
+  constructor(defaults: Omit<DaemonOptions, 'projectPath'> = {}) {
+    this.#defaults = defaults
+  }
+
+  /** Get or create the daemon for a project path. */
+  get(projectPath: string, overrides: Partial<Omit<DaemonOptions, 'projectPath'>> = {}): CocosDaemon {
+    const existing = this.#daemons.get(projectPath)
+    if (existing !== undefined) return existing
+    const daemon = new CocosDaemon({ ...this.#defaults, ...overrides, projectPath })
+    this.#daemons.set(projectPath, daemon)
+    return daemon
+  }
+
+  /** Every daemon this registry created. */
+  entries(): CocosDaemon[] {
+    return [...this.#daemons.values()]
+  }
+
+  /** Snapshot of every known daemon. */
+  statuses(): DaemonStatus[] {
+    return this.entries().map((daemon) => daemon.status())
+  }
+
+  /** Stop every daemon, tolerating individual failures. */
+  async stopAll(): Promise<void> {
+    const all = this.entries()
+    this.#daemons.clear()
+    await Promise.all(all.map(async (daemon) => {
+      try {
+        await daemon.stop()
+      } catch {
+        // Teardown must not throw during plugin disposal.
+      }
+    }))
+  }
+}
+
+export { McpRpcError }

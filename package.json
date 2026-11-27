@@ -1,0 +1,92 @@
+{
+  "name": "dsh-cocos-workbench",
+  "version": "0.0.1",
+  "description": "DeepSeek Harness plugin that drives Cocos Creator 4 projects: project scaffold, build, preview and MCP scene tools.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "cocos",
+    "cocos-creator",
+    "game"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./client": "./lib/client.js"
+  },
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-system-prompt": ">=0.1.0-rc.7 <0.3.0",
+    "@deepseek-ai/dsh-tools": ">=0.1.0-rc.7 <0.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-system-prompt": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": false
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-commands": "^0.1.0-rc.7",
+    "@types/node": "^26.6.6",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "watch": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build",
+    "verify:load": "node scripts/verify-load.mjs",
+    "verify:prompt": "node scripts/verify-prompt.mjs",
+    "verify:gating": "node scripts/verify-gating.mjs",
+    "verify:doctor": "node scripts/verify-doctor.mjs",
+    "verify:create": "node scripts/verify-create.mjs",
+    "verify:dsh": "node scripts/verify-dsh-boot.mjs",
+    "verify:daemon": "node scripts/verify-daemon.mjs",
+    "verify:workbench": "node scripts/verify-workbench.mjs",
+    "verify:wb-run": "node scripts/verify-wb-run.mjs",
+    "verify:wb-settings": "node scripts/verify-wb-settings.mjs",
+    "verify:wb-assets": "node scripts/verify-wb-assets.mjs",
+    "verify:project-picker": "node scripts/verify-project-picker.mjs",
+    "verify": "npm run build && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:workbench && npm run verify:project-picker && npm run verify:wb-settings && npm run verify:wb-assets && npm run verify:wb-run",
+    "verify:all": "npm run build && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:daemon && npm run verify:build && npm run verify:preview && npm run verify:reclaim",
+    "verify:build": "node scripts/verify-build.mjs",
+    "verify:preview": "node scripts/verify-preview.mjs",
+    "verify:reclaim": "node scripts/verify-reclaim.mjs",
+    "verify:acceptance": "node scripts/verify-acceptance.mjs",
+    "verify:live:inject": "node scripts/verify-live-inject.mjs",
+    "verify:live:device": "node scripts/verify-live-device.mjs",
+    "verify:live:watcher": "node scripts/verify-live-watcher.mjs",
+    "verify:live:lan": "node scripts/verify-lan-qr.mjs",
+    "verify:live": "node scripts/verify-live-preview.mjs && npm run verify:live:inject && npm run verify:live:watcher && npm run verify:live:lan && npm run verify:live:device"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

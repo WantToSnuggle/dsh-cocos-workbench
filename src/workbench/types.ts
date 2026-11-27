@@ -1,0 +1,223 @@
+/**
+ * The workbench's wire vocabulary: one response envelope, one error-code table,
+ * one shape per thing the client draws.
+ *
+ * The envelope is deliberately flat and total. Every route answers either
+ * `{ ok: true, data }` or `{ ok: false, code, message, hint? }`, so the client
+ * has exactly one branch to write and cannot accidentally read a half-filled
+ * payload: an error response carries no `data` field at all, and a success
+ * response carries no `code`. That is why {@link WorkbenchErr} is not
+ * `WorkbenchOk<T> & { ok: false }` — a union with disjoint tags is what makes
+ * `if (body.ok)` narrow correctly on the client without a cast.
+ *
+ * `code` is a stable string, never a number and never a localised sentence: the
+ * client switches on it, the `message` is what the human reads. Every code here
+ * exists because some caller has to branch on it — a code nobody branches on is
+ * a `message` in disguise.
+ *
+ * @module dsh-cocos-workbench/workbench/types
+ */
+
+/** A successful route answer. */
+export interface WorkbenchOk<T> {
+  readonly ok: true
+  readonly data: T
+}
+
+/**
+ * A failed route answer.
+ *
+ * `message` is the underlying error text passed through verbatim (the route
+ * layer never rewrites it); `hint` is the *next action*, which is a different
+ * thing from the cause and is the reason both fields exist.
+ */
+export interface WorkbenchErr {
+  readonly ok: false
+  readonly code: string
+  readonly message: string
+  readonly hint?: string
+}
+
+/** Everything a workbench route returns. */
+export type WorkbenchResult<T> = WorkbenchOk<T> | WorkbenchErr
+
+/**
+ * Stable failure codes.
+ *
+ * Grouped by the prefix before the dot so the HTTP status mapping in
+ * `routes.ts` can be read off the name. The values are the strings on the wire;
+ * the keys are only for TypeScript callers, so renaming a key is free and
+ * changing a value is a breaking change for the client.
+ */
+export const WB_CODES = {
+  /** No project is selected, so there is nothing to build, serve or list. */
+  noProject: 'no-project',
+  /** The request body was not valid JSON, or not the object shape expected. */
+  bodyInvalid: 'body.invalid-json',
+  /** The request body exceeded the size limit. */
+  bodyTooLarge: 'body.too-large',
+  /** A settings value failed validation; nothing was written. */
+  settingsInvalid: 'settings.invalid',
+  /** The settings file could not be written; the backup was restored. */
+  settingsWriteFailed: 'settings.write-failed',
+  /**
+   * The project has no `settings/v2/packages/project.json` to edit yet.
+   *
+   * Answers 409 like the other "there is nothing to edit" outcomes. It lives
+   * here rather than in `settings.ts` so the HTTP status mapping has a single
+   * table to read; the value is on the wire and cannot change.
+   */
+  settingsNoFile: 'settings.no-file',
+  /** A path argument escaped the project root. */
+  assetsOutsideProject: 'assets.outside-project',
+  /** A path argument did not exist inside the project. */
+  assetsNotFound: 'assets.not-found',
+  /** A file is larger than the route is willing to serve. */
+  assetsTooLarge: 'assets.too-large',
+  /** The build the run button started ended in a failure. */
+  runBuildFailed: 'run.build-failed',
+  /** The build the run button started exceeded its time budget. */
+  runBuildTimeout: 'run.build-timeout',
+  /** There is no build output to preview. */
+  previewNoBuild: 'preview.no-build',
+  /** The build output exists but carries no `index.html`. */
+  previewNoIndex: 'preview.no-index',
+  /**
+   * The folder the user picked is not a Cocos project.
+   *
+   * Answers 400: the request named a target the host cannot accept. The
+   * `message` carries the specific reason (`no package.json`,
+   * `no creator.version`) so the panel's hint can say what is missing instead
+   * of "invalid".
+   */
+  projectInvalid: 'project.invalid',
+  /**
+   * No workspace root could be resolved, so there is nothing to scan.
+   *
+   * Answers 409, and is *not* `no-project`: that one means "you have not
+   * chosen a project yet", while this one means "the host could not work out
+   * which folder to search". The user's next action differs (pick a folder
+   * vs. fix the session/workspace), which is why the codes differ.
+   */
+  projectsUnavailable: 'projects.unavailable',
+  /** The route exists but not for this method. */
+  methodNotAllowed: 'method.not-allowed',
+  /** The caller is not the local DSH page. */
+  notLoopback: 'request.not-loopback',
+  /** Anything unexpected; the message is the raw error text. */
+  internal: 'internal',
+} as const
+
+/** The union of every {@link WB_CODES} value. */
+export type WorkbenchCode = (typeof WB_CODES)[keyof typeof WB_CODES]
+
+/**
+ * Platforms the Cocos CLI declares a literal schema for.
+ *
+ * A deliberate second copy of `src/tools/build-tools.ts:35`: that array is
+ * module-private to the build tool, and exporting it would mean the workbench
+ * imports the tool layer (which pulls `defineTool` and the whole schema surface
+ * into the HTTP path). Ten strings are cheaper to duplicate than that dependency,
+ * and `scripts/verify-workbench.mjs` asserts the two lists are identical so they
+ * cannot drift apart silently.
+ */
+export const WORKBENCH_PLATFORMS = [
+  'web-mobile',
+  'web-desktop',
+  'windows',
+  'mac',
+  'ios',
+  'android',
+  'ohos',
+  'harmonyos-next',
+  'google-play',
+  'huawei-agc',
+] as const
+
+/** Engine identity as the status card shows it. */
+export interface WorkbenchEngineView {
+  readonly version: string | null
+  readonly path: string | null
+}
+
+/** CLI identity as the status card shows it. */
+export interface WorkbenchCliView {
+  readonly version: string | null
+  readonly path: string | null
+}
+
+/**
+ * One build task, projected down to what the status card and the run flow use.
+ *
+ * The projection is not laziness: `BuildTask` carries `projectPath`, `notes`,
+ * `transport` and the resolved `outputDir`, all of which the client either
+ * already knows or would only misrender. Sending the whole task would also make
+ * the wire shape change every time the build layer grows a diagnostic field.
+ */
+export interface WorkbenchBuildView {
+  readonly taskId: string
+  readonly platform: string
+  /** `queued` | `running` | `success` | `failed` (see `BuildPhase`). */
+  readonly phase: string
+  readonly startedAt: number
+  readonly finishedAt: number | null
+  readonly durationMs: number | null
+  readonly sizeBytes: number | null
+  readonly exitCode: number | null
+  readonly errorLine: string | null
+  readonly logPath: string | null
+}
+
+/** The preview server, when one exists for the selected project + platform. */
+export interface WorkbenchPreviewView {
+  readonly url: string | null
+  readonly port: number | null
+  /** `starting` | `listening` | `closed` | `failed` (see `PreviewState`). */
+  readonly state: string
+}
+
+/** The build output directory on disk, as far as it exists. */
+export interface WorkbenchBuildOutputView {
+  readonly dir: string | null
+  readonly sizeBytes: number | null
+  /**
+   * Mtime of `<dir>/index.html` when it exists, else of the directory itself.
+   * This is the stamp the run flow compares against `assets/` to decide whether
+   * a rebuild is needed, so it is the *servable* file's time, not the tree's.
+   */
+  readonly mtimeMs: number | null
+}
+
+/** The whole `/state` payload: one round trip for the entire status card. */
+export interface WorkbenchState {
+  /** Absolute project root, or null when nothing is selected. */
+  readonly project: string | null
+  /** `name` from `<project>/package.json`, or null when unreadable. */
+  readonly projectName: string | null
+  /** Platform the client last selected; the build/run routes read this. */
+  readonly platform: string
+  /** Debug switch the client last selected. */
+  readonly debug: boolean
+  /** Platform ids the Cocos CLI declares a literal schema for. */
+  readonly platforms: readonly string[]
+  readonly engine: WorkbenchEngineView
+  readonly cli: WorkbenchCliView
+  /** Newest build task — the running one when a build is in flight. */
+  readonly lastBuild: WorkbenchBuildView | null
+  readonly preview: WorkbenchPreviewView | null
+  readonly buildOutput: WorkbenchBuildOutputView | null
+}
+
+/**
+ * The per-process session state the workbench keeps in memory.
+ *
+ * Deliberately not persisted: it mirrors what the user picked in the panel this
+ * run, and `cocos_build`'s own default (`web-mobile`, no debug flags) is the
+ * right value after a restart. Persisting it would create a second source of
+ * truth next to `settings/v2/packages/project.json`, which only holds the design
+ * resolution.
+ */
+export interface WorkbenchSessionState {
+  platform: string
+  debug: boolean
+}
