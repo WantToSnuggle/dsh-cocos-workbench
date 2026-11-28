@@ -37,17 +37,37 @@ import { resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot, FixSuggestion } from '../env/types.js'
 import { COCOS_DOCTOR } from '../gating/names.js'
 
-/** How many probe attempts / required-file rows to expose before truncating. */
-const ATTEMPT_LIMIT = 24
+/**
+ * How many probe rows to expose before truncating.
+ *
+ * Every stage of the resolution contributes rows (overrides, the project's
+ * settings, the CLI's own config), and the whole point of the list is that a
+ * failed resolution can be read end to end, so this is generous on purpose —
+ * and paired with `probesTotal`/`probesTruncated` so a cut list is never
+ * silent.
+ */
+const PROBE_LIMIT = 48
+/** How many required-file rows to expose before truncating. */
+const REQUIRED_FILE_LIMIT = 24
 /** How many repair commands to expose. */
 const FIX_LIMIT = 12
 
-/** One probe row as exposed to the model. */
+/**
+ * One probe row as exposed to the model.
+ *
+ * `label` names the stage that produced the row (`config.cliPath`,
+ * `plugin-sibling:cocos-cli-main`, `cli.packages.engine`, …), so a reader can
+ * tell a configured path from a convention without decoding the path.
+ */
 interface ProbeView {
   label: string
   candidate: string
   ok: boolean
   reason?: string
+  /** Which probe stage produced the row: override, project, fixed-root, cli-derived, convention. */
+  phase?: string
+  /** True when the candidate could not be probed at all (it hangs off a missing checkout). */
+  skipped?: boolean
 }
 
 /** One required-file row. */
@@ -70,6 +90,11 @@ interface FixView {
   command: string
   runnable: boolean
   note?: string
+  agentAction?: {
+    tool: 'cocos_configure_env'
+    args: { cliPath?: string | null; enginePath?: string | null }
+    effect: string
+  }
 }
 
 /**
@@ -86,6 +111,7 @@ function toFixView(suggestion: FixSuggestion): FixView {
     command: suggestion.command,
     runnable: isRunnableFix(suggestion),
     ...(suggestion.note === undefined ? {} : { note: suggestion.note }),
+    ...(suggestion.agentAction === undefined ? {} : { agentAction: suggestion.agentAction }),
   }
 }
 
@@ -108,6 +134,14 @@ interface DoctorValueView {
   engineRevision?: string
   engineSource?: string
   requiredFilesPass: boolean
+  /** The product-level install root, where a missing checkout or engine belongs. */
+  installRoot: {
+    path: string
+    exists: boolean
+    drive?: string
+    scope: string
+    enumerated: boolean
+  }
   compatibilityPassed?: boolean
   toolchainComplete?: boolean
   project?: string
@@ -126,6 +160,9 @@ interface DoctorValueView {
     failure?: string
   }
   probes: ProbeView[]
+  /** Probe rows before truncation, so a cut list is visible as a number. */
+  probesTotal: number
+  probesTruncated: boolean
   cache: string
   durationMs: number
 }
@@ -223,10 +260,13 @@ function buildValue(
     for (const line of rest) lines.push(line === '' ? '' : `     ${line}`)
   }
 
+  // The CLI rows must survive a failed CLI probe: `snapshot.cli` is null exactly
+  // when the checkout was not found, and that is when its attempts matter most.
+  // `cliAttempts` carries them in both cases, so it is the only source needed.
   const probes: ProbeView[] = []
   for (const attempt of [
     ...(snapshot.node?.attempts ?? []),
-    ...(snapshot.cli?.attempts ?? []),
+    ...snapshot.cliAttempts,
     ...snapshot.engine.attempts,
   ]) {
     probes.push({
@@ -234,6 +274,8 @@ function buildValue(
       candidate: attempt.candidate,
       ok: attempt.ok,
       ...(attempt.reason === undefined ? {} : { reason: attempt.reason }),
+      ...(attempt.phase === undefined ? {} : { phase: attempt.phase }),
+      ...(attempt.skipped === undefined ? {} : { skipped: attempt.skipped }),
     })
   }
 
@@ -241,6 +283,13 @@ function buildValue(
     ok,
     message: lines.join('\n'),
     requiredFilesPass: snapshot.requiredFilesPass,
+    installRoot: {
+      path: snapshot.installRoot.path,
+      exists: snapshot.installRoot.exists,
+      ...(snapshot.installRoot.drive === null ? {} : { drive: snapshot.installRoot.drive }),
+      scope: snapshot.installRoot.scope,
+      enumerated: snapshot.installRoot.enumerated,
+    },
     warnings,
     errors,
     fixes: head(snapshot.fixes, FIX_LIMIT).map(toFixView),
@@ -250,7 +299,7 @@ function buildValue(
         file: check.file,
         present: check.present,
       })),
-      ATTEMPT_LIMIT,
+      REQUIRED_FILE_LIMIT,
     ),
     doctor: {
       // `ran` means "produced a parseable report", not "a process was spawned":
@@ -264,7 +313,9 @@ function buildValue(
       ...(cliReport?.ok === null || cliReport?.ok === undefined ? {} : { ok: cliReport.ok }),
       ...(doctor?.failure === undefined ? {} : { failure: doctor.failure }),
     },
-    probes: head(probes, ATTEMPT_LIMIT),
+    probes: head(probes, PROBE_LIMIT),
+    probesTotal: probes.length,
+    probesTruncated: probes.length > PROBE_LIMIT,
     cache: snapshot.cache,
     durationMs: snapshot.durationMs + (doctor?.durationMs ?? 0),
   }
@@ -307,7 +358,9 @@ const doctorTool = defineTool({
     + '(including whether it was ever compiled), the engine compatibility policy and the static/tools '
     + 'toolchain, then runs `cocos doctor --json` and merges both verdicts. Every problem comes with a '
     + 'concrete repair command and the directory it must run in. Call this first when any cocos_* tool '
-    + 'fails with an environment-looking error, or before the first build in a session.',
+    + 'fails with an environment-looking error, or before the first build in a session. The probe rows in '
+    + 'the result list every candidate that was tried and why it was rejected, so a miss can be read '
+    + 'end to end instead of guessed at.',
   parameters: {
     project: {
       type: 'string',
@@ -366,6 +419,29 @@ const doctorTool = defineTool({
           type: 'boolean',
           description: 'True when every file the compatibility policy requires for the web profile exists.',
         },
+        installRoot: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            'The fixed install root every install is expected to share. Present even when it does not exist: '
+            + 'its path is where a missing cocos-cli-main or engine-src belongs, so a repair instruction can '
+            + 'name a target instead of guessing.',
+          properties: {
+            path: { type: 'string', description: 'Absolute path of the install root.' },
+            exists: { type: 'boolean', description: 'True when that directory exists on this machine.' },
+            drive: { type: 'string', description: 'Drive letter the path was derived from (Windows only).' },
+            scope: {
+              type: 'string',
+              description: 'Which rule chose the path: env (DSH_DATA_ROOT), drive (preferred or enumerated drive), home.',
+            },
+            enumerated: {
+              type: 'boolean',
+              description:
+                'True when deciding the path meant looking at drives other than the preferred one, which only '
+                + 'happens after the CLI and the engine both failed to resolve.',
+            },
+          },
+        },
         compatibilityPassed: {
           type: 'boolean',
           description: "The CLI's own compatibility verdict for the web profile.",
@@ -406,6 +482,32 @@ const doctorTool = defineTool({
               },
               runnable: { type: 'boolean', description: 'True when `command` is a shell command.' },
               note: { type: 'string', description: 'Caveats and follow-up steps.' },
+              agentAction: {
+                type: 'object',
+                additionalProperties: false,
+                description:
+                  'The tool call that performs this repair directly, when one exists. Prefer it over hand-editing '
+                  + 'the named file: it validates the path, writes both files and re-probes in one call.',
+                properties: {
+                  tool: { type: 'string', description: 'The tool to call, e.g. cocos_configure_env.' },
+                  args: {
+                    type: 'object',
+                    additionalProperties: false,
+                    description: 'Its arguments; a value in angle brackets is a placeholder you must replace.',
+                    properties: {
+                      cliPath: {
+                        oneOf: [{ type: 'string' }, { type: 'null' }],
+                        description: 'Absolute cocos-cli checkout root to set, or null to clear it.',
+                      },
+                      enginePath: {
+                        oneOf: [{ type: 'string' }, { type: 'null' }],
+                        description: 'Absolute Engine SDK root to set, or null to clear it.',
+                      },
+                    },
+                  },
+                  effect: { type: 'string', description: 'What the call changes, in one sentence.' },
+                },
+              },
             },
           },
         },
@@ -444,12 +546,32 @@ const doctorTool = defineTool({
             type: 'object',
             additionalProperties: false,
             properties: {
-              label: { type: 'string', description: 'Probe step label.' },
+              label: {
+                type: 'string',
+                description:
+                  'Probe step label, naming where the candidate came from: config.cliPath, '
+                  + 'env.COCOS_CLI_PATH, fixed-root:cocos-cli-main, plugin-sibling:cocos-cli-main, '
+                  + 'cli.packages.engine, …',
+              },
               candidate: { type: 'string', description: 'Path that was tested.' },
               ok: { type: 'boolean', description: 'Whether it was accepted.' },
               reason: { type: 'string', description: 'Why it was rejected.' },
+              phase: {
+                type: 'string',
+                description: 'override | project | fixed-root | cli-derived | convention.',
+              },
+              skipped: {
+                type: 'boolean',
+                description:
+                  'True when the candidate was never probed because the checkout it hangs off was missing.',
+              },
             },
           },
+        },
+        probesTotal: { type: 'integer', description: 'Probe rows produced, before the display limit.' },
+        probesTruncated: {
+          type: 'boolean',
+          description: 'True when probes is shorter than probesTotal.',
         },
         cache: { type: 'string', description: 'fresh or cached.' },
         durationMs: { type: 'integer', description: 'Total probe duration.' },

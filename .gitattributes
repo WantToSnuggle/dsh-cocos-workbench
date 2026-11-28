@@ -1,0 +1,14 @@
+# Normalise line endings so a Windows checkout cannot turn every file into a
+# whole-file diff. Text stays LF in the repository and in the working tree.
+* text=auto eol=lf
+
+# Binary assets must never be converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.tgz binary

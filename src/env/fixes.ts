@@ -16,7 +16,9 @@
  * @module dsh-cocos-workbench/env/fixes
  */
 
-import { dirname, join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { profilePatchPath } from './profile.js'
 import type { EnvironmentSnapshot, FixSuggestion, RequiredFileCheck } from './types.js'
 
 /** Quote a path for display in a `cd` line when it contains spaces. */
@@ -27,26 +29,12 @@ function displayPath(path: string): string {
 /**
  * Where DSH keeps this profile's loader patches.
  *
- * A missing `cliPath` / `enginePath` is a *configuration* problem, and the only
- * place that configuration can be written is the `cocos4` entry in the profile's
- * `cordis.patch.yml`. Telling the user to "set `cliPath`" is useless unless the
- * message names that file, so the path is derived from the same environment
- * variables DSH itself exports. Returns `null` when nothing identifies the
- * profile — the caller then describes the file by role instead.
+ * Re-exported from {@link profilePatchPath} in `./profile.js` so a caller that
+ * only builds repairs does not have to know which module owns the rule, and so
+ * two copies of an environment-variable rule cannot drift apart. Kept as a
+ * named export here because the repair suggestions are its public face.
  */
-export function profilePatchPath(): string | null {
-  const profileDir = process.env.DSH_PROFILE_DIR
-  if (profileDir !== undefined && profileDir.trim() !== '') {
-    return join(profileDir, 'cordis.patch.yml')
-  }
-  const home = process.env.DSH_HOME
-  if (home === undefined || home.trim() === '') return null
-  const profile = process.env.DSH_PROFILE
-  if (profile !== undefined && profile.trim() !== '') {
-    return join(home, 'profiles', profile, 'cordis.patch.yml')
-  }
-  return join(home, 'cordis.patch.yml')
-}
+export { profilePatchPath }
 
 /** The config-file facts shared by every "you never told us where it is" fix. */
 interface ConfigHint {
@@ -73,6 +61,120 @@ const CLI_PATH_MEANS =
 const ENGINE_PATH_MEANS =
   '`enginePath` is an Engine SDK root: the directory holding `package.json`, `cc.config.json` '
   + 'and `bin/.declarations/cc.d.ts` (a built cocos-creator checkout).'
+
+/** The row identity this plugin ships in its own `cordis.patch.yml`. */
+const BUNDLE_ROW_ID = 'cocos4'
+/** The package name the shipped row declares; also this package's `name`. */
+const BUNDLE_ROW_NAME = 'dsh-cocos-workbench'
+
+/** One row of the profile's `cordis.patch.yml`, as far as a repair snippet needs it. */
+interface ProfileRow {
+  /** Row identity — the stable key every later patch layer overwrites by. */
+  id: string
+  /**
+   * Row name, which must equal the installed package name.
+   *
+   * `null` when the profile has no row for this plugin yet. The name is then
+   * genuinely unknown: the loader rejects a row whose `name:` does not match the
+   * installed package, so a snippet that omits the line is incomplete and a
+   * snippet that invents one fails at load time.
+   */
+  name: string | null
+  /** True when the name came from the profile instead of this package's own metadata. */
+  derived: boolean
+}
+
+/** Strip one layer of YAML quoting from a scalar. */
+export function unquote(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed.length >= 2 && (trimmed[0] === "'" || trimmed[0] === '"')) {
+    const last = trimmed[trimmed.length - 1]
+    if (last === trimmed[0]) return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+/**
+ * Read `id`/`name` pairs out of a `cordis.patch.yml`.
+ *
+ * The file is a list of rows, each introduced by `- id: <identity>` and carrying a
+ * `name:` that the loader requires to equal the package name. A full YAML parse
+ * would be the wrong tool here: the repair suggestion needs two scalars from a
+ * file it must not fail on, and a hand-edited patch file is exactly the kind of
+ * input a strict parser rejects wholesale.
+ */
+export function parsePatchRows(text: string): Array<{ id: string | null; name: string | null }> {
+  const rows: Array<{ id: string | null; name: string | null }> = []
+  let current: { id: string | null; name: string | null } | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    const idMatch = /^-\s*id:\s*(.+)$/.exec(line)
+    if (idMatch !== null) {
+      current = { id: unquote(idMatch[1] ?? ''), name: null }
+      rows.push(current)
+      continue
+    }
+    const nameMatch = /^name:\s*(.+)$/.exec(line)
+    if (nameMatch !== null && current !== null && current.name === null) {
+      current.name = unquote(nameMatch[1] ?? '')
+    }
+  }
+  return rows
+}
+
+/**
+ * The row a repair snippet must name, read from the profile it will be pasted into.
+ *
+ * The `name:` a row declares is whatever package the profile has installed, so it
+ * is read back instead of assumed: a snippet that hardcodes this package's own
+ * `name` would be rejected by the loader — "no such package" — for any profile
+ * that installed it under a different key. Matching is by `id` first, because the
+ * id is the row's stable identity across every patch layer; a row whose id moved
+ * but whose name is still ours is accepted too, since the loader keys on the name.
+ */
+export function effectiveProfileRow(): ProfileRow {
+  const patchPath = profilePatchPath()
+  if (patchPath !== null) {
+    try {
+      const rows = parsePatchRows(readFileSync(patchPath, 'utf8'))
+      const ours = rows.find((row) => row.id === BUNDLE_ROW_ID)
+        ?? rows.find((row) => row.name === BUNDLE_ROW_NAME)
+      if (ours !== undefined) {
+        return { id: ours.id ?? BUNDLE_ROW_ID, name: ours.name, derived: ours.name !== null }
+      }
+    } catch {
+      // An unreadable profile is not a reason to lose the suggestion: the
+      // fallback below is still a valid row, just one the user may have to rename.
+    }
+  }
+  // No row to read: the id is stable enough to suggest, the name is not.
+  return { id: BUNDLE_ROW_ID, name: null, derived: false }
+}
+
+/**
+ * The `- id:` / `name:` header of a snippet, as list items to splice into a
+ * command block.
+ *
+ * `name:` is left out when the profile could not supply it, so the pasted YAML
+ * never asserts a package name this profile does not have.
+ */
+function rowHeader(row: ProfileRow): string[] {
+  return row.name === null
+    ? [`- id: ${row.id}`]
+    : [`- id: ${row.id}`, `  name: ${row.name}`]
+}
+
+/**
+ * Explain a fallback row name, so a pasted snippet is never silently wrong.
+ *
+ * Returns `undefined` when the name was read from the profile (nothing to say).
+ */
+function rowNameNote(row: ProfileRow, hint: ConfigHint): string | undefined {
+  if (row.derived) return undefined
+  return `The profile at ${hint.where} has no row for this plugin yet, so the snippet omits \`name:\`. `
+    + 'Fill it in with the package name this plugin is installed under — the loader rejects a row whose '
+    + `name does not match it. (${BUNDLE_ROW_NAME} is the name this package publishes under.)`
+}
 
 /** Build one suggestion, keeping the argv parallel to the display command. */
 function fix(
@@ -128,14 +230,14 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
   // ── Node ────────────────────────────────────────────────────────────────
   if (snapshot.node === null) {
     const hint = configHint()
+    const row = effectiveProfileRow()
     fixes.push({
       problem: snapshot.nodeError ?? 'No usable Node runtime was found.',
       cwd: hint.directory ?? process.cwd(),
       command: [
-        `Add nodePath to the cocos4 entry in ${hint.where}:`,
+        `Add nodePath to the ${row.id} entry in ${hint.where}:`,
         '',
-        '- id: cocos4',
-        '  name: dsh-cocos-workbench',
+        ...rowHeader(row),
         '  config:',
         '    enabled: true',
         '    nodePath: <DSH-bundled Node 24>',
@@ -147,43 +249,51 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
         'Usually you do not need this at all — leave `nodePath` unset and the plugin finds the bundled '
           + 'runtime from DSH_NODE_EXECUTABLE / DSH_INSTALL_DIR.',
       ].join('\n'),
+      ...(rowNameNote(row, hint) === undefined ? {} : { note: rowNameNote(row, hint) }),
     })
   } else if (snapshot.node.abiMatch === false) {
     const hint = configHint()
+    const row = effectiveProfileRow()
     fixes.push({
       problem: `The configured Node (${snapshot.node.path}) reports ABI ${snapshot.node.abi ?? '?'} but the `
         + `DSH-bundled runtime reports ABI ${snapshot.node.expectedAbi ?? '?'}. Cocos native modules will fail `
         + 'with NODE_MODULE_VERSION mismatch.',
       cwd: hint.directory ?? process.cwd(),
       command: [
-        `Remove nodePath from the cocos4 entry in ${hint.where} so the DSH-bundled runtime is used again:`,
+        `Remove nodePath from the ${row.id} entry in ${hint.where} so the DSH-bundled runtime is used again:`,
         '',
-        '- id: cocos4',
-        '  name: dsh-cocos-workbench',
+        ...rowHeader(row),
         '  config:',
         '    enabled: true',
         '',
         'Or point nodePath at the bundled Node 24 instead: '
           + '<DSH install>/resources/runtime/primary-runtime/dependencies/node/bin/node.exe',
       ].join('\n'),
+      ...(rowNameNote(row, hint) === undefined ? {} : { note: rowNameNote(row, hint) }),
     })
   }
 
   // ── CLI ─────────────────────────────────────────────────────────────────
   if (cliRoot === null) {
     // Nothing can be probed without the checkout: no config.local.json, no
-    // packages/engine, no `<cli>/../engine-src`. So this one fix has to carry
-    // the whole recovery, and it has to be a *configuration* instruction —
-    // there is no command to run that would conjure a checkout.
+    // packages/engine, and the fixed install root is the only place an engine
+    // could still turn up. So this one fix has to carry the whole recovery, and
+    // it has to be a *configuration* instruction — there is no command to run
+    // that would conjure a checkout.
     const hint = configHint()
+    const row = effectiveProfileRow()
     fixes.push({
       problem: snapshot.cliError ?? 'No cocos-cli checkout was found.',
       cwd: hint.directory ?? process.cwd(),
       command: [
-        `Open ${hint.where} and set cliPath (and enginePath) on the entry with id: cocos4:`,
+        'Call cocos_configure_env with the two paths (cocos_find_env validates them first):',
         '',
-        '- id: cocos4',
-        '  name: dsh-cocos-workbench',
+        '  { "cliPath": "<cocos-cli checkout>", "enginePath": "<Engine SDK root>" }',
+        '',
+        `That writes both files and re-probes in the same call. To edit ${hint.where} by hand instead, set cliPath `
+          + `(and enginePath) on the entry with id: ${row.id}:`,
+        '',
+        ...rowHeader(row),
         '  config:',
         '    enabled: true',
         '    cliPath: <cocos-cli checkout>',
@@ -194,8 +304,17 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
         'Then reload the profile so the plugin is constructed again (editing the file alone does not re-run apply).',
         'Alternative without touching YAML: export COCOS_CLI_PATH and COCOS_ENGINE_PATH before DSH starts.',
       ].join('\n'),
-      note: 'The checkout is the thing that must exist first: the engine probe, config.local.json and '
-        + 'packages/engine all hang off it, which is why the engine is reported as NOT FOUND too.',
+      note: [
+        'The checkout is the thing that must exist first: the engine probe, config.local.json and '
+          + 'packages/engine all hang off it, which is why the engine is reported as NOT FOUND too.',
+        ...(rowNameNote(row, hint) === undefined ? [] : [rowNameNote(row, hint) as string]),
+      ].join(' '),
+      agentAction: {
+        tool: 'cocos_configure_env',
+        args: { cliPath: '<cocos-cli checkout>', enginePath: '<Engine SDK root>' },
+        effect: `Writes cliPath and enginePath into the ${row.id} row of ${hint.where} and into the profile-local `
+          + 'override, then re-probes so the next tool call sees the new answer without a reload.',
+      },
     })
     return fixes
   }
@@ -216,15 +335,26 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
     // The CLI is known here, so only the engine half is missing. Say exactly
     // that, and do not repeat the cliPath instruction the user already obeyed.
     const hint = configHint()
-    const probed = snapshot.engine.attempts.map((attempt) => attempt.candidate).join(' | ')
+    const row = effectiveProfileRow()
+    // Skipped candidates (the ones that hang off an unresolved CLI) are recorded
+    // for diagnosis but were never actually probed, so they must not be
+    // presented as "probed: …".
+    const probed = snapshot.engine.attempts
+      .filter((attempt) => attempt.skipped !== true)
+      .map((attempt) => attempt.candidate)
+      .join(' | ')
     fixes.push({
       problem: 'No Engine SDK was found at any of the probed locations.',
       cwd: hint.directory ?? process.cwd(),
       command: [
-        `Add enginePath to the cocos4 entry in ${hint.where}:`,
+        'Call cocos_configure_env with the engine root (cocos_find_env validates it first):',
         '',
-        '- id: cocos4',
-        '  name: dsh-cocos-workbench',
+        '  { "enginePath": "<Engine SDK root>" }',
+        '',
+        `That writes both files and re-probes in the same call. To edit ${hint.where} by hand instead, add `
+          + `enginePath to the ${row.id} entry:`,
+        '',
+        ...rowHeader(row),
         '  config:',
         '    enabled: true',
         '    enginePath: <Engine SDK root>',
@@ -233,10 +363,27 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
         'Only enginePath is needed here — the CLI checkout is already resolved.',
         'Alternative without touching YAML: export COCOS_ENGINE_PATH before DSH starts.',
       ].join('\n'),
-      note: probed === ''
-        ? 'Nothing engine-shaped could be probed at all: every candidate depends on the CLI checkout, '
-          + 'the project settings or an explicit path, and none of those supplied one.'
-        : `Probed: ${probed}`,
+      agentAction: {
+        tool: 'cocos_configure_env',
+        args: { enginePath: '<Engine SDK root>' },
+        effect: `Writes enginePath into the ${row.id} row of ${hint.where} and into the profile-local override, `
+          + 'then re-probes so the engine resolves without a reload.',
+      },
+      // A skipped candidate was never probed, so the count is what a user needs to
+      // hear; naming the paths would read as "these were tried and failed".
+      note: [
+        probed === ''
+          ? 'Nothing engine-shaped could be probed at all: every candidate depends on the CLI checkout, '
+            + 'the project settings or an explicit path, and none of those supplied one.'
+          : `Probed: ${probed}`,
+        ...(snapshot.engine.attempts.some((attempt) => attempt.skipped === true)
+          ? [
+            `${snapshot.engine.attempts.filter((attempt) => attempt.skipped === true).length} candidate(s) `
+              + 'were not probed at all because the checkout they hang off was not found.',
+          ]
+          : []),
+        ...(rowNameNote(row, hint) === undefined ? [] : [rowNameNote(row, hint) as string]),
+      ].join(' '),
     })
     return fixes
   }
@@ -244,23 +391,36 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
   const missing = classifyMissingFiles(snapshot.requiredFiles)
   if (missing.source.length > 0) {
     const hint = configHint()
+    const row = effectiveProfileRow()
     fixes.push({
       problem: `The engine at ${engineRoot} is missing source files required by the compatibility policy: `
         + `${missing.source.join(', ')}. This is not a complete Engine SDK checkout.`,
       cwd: hint.directory ?? process.cwd(),
       command: [
-        `Point enginePath at a complete cocos-creator checkout in ${hint.where}:`,
+        'Call cocos_configure_env with a complete engine root once you have one:',
         '',
-        '- id: cocos4',
-        '  name: dsh-cocos-workbench',
+        '  { "enginePath": "<complete Engine SDK root>" }',
+        '',
+        `That writes both files and re-probes in the same call. To edit ${hint.where} by hand instead, point `
+          + 'enginePath at a complete cocos-creator checkout:',
+        '',
+        ...rowHeader(row),
         '  config:',
         '    enabled: true',
         '    enginePath: <Engine SDK root>',
         '',
         ENGINE_PATH_MEANS,
       ].join('\n'),
-      note: 'No npm script can patch this: the CLI cannot invent a missing cc.config.json or macro.ts, '
-        + 'so the engine tree itself is wrong or partial. Re-clone it, or point at the checkout that is complete.',
+      agentAction: {
+        tool: 'cocos_configure_env',
+        args: { enginePath: '<complete Engine SDK root>' },
+        effect: 'Replaces enginePath with the complete checkout and re-probes; the partial tree stays where it is.',
+      },
+      note: [
+        'No npm script can patch this: the CLI cannot invent a missing cc.config.json or macro.ts, '
+          + 'so the engine tree itself is wrong or partial. Re-clone it, or point at the checkout that is complete.',
+        ...(rowNameNote(row, hint) === undefined ? [] : [rowNameNote(row, hint) as string]),
+      ].join(' '),
     })
   }
   if (missing.loader.length > 0) {

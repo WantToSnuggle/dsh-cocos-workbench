@@ -35,6 +35,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { directorySize } from '../build/fs.js'
 import { getBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
+import { describeInstallRoot } from '../env/install-root.js'
 import { peekEnvironment, resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
 import { getPreviewManager, previewRootOf } from '../preview/manager.js'
@@ -545,6 +546,10 @@ export async function statePayload(): Promise<WorkbenchState> {
   const project = resolveProjectPath(undefined) ?? null
   const session = getSessionState()
   const snapshot = await environmentFor()
+  // `describeInstallRoot`, never `resolveInstallRoot`: this runs on every poll of
+  // a rendered panel, and the resolving form enumerates C..Z when the preferred
+  // drive has no root. One stat answers the question the guide actually asks.
+  const installRoot = describeInstallRoot()
 
   const previewManager = getPreviewManager()
   const preview: PreviewStatus | null = project === null || previewManager === undefined
@@ -559,6 +564,7 @@ export async function statePayload(): Promise<WorkbenchState> {
     platform: session.platform,
     debug: session.debug,
     platforms: WORKBENCH_PLATFORMS,
+    installRoot,
     engine: {
       version: snapshot?.engine.version ?? null,
       path: snapshot?.engine.path ?? null,

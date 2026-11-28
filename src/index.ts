@@ -25,7 +25,9 @@ import { disposePreviewManager, installPreviewManager } from './preview/manager.
 import { registerSystemPrompt } from './prompt.js'
 import { registerBuildTools } from './tools/build-tools.js'
 import { registerCreateTools } from './tools/create-tools.js'
+import { registerConfigureEnvTools } from './tools/configure-env-tools.js'
 import { registerDoctorTools } from './tools/doctor-tools.js'
+import { registerFindEnvTools } from './tools/find-env-tools.js'
 import { registerMcpTools } from './tools/mcp-tools.js'
 import { registerPreviewTools } from './tools/preview-tools.js'
 import { registerSceneTools } from './tools/scene-tools.js'
@@ -51,7 +53,7 @@ export interface Config {
   /**
    * Default position of the per-session tool switch.
    *
-   * `true` keeps the eleven tools out of every session's tool list until that
+   * `true` keeps the thirteen tools out of every session's tool list until that
    * session runs `/cocos on`; `false` (the default) registers them for everyone,
    * which is what a session that never touches the switch has always got. This
    * is independent of {@link Config.enabled}: `enabled: false` registers nothing
@@ -219,7 +221,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }, 'dsh-cocos-workbench.daemon')
 
   // The prompt section comes before the tools: it tells the model the pipeline
-  // order and the traps, which is what makes eleven tools enough instead of
+  // order and the traps, which is what makes thirteen tools enough instead of
   // registering the server's ~105 MCP tools individually.
   registerSystemPrompt(ctx, (scope) => gate.isHidden(scope))
 
@@ -246,18 +248,24 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Layer 2: status, catalog search and the raw MCP escape hatch. The 105 MCP
   // tools are never registered individually.
   registerMcpTools(ctx)
+  // Layer 3: closing the loop on the environment. `cocos_find_env` validates
+  // paths the user names, `cocos_configure_env` persists one and re-probes, so a
+  // missing checkout is a two-call fix instead of a hand-edited YAML file. They
+  // come last because they are the answer to the failure `cocos_doctor` reports.
+  registerFindEnvTools(ctx)
+  registerConfigureEnvTools(ctx)
 
   // Every name the gate denies is registered now, so a mask computed from a
   // half-built registry can be replaced by the real one. Doing this last is the
   // whole point of the switch being a restriction rather than a registration
-  // decision: the eleven tools are always registered, and a hidden session only
+  // decision: the thirteen tools are always registered, and a hidden session only
   // stops seeing them.
   gate.markReady()
 
   // The workbench routes are a *soft* dependency: `webServer` is a host service
   // that the desktop profile may not provide at all. Reaching it through
   // `ctx.inject` instead of the plugin's own `inject` list means a host without
-  // it leaves this child fiber pending and the eleven tools above unaffected —
+  // it leaves this child fiber pending and the thirteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
   try {
@@ -275,7 +283,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   logger.info(
     'dsh-cocos-workbench %s loaded; cocos_ping, cocos_doctor, cocos_create, cocos_scene_create, cocos_scene_node, '
     + 'cocos_scene_query, cocos_build, cocos_preview, cocos_mcp_status, cocos_mcp_list, '
-    + 'cocos_mcp_call registered',
+    + 'cocos_mcp_call, cocos_find_env, cocos_configure_env registered',
     version,
   )
 }

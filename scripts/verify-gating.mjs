@@ -134,7 +134,7 @@ async function main() {
     const { agent } = mintAgent(h.ctx, h.standingKey, { id: 'default' })
     await announce(h.ctx, agent)
     const names = cocosNames(h.ctx, agent)
-    check('default: all eleven Cocos tools are visible', names.length === GATEABLE_TOOL_COUNT, `${names.length}`)
+    check('default: all thirteen Cocos tools are visible', names.length === GATEABLE_TOOL_COUNT, `${names.length}`)
     check('default: the global view is unchanged too', cocosNames(h.ctx, undefined).length === GATEABLE_TOOL_COUNT)
     const status = await slash(h.ctx, agent, 'status')
     check(
@@ -156,11 +156,11 @@ async function main() {
     const afterOff = cocosNames(h.ctx, agent)
     check('off: zero Cocos tools remain in this session', afterOff.length === 0, afterOff.join(', ') || '(none)')
     check('off: the command reported success', off.kind === 'success', off.text?.split('\n')[0])
-    check('off: the global view still lists all eleven', cocosNames(h.ctx, undefined).length === GATEABLE_TOOL_COUNT)
+    check('off: the global view still lists all thirteen', cocosNames(h.ctx, undefined).length === GATEABLE_TOOL_COUNT)
 
     const on = await slash(h.ctx, agent, 'on')
     const afterOn = cocosNames(h.ctx, agent)
-    check('on: all eleven tools come back', afterOn.length === GATEABLE_TOOL_COUNT, `${afterOn.length}`)
+    check('on: all thirteen tools come back', afterOn.length === GATEABLE_TOOL_COUNT, `${afterOn.length}`)
     check('on: the command reported success', on.kind === 'success', on.text?.split('\n')[0])
 
     const result = await h.ctx.tools.execute({
@@ -217,10 +217,10 @@ async function main() {
     await announce(h.ctx, b.agent)
     await slash(h.ctx, a.agent, 'off')
     check('session A off: A sees zero', cocosNames(h.ctx, a.agent).length === 0)
-    check('session A off: B still sees eleven', cocosNames(h.ctx, b.agent).length === GATEABLE_TOOL_COUNT)
+    check('session A off: B still sees thirteen', cocosNames(h.ctx, b.agent).length === GATEABLE_TOOL_COUNT)
     await slash(h.ctx, b.agent, 'off')
     await slash(h.ctx, a.agent, 'on')
-    check('A on while B stays off: A sees eleven', cocosNames(h.ctx, a.agent).length === GATEABLE_TOOL_COUNT)
+    check('A on while B stays off: A sees thirteen', cocosNames(h.ctx, a.agent).length === GATEABLE_TOOL_COUNT)
     check('A on while B stays off: B still sees zero', cocosNames(h.ctx, b.agent).length === 0)
     await h.standing.dispose()
     await h.fiber.dispose()

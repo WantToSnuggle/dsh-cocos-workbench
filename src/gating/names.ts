@@ -1,5 +1,5 @@
 /**
- * The eleven tool names this plugin registers, in one place.
+ * The thirteen tool names this plugin registers, in one place.
  *
  * The gate has to name exactly the tools it masks, and a typo is not a silent
  * no-op: `tools.restrict()` rejects an unknown name and the throw happens while
@@ -32,6 +32,10 @@ export const COCOS_MCP_STATUS = 'cocos_mcp_status'
 export const COCOS_MCP_LIST = 'cocos_mcp_list'
 /** `cocos_mcp_call` — the raw MCP escape hatch. */
 export const COCOS_MCP_CALL = 'cocos_mcp_call'
+/** `cocos_find_env` — validate candidate checkout directories. */
+export const COCOS_FIND_ENV = 'cocos_find_env'
+/** `cocos_configure_env` — persist a checkout path and re-probe. */
+export const COCOS_CONFIGURE_ENV = 'cocos_configure_env'
 
 /**
  * Every tool name the session switch may hide.
@@ -52,6 +56,8 @@ export const GATEABLE_TOOLS = [
   COCOS_MCP_STATUS,
   COCOS_MCP_LIST,
   COCOS_MCP_CALL,
+  COCOS_FIND_ENV,
+  COCOS_CONFIGURE_ENV,
 ] as const
 
 /** One gateable tool name. */

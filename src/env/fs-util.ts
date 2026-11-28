@@ -1,10 +1,10 @@
 /**
  * Filesystem + JSON helpers shared by the environment probes.
  *
- * Everything here is deliberately synchronous: the probes walk a handful of
- * candidate directories and the cost is dominated by the one spawned process
- * that verifies the Node binary, so an async walk would add complexity for no
- * measurable gain.
+ * Everything here is deliberately synchronous: the probes read a handful of
+ * candidate files and the cost is dominated by the one spawned process that
+ * verifies the Node binary, so async IO would add complexity for no measurable
+ * gain.
  *
  * @module dsh-cocos-workbench/env/fs-util
  */

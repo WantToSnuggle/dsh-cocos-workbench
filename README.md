@@ -3,14 +3,15 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > 项目名 `dsh-cocos-workbench`。npm 包名、插件 `name` 导出、profile patch 的 `name` 字段、
-> HTTP 路由前缀 `/plugins/dsh-cocos-workbench` 全部与项目名一致（v0.0.1 起）。
-> 历史文档中出现过的 `dsh-cocos4` 是本项目改名前的旧标识，已全部替换。
+> HTTP 路由前缀 `/plugins/dsh-cocos-workbench` 全部与项目名一致。
+> 本地开发装的是 `0.0.2-dev.N` 这类预发布版本号，与 npm 上的正式版本分开；发布时去掉 `-dev.N`。
 
 DeepSeek Harness 插件：把 Cocos Creator 项目的创建、构建、预览与 MCP 场景工具接进 DSH，
 目标是「一句话到可运行产物」。
 
-**当前状态：骨架 + 环境探测层 + 从零建项目 + 常驻 MCP 桥 + 工具分层 + 异步构建 + 本地预览 + 系统提示 + 会话级开关 + Web 工作台。**
-已注册 `cocos_doctor`（第零层环境检查）、`cocos_create`（从零建一个**可构建**的项目）、
+**当前状态：骨架 + 环境探测层 + 从零建项目 + 常驻 MCP 桥 + 工具分层 + 异步构建 + 本地预览 + 系统提示 + 会话级开关 + Web 工作台 + 环境安装通道。**
+已注册 **13 个工具**：`cocos_doctor`（第零层环境检查）、`cocos_find_env`（校验用户给的候选目录）、
+`cocos_configure_env`（把路径写进配置并立刻复探）、`cocos_create`（从零建一个**可构建**的项目）、
 3 个场景工具、`cocos_build`（异步构建）、`cocos_preview`（本地静态预览）、3 个 MCP 桥工具与
 `cocos_ping`，并向系统提示注入一段 27 行的 Cocos 使用说明（见「[系统提示](#系统提示模型引导)」）。
 工具与这段提示都可以**按会话**关掉——`/cocos off` 只影响当前会话，
@@ -29,7 +30,9 @@ schema 塞进常驻上下文，而一次任务通常只用到两三个。插件�
 
 | 工具 | 作用 |
 | --- | --- |
-| `cocos_doctor` | 探测并报告环境：DSH 内置 Node 24（含 ABI 校验）、cocos-cli、Engine SDK、引擎必需文件、`static/tools` 工具链。缺什么就给出**带 cwd 的修复命令**。参数：`project?` / `enginePath?` / `refresh?` / `timeoutMs?`。 |
+| `cocos_doctor` | 探测并报告环境：DSH 内置 Node 24（含 ABI 校验）、cocos-cli、Engine SDK、引擎必需文件、`static/tools` 工具链。缺什么就给出**带 cwd 的修复命令**。参数：`project?` / `enginePath?` / `refresh?` / `timeoutMs?` / （没有查找根一类的参数：探测链是固定的一小串候选，见下面的「环境探测顺序」一节）。输出里另带两块诊断：`probes`（每条候选的 `label` / `candidate` / `ok` / `reason` 与 `phase`；超过 48 条时 `probesTruncated: true` 并给出 `probesTotal`）、`installRoot`（固定安装根的 `path` / `exists` / `drive` / `scope` / `enumerated`——它也是「该把两个 checkout 放哪」的答案）。 |
+| `cocos_find_env` | **只校验你给的路径，不遍历、不扫盘。** 参数：`candidates`（1–16 个绝对目录）/ `kind`（`cli` / `engine` / `both`，默认 `both`）。每个候选先按自身判定一次，再按 `<候选>/cocos-cli-main` 或 `<候选>/engine-src` 判定一次；命中进 `found`（带 `matchedBy: candidate \| candidate-child`），未命中进 `rejected` 并给出具体原因（如 `dist/cli.js not found`）。用户说「源码在 X」时先跑它。 |
+| `cocos_configure_env` | **把路径写进配置并立刻复探。** 参数：`cliPath?` / `enginePath?`（传 `null` 表示清除该值）/ `dryRun?`。先校验两个路径，再按行文本编辑 profile 的 `cordis.patch.yml` 里 `cocos4` 那一行的 `config:` 段，同时写 `<profile>/cocos-env.local.json`，然后在**同一次调用**里重新探测并返回新的 `env`。行写不进去（只读、格式不认识）时回 `shadowedBy` 说明哪一行没动，此时 local 覆盖仍在本次会话生效。 |
 
 **第一层 a：从零建一个可构建的项目**
 
@@ -223,17 +226,17 @@ cocos_create  →  cocos_build  →  cocos_preview
 
 ### 会话级开关（`/cocos`）
 
-11 个工具的 schema 约 8–9 KB/步（`cocos_doctor` 一个就约 900 字符），27 行系统提示也只在
+13 个工具的 schema 约 9–10 KB/步（`cocos_doctor` 一个就约 900 字符），27 行系统提示也只在
 真做 Cocos 任务的会话里有意义。所以插件提供一个**按会话**的开关：不需要时不注册、不改
 profile、不换 agent preset——只在**那个会话的 scope** 上叠一层 restriction。
 
 | 子命令 | 效果 | 输出 |
 | --- | --- | --- |
-| `/cocos` 或 `/cocos status` | 只读，不改状态 | `cocos tools: visible in this session (11 tools). Config default: visible.` |
-| `/cocos off`（同 `hide` / `hidden` / `disable`） | 本会话隐藏 | `... hidden in this session (11 tools). They leave the tool list from the next step; /cocos on brings them back.` |
+| `/cocos` 或 `/cocos status` | 只读，不改状态 | `cocos tools: visible in this session (13 tools). Config default: visible.` |
+| `/cocos off`（同 `hide` / `hidden` / `disable`） | 本会话隐藏 | `... hidden in this session (13 tools). They leave the tool list from the next step; /cocos on brings them back.` |
 | `/cocos off --stop`（同 `-s` / `stop` / `--kill` / `kill`） | 本会话隐藏 **+ 杀掉引擎进程** | 上面那句 + `Stopped 1 MCP daemon(s) and 0 preview server(s); …` |
 | `/cocos --stop`（不带子命令） | **只**杀进程，不改可见性 | `Stopped 1 MCP daemon(s) and 0 preview server(s); …` |
-| `/cocos on`（同 `show` / `visible` / `enable`） | 本会话恢复 | `... visible in this session (11 tools). They are in the tool list from the next step.` |
+| `/cocos on`（同 `show` / `visible` / `enable`） | 本会话恢复 | `... visible in this session (13 tools). They are in the tool list from the next step.` |
 | `/cocos reset`（同 `default` / `auto`） | 丢掉本会话的选择，回到 `config.hidden` | `... visible again — back to the config default (visible).` |
 | 其它 | 不静默忽略 | `Unknown subcommand "x". Usage: /cocos [status \| on \| off [--stop] \| reset]` |
 
@@ -271,16 +274,16 @@ still running.` 等构建结束再敲一次即可。
 代价要提前知道：杀掉之后第一次调用要等 **20–30 秒冷启动**。所以隐藏工具（便宜、随时切）
 和杀进程（贵、要等）被分成两个动作，`off` 默认只做前者。
 
-**隐藏的是什么。** 两样一起走：11 个 `cocos_*` 工具的 schema 从工具表里消失，
+**隐藏的是什么。** 两样一起走：13 个 `cocos_*` 工具的 schema 从工具表里消失，
 `dsh-cocos-workbench:cocos` 那段 27 行系统提示同时变成空串（`registerSystemPrompt` 的 `text`
 是 provider，按 `assembleCtx.scope` 决定返回正文还是空串——section 本身无条件注册）。
 **从下一步生效**：当前这一步模型看到的工具表，是进入这一步时就算好的。
 
 **工具始终是全量注册的。** 开关不改注册，只在会话 scope 上
-`ctx.tools.restrict({ deny: [...11 个名字] })`。三个直接后果：
+`ctx.tools.restrict({ deny: [...13 个名字] })`。三个直接后果：
 
-- **全局视图永远是 11 个。** 不带 scope 的 `ctx.tools.schemas()` 看不到任何遮挡——
-  `verify:gating` 专门断言了这一点（隐藏态下全局仍是 11 个）。
+- **全局视图永远是 13 个。** 不带 scope 的 `ctx.tools.schemas()` 看不到任何遮挡——
+  `verify:gating` 专门断言了这一点（隐藏态下全局仍是 13 个）。
 - **关掉再打开是撤销一层 restriction**，不是重新注册。工具对象身份、`execute` 路径、
   别的插件对它们的引用都不变。
 - **插件本身没被禁用。** daemon 的生命周期不受影响，只是这个会话调不到那些工具而已。
@@ -331,17 +334,18 @@ fork / resume 出来的人类会话同样带 `parentSession`，但它们必须�
 
 ### 环境探测顺序（`src/env/`）
 
-`cocos_doctor` 与 daemon 启动共用同一个探测层。顺序与 cocos-cli 自身一致，并且
-**候选链里没有任何写死的本机路径**（设计文档 §5 anti-goal 2）：每个候选要么由使用者
-显式指定（插件配置或环境变量），要么从插件自己的安装位置推导出来。
+`cocos_doctor` 与 daemon 启动共用同一个探测层。它是一条**固定的一小串候选**：没有向上走查、
+没有「上次命中被记住」、没有磁盘扫描，**候选链里也没有任何写死的本机路径**（设计文档 §5
+anti-goal 2）：每个候选要么由使用者显式指定（工具参数 / 插件配置 / 环境变量 / 本地覆盖 /
+项目设置），要么来自产品级约定（固定安装根），要么从插件自身位置或已解析的 CLI 推导出来。
 
 | 目标 | 顺序 |
 | --- | --- |
 | **Node** | ①插件配置 `nodePath` ②`DSH_NODE_EXECUTABLE` ③`DSH_INSTALL_DIR` ④`DSH_RUNTIME_DIR` ⑤宿主可执行文件所在前缀 ⑥环境变量前缀（`DSH_RUNTIME_DIR` / `DSH_INSTALL_ROOT` / `COCOS_DSH_PREFIX`）与用户级约定（`%LOCALAPPDATA%\Programs\DSH`、`%ProgramFiles%\DSH`）。每个候选都拼 `resources/runtime/primary-runtime/dependencies/node/bin/node.exe` 并**实测** `process.version\|process.versions.modules`。 |
-| **CLI** | ①插件配置 `cliPath` ②`COCOS_CLI_PATH` / `COCOS_CLI_HOME` ③从插件位置向上逐级找同级 `cocos-cli-main`（`<plugin>/../`、`<plugin>/../../` … 共 4 级）④`COCOS_DEV_WORKSPACE/cocos-cli-main` ⑤用户级约定（`%USERPROFILE%\cocos-cli`、`$HOME/cocos-cli`、`%LOCALAPPDATA%\cocos-cli`）。接受条件 = 目录存在且 `dist/cli.js` 是文件。 |
-| **Engine** | ①插件配置 `enginePath` ②`COCOS_ENGINE_PATH` ③项目 `settings/cocos.config.json` 的 `engineSdk.path` ④`<cliPath>/config.local.json` 的 `enginePath` ⑤`<cliPath>/packages/engine` ⑥推导位置（`<cliPath>/../engine-src`、`COCOS_DEV_WORKSPACE/engine-src`）。接受条件 = 目录 + `package.json.version` 是字符串。 |
+| **CLI** | ①插件配置 `cliPath`（就是 profile `cordis.patch.yml` 里 `cocos4` 那一行）②`COCOS_CLI_PATH` / `COCOS_CLI_HOME` ③`<profile>/cocos-env.local.json`——`cocos_configure_env` 写的镜像，只在它记的 `shadow` 与 ① 仍然一致时生效 ④**固定安装根** `<安装根>/cocos-cli-main` ⑤插件同级与用户级约定（`<plugin>/../cocos-cli-main`、`<plugin>/../cocos-cli`、`%USERPROFILE%\cocos-cli`、`$HOME/cocos-cli`、`%LOCALAPPDATA%\cocos-cli`）。接受条件 = 目录存在且 `dist/cli.js` 是文件。 |
+| **Engine** | ①插件配置 `enginePath` ②`COCOS_ENGINE_PATH` ③`<profile>/cocos-env.local.json` 的 `enginePath`（同一条 `shadow` 规则）④项目 `settings/cocos.config.json` 的 `engineSdk.path` ⑤**固定安装根** `<安装根>/engine-src` ⑥从已解析的 CLI 推导：`<cliPath>/config.local.json` 的 `enginePath`、`<cliPath>/packages/engine`。接受条件 = 目录 + `package.json.version` 是字符串（**编译状态不参与判定**，缺 `bin/` 只是 `requiredFilesPass: false`）。 |
 
-**可覆盖的环境变量**（都在插件配置之后、推导之前生效；它们在探测缓存键里，所以宿主进程里
+**可覆盖的环境变量**（都在插件配置之后、本地覆盖与后续推导之前生效；它们在探测缓存键里，所以宿主进程里
 值变了下次探测就会重算，不需要重载插件。注意读的是**宿主进程自己的**环境，在别的 shell 里
 `export` 不会影响已经在跑的 DSH——那条路要么重启宿主，要么改用插件配置）：
 
@@ -350,7 +354,7 @@ fork / resume 出来的人类会话同样带 `parentSession`，但它们必须�
 | `COCOS_CLI_PATH` | cocos-cli checkout 根目录（也接受 `<root>/dist/cli.js`）。等价于插件配置的 `cliPath`。 |
 | `COCOS_CLI_HOME` | 同上，历史别名。 |
 | `COCOS_ENGINE_PATH` | Engine SDK 根目录。等价于插件配置的 `enginePath`。 |
-| `COCOS_DEV_WORKSPACE` | 开发工作区根目录：从它推导 `cocos-cli-main/` 与 `engine-src/`。**这是唯一一处「本机已知位置」的替代品**——想固定到某个工作区就用它，而不是改源码。 |
+| `DSH_DATA_ROOT` | 数据根，用来定位固定安装根。`<base>/DSH-Data/cocos`、`<base>/cocos`、或直接一个已经含 `cocos-cli-main/` 或 `engine-src/` 的目录，三种写法都认；都不存在时按 `<base>/DSH-Data/cocos` 处理。见下面的「固定安装根」。 |
 | `DSH_INSTALL_ROOT` / `COCOS_DSH_PREFIX` | DSH 安装根目录，用于定位内置 Node 24。一般不需要：`DSH_NODE_EXECUTABLE` / `DSH_INSTALL_DIR` 已经能推导出来。 |
 
 **绝不静默回退到系统 Node。** ABI 基准取自 DSH 内置二进制的**实测**值（当前 137），
@@ -360,28 +364,89 @@ fork / resume 出来的人类会话同样带 `parentSession`，但它们必须�
 探测结果**进程内缓存**；`cocos_doctor` 传 `refresh: true` 强制重探（缓存键含
 `projectPath` / `cliPath` / `enginePath` / `nodePath` 与上面每一个环境变量）。
 
-#### 5 级顺序，以及第 3 级在 profile 布局下为什么失效
+#### 优先级：显式 > 镜像 > 项目 > 固定根 > 推导 > 约定
 
-把上面表格里 CLI / Engine 两行摊平就是探测链的完整顺序：
+把上面表格里 CLI / Engine 两行摊平，就是探测链的完整顺序（编号与面板提示词里的步骤 7 逐条对应）：
 
-| 级 | 来源 | 谁在用 |
+| 级 | 来源 | 说明 |
 | --- | --- | --- |
-| ① | 插件配置 `cliPath` / `enginePath`（profile 的 `cordis.patch.yml` 或 `--patch`） | 使用者显式指定 |
-| ② | 同名环境变量 `COCOS_CLI_PATH` / `COCOS_CLI_HOME` / `COCOS_ENGINE_PATH` | 使用者显式指定 |
-| ③ | 从**插件自己的安装位置**向上 4 级（`MAX_WALK_UP = 4`）找同级 `cocos-cli-main` / `engine-src` | 开发期布局 |
-| ④ | `COCOS_DEV_WORKSPACE` 下的 `cocos-cli-main` / `engine-src` | 想固定工作区但不想写配置 |
-| ⑤ | 用户级约定：`%USERPROFILE%\cocos-cli`、`$HOME/cocos-cli`、`%LOCALAPPDATA%\cocos-cli` | 单机全局安装 |
+| ① | 工具参数显式给的 `cliPath` / `enginePath` | 按次覆盖；`cocos_doctor` 的 `enginePath` 参数走这条 |
+| ② | 环境变量 `COCOS_CLI_PATH` / `COCOS_CLI_HOME` / `COCOS_ENGINE_PATH` | 读的是宿主进程自己的环境 |
+| ③ | `<profile>/cocos-env.local.json`——`cocos_configure_env` 写的镜像，带 `shadow` 指纹 | 只在 `shadow` 与 ④ 一致时生效 |
+| ④ | profile `cordis.patch.yml` 里 `cocos4` 那一行的 `cliPath` / `enginePath` | 持久答案 |
+| ⑤ | 项目 `settings/cocos.config.json` 的 `engineSdk.path`（只影响 Engine） | 项目级声明 |
+| ⑥ | 固定安装根 `<安装根>/cocos-cli-main`、`<安装根>/engine-src` | 产品级约定，见下 |
+| ⑦ | `<cliPath>/config.local.json` 的 `enginePath`、`<cliPath>/packages/engine`（只影响 Engine） | 已经有 CLI 时零成本 |
+| ⑧ | 插件同级与用户级约定（只影响 CLI） | 单机全局安装 |
 
-**第 3 级只在开发期成立。** 它假设插件与 checkout 是同级目录：
+③ 和 ④ 在实现里由同一个候选生成器读：patch 行有可用值就先命中它，③ 只在 ④ 写不进去（只读、行格式
+不认识）或 ④ 的值不可接受时才回答。两者正常时指向同一个路径，所以顺序不影响结果；唯一可见的差别是
+**手改 ④ 会让 ③ 立刻作废并被删除**——镜像不是第二个真相源。
+
+##### 固定安装根（`<DRIVE>:/DSH-Data/cocos`）
+
+产品级约定：Cocos 需要的东西都放在**一个**位置，两个目录名写死在 `src/env/install-root.ts` 里，
+探测层不再猜。这替代了旧版的向上走查——固定根是关于产品的事实，不是关于这台机器的猜测，
+所以它能被写进修复指令，也能被 agent 直接建出来。
+
+```
+<安装根>/
+├── cocos-cli-main/     # CLI checkout（判据：dist/cli.js 是文件）
+└── engine-src/         # Engine SDK（判据：package.json.version 是字符串）
+```
+
+**安装根怎么定**（`installRootPath()` / `describeInstallRoot()`，两者都**不枚举盘符**）：
+
+| 情形 | 结果 | `scope` |
+| --- | --- | --- |
+| 设了 `DSH_DATA_ROOT`，且 `<base>/DSH-Data/cocos` 存在 | 用它 | `env` |
+| 设了 `DSH_DATA_ROOT`，`<base>/cocos` 存在 | 用它 | `env` |
+| 设了 `DSH_DATA_ROOT`，`<base>` 自身就含 `cocos-cli-main/` 或 `engine-src/` | 用 `<base>` 本身 | `env` |
+| 设了 `DSH_DATA_ROOT`，以上都不存在 | 仍报 `<base>/DSH-Data/cocos`（`exists: false`） | `env` |
+| Windows 且没设变量 | `D:\DSH-Data\cocos` | `drive` |
+| 非 Windows | `<home>/DSH-Data/cocos` | `home` |
+
+**盘符枚举只发生一次，而且只在最后。** 首选盘（`D`）的安装根不存在、且 CLI 与 Engine **两个都没**
+解析出来时，resolver 才调一次 `resolveInstallRoot()`：先 `D`，再 `C`、`E`…`Z`（跳过 `A`/`B`），
+命中就改用它并重跑一遍两个 probe，结果在**进程内缓存**（`DSH_DATA_ROOT` / `DSH_HOME` 变了才重算）。
+`cocos_doctor` 的 `installRoot` 段里的 `enumerated` 就是「这次有没有真的翻过盘符」。
+不查 `wmic`（当前 Windows 已移除）也不调 `Get-PSDrive`（约 1 秒）：缺盘和缺目录用同一个 `stat` 区分，
+两者失败的样子本来就一样。
+
+##### 本地覆盖（`<profile>/cocos-env.local.json`）
+
+`cocos_configure_env` 写两个文件：patch 行（持久答案，下一轮仍然生效）与这份本地覆盖（**这一次**就生效）。
+本地覆盖带一个 `shadow` 指纹——写它时 patch 行是什么值：
+
+```json
+{
+    "schemaVersion": 1,
+    "cliPath": "E:/work/cocos-cli-main",
+    "enginePath": "E:/work/engine-src",
+    "shadow": { "cliPath": "E:/work/cocos-cli-main", "enginePath": "E:/work/engine-src" }
+}
+```
+
+读取时先比一次：patch 行的现值与 `shadow` 一致 → 文件可用（探测里出现一条 `phase: local-override` 的候选）；
+不一致 → **用户手改过 patch，以 patch 为准**，这个文件被删除，并在 `warnings` 里说明它已被取代。
+解析失败、`schemaVersion` 不认识、或写它的时候 profile 里还没有这一行而现在已经有了，也一样删除 + warning。
+读不动（权限、磁盘）只降级成「没有这个文件」，绝不让一个可选文件挡住整条探测链。
+
+**想重探就 `refresh: true`**（丢掉进程内快照）；想让它忘掉手改的答案，就改 patch 行——镜像会跟着作废。
+
+##### 为什么装进 profile 后要靠 ①/③/④ 或固定安装根
+
+插件自己的安装位置只在开发期是「同级目录」：
 
 ```
 <workspace>/dsh-cocos-workbench          ← 插件（开发期，直接跑源码）
-<workspace>/cocos-cli-main      ← 第 3 级向上 1 级就命中
+<workspace>/cocos-cli-main               ← ⑧ 的 sibling 候选第 0 级就命中
 ```
 
 一旦 `dsh plugin add` 把它装进 profile，插件变成 `<profile>/node_modules/dsh-cocos-workbench`，
-向上 4 级只到 `<DSH_HOME>`，**没有任何一级是工作区**，第 3 级必然落空。所以装进 profile
-之后必须补第 ①或②级——见下一节「装进 profile 后必须配置 `cliPath` / `enginePath`」。
+同级候选只到 `<profile>/node_modules/`，**没有任何一级是工作区**。这时四条路：写 ④（最稳）、
+调 `cocos_configure_env`（同时写 ④ 和 ③，**推荐**）、把两个 checkout 放到固定安装根（⑥，
+机器级约定，一次到位）、或让 ⑧ 的用户级约定碰运气（只在 checkout 恰好在 `~/cocos-cli` 时成立）。
 
 ## 目录结构
 
@@ -393,7 +458,7 @@ dsh-cocos-workbench/
 ├── src/index.ts          # 插件入口：name / inject / Config / apply(ctx)
 ├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（8 条失败模式）+ failureHint
 ├── src/gating/           # 会话级开关（/cocos 命令 + 每个 agent 一层 deny mask）
-│   ├── names.ts          # 11 个工具名的单一真相来源（7 个注册点都从此导入）
+│   ├── names.ts          # 13 个工具名的单一真相来源（9 个注册点都从此导入）
 │   ├── types.ts          # GateMode / GateSource / GateDecision / AppliedGate
 │   ├── ledger.ts         # 每个 agent 的选择（WeakMap，key 是 agent 对象不是 session id）
 │   ├── gate.ts           # 四个钩子 + 每 agent 一层 restrict + applying 防重入
@@ -409,9 +474,15 @@ dsh-cocos-workbench/
 │   ├── doctor.ts         # 调 `node24 dist/cli.js doctor --json` 并解析报告
 │   ├── fixes.ts          # 半装状态 → 带 cwd 的修复命令
 │   ├── process.ts        # 子进程封装：spawn 数组传参、超时、abort、输出截断
+│   ├── install-root.ts   # 固定安装根 <DRIVE>:/DSH-Data/cocos（含唯一的盘符枚举）
+│   ├── env-config.ts     # <profile>/cocos-env.local.json 的读写 + shadow 指纹判定
+│   ├── patch-row.ts      # 按行文本编辑 patch 里 cocos 行的 config 段（不 round-trip YAML）
+│   ├── profile.ts        # profile 目录、cordis.patch.yml 与本地覆盖文件的位置（唯一真相）
 │   ├── fs-util.ts        # BOM 安全的 JSON 读取等
 │   └── types.ts          # EnvironmentSnapshot / Attempt / FixSuggestion 等
 ├── src/tools/doctor-tools.ts # 第零层：cocos_doctor
+├── src/tools/find-env-tools.ts # 第零层：cocos_find_env（只校验给定路径）
+├── src/tools/configure-env-tools.ts # 第零层：cocos_configure_env（写配置 + 复探）
 ├── src/tools/create-tools.ts # 第一层 a：cocos_create（建项目 + 初始场景）
 ├── src/tools/scene-tools.ts # 第一层：cocos_scene_create / cocos_scene_node / cocos_scene_query
 ├── src/tools/build-tools.ts # 第一层 b：cocos_build（异步）
@@ -461,7 +532,7 @@ dsh-cocos-workbench/
     ├── verify-load.mjs   # 验证 1：手搭 Cordis 上下文，验证 apply + 注册 + 派发 + 卸载
     ├── verify-prompt.mjs # 验证 1b：系统提示 section（行数 / 内容 / 8 条失败模式 / 卸载）
     ├── verify-gating.mjs # 验证 1c：会话级开关（restrict 遮挡 / 命令 / 父子继承 / 提示同步 / 卸载）
-    ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 7 个场景（健康 / 半装 / 系统 Node / 缓存）
+    ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 20 组场景（健康 / 半装 / 修复建议 / 固定安装根 / 两个环境工具）
     ├── verify-create.mjs # 验证 3：cocos_create 的 6 组场景（真建项目 + 真构建 / 重复调用 / skipScene / 坏工具链 / 本地校验 / daemon 起不来）
     ├── verify-dsh-boot.mjs # 验证 4：真实 DSH Loader 级 boot，验证整棵插件树能激活
     ├── verify-daemon.mjs # 验证 5：真实拉起 MCP server，跑状态机 / 工具分层 / 场景工具全生命周期 / 清理
@@ -570,10 +641,10 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 
 | 脚本 | 断言数 | 耗时量级 | 说明 |
 | --- | --- | --- | --- |
-| `verify-load.mjs` | 39 | 秒 | Cordis 上下文级：注册 / 派发 / 注销 |
+| `verify-load.mjs` | 39 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
 | `verify-prompt.mjs` | 38 | 秒 | 系统提示 section 与 8 条失败模式 |
 | `verify-gating.mjs` | 71 | 秒 | 会话级开关：restrict 遮挡、`/cocos` 命令、父子继承、提示同步、`off --stop` 参数解析 |
-| `verify-doctor.mjs` | 49 | 秒 | 七种环境下的 `cocos_doctor` |
+| `verify-doctor.mjs` | 83 | 秒 | 二十组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化，以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
 | `verify-create.mjs` | 61 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景 |
 | `verify-dsh-boot.mjs` | 17 | 数十秒 | 真实 `boot()` 加载整棵插件树 |
 | `verify-daemon.mjs` | 84 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s） |
@@ -590,18 +661,18 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
-| **`verify:all` 合计** | **593** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
-| **`verify` 合计** | **754** | 约 2-3 分钟 | `verify` 链（七条基础 + 五条工作台）的串行总和；不含 daemon/build/preview/reclaim |
+| **`verify:all` 合计** | **627** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
+| **`verify` 合计** | **795** | 约 2-3 分钟 | `verify` 链（七条基础 + 五条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 593 + 69 + 479 + 233 = **约 1374 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收、工作台与实时预览）= 627 + 69 + 486 + 233 = **约 1415 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
 > 注意 `verify:all` 与 `verify` 有 7 条重叠（load / prompt / gating / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1374 是「`verify:all` 十条 + 验收 + 五条工作台」的去重总和。
+> 所以「全部跑一遍」不等于两个合计相加；上面 1415 是「`verify:all` 十条 + 验收 + 五条工作台」的去重总和。
 > 五条工作台脚本合计 93 + 145 + 82 + 83 + 83 = **486**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
 > （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1374 + 44 = 1418）。
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1415 + 44 = 1459）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -628,18 +699,18 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
   只在 devDependencies 里），并用 `createScope()` + `bindScopeParent()` 复刻宿主的真实
   scope 拓扑——父子 agent 挂在同一个 standing scope 下，**互为兄弟**。44 条断言分七组：
   1. **名字一致** —— `GATEABLE_TOOLS` 与真实注册表双向比对（既不缺也不多）；
-  2. **默认态** —— 11 个全可见，全局视图也是 11 个；
-  3. **关/开** —— `off` 后本会话 0 个、全局仍 11 个；`on` 后 11 个回来且 `cocos_ping`
+  2. **默认态** —— 13 个全可见，全局视图也是 13 个；
+  3. **关/开** —— `off` 后本会话 0 个、全局仍 13 个；`on` 后 13 个回来且 `cocos_ping`
      真的能 `execute`；5 轮开关不留孤儿 mask（叠 5 层 `off` 被一次 `on` 全清）；
   4. **隔离** —— 两个会话互不影响；`reset` 回到 `config.hidden`；
   5. **不破坏 turn** —— `agent/pre-step` 在可见与隐藏两种会话里都返回 `kind === 'enter'`；
-  6. **父子继承** —— 父开 + 子 spawn → 子 11 个；父关 + 子 spawn → 子 0 个；先 spawn 再关父 →
-     子立即 0 个、再开又回 11 个；**子 scope 不是父 scope 的子节点**；子内 `/cocos on` 不能
+  6. **父子继承** —— 父开 + 子 spawn → 子 13 个；父关 + 子 spawn → 子 0 个；先 spawn 再关父 →
+     子立即 0 个、再开又回 13 个；**子 scope 不是父 scope 的子节点**；子内 `/cocos on` 不能
      绕过父的 `off` 且状态文案含 `inherited`；fork 出来的人类会话（有 `parentSession`
      但 `origin` 不是 `subagent`）不继承；
   7. **提示同步** —— 可见时渲染出正文，隐藏时是空串，无 scope 的装配不受影响；
      `dispose` 后 section 与全部 mask 一起消失。
-- `verify-doctor.mjs` 覆盖 `cocos_doctor` 的七种环境：
+- `verify-doctor.mjs` 覆盖 `cocos_doctor` 的二十组场景：
   1. **healthy** —— 本机真实环境，要求 `nodeAbi` 与内置 Node 实测值一致、引擎必需文件齐全；
   2. **machine-only** —— 不传 `project`，只报机器级状态；
   3. **system-node** —— 故意把 `nodePath` 指到宿主（系统 Node v25，ABI 141），
@@ -650,7 +721,42 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
   5. **half-cli** —— 假 `dist/cli.js` 直接 `exit 1`，必须降级为 warning 而不是崩，
      并给出 `setup:cli` / `download-tools`；
   6. **missing-project** —— 不存在的项目路径，错误里必须回显 `ENOENT`；
-  7. **cache** —— 同一上下文连调三次，依次 `fresh` → `cached` → `refresh` 后 `fresh`。
+  7. **cache** —— 同一上下文连调三次，依次 `fresh` → `cached` → `refresh` 后 `fresh`；
+  8. **no-dsh-env** —— 删掉全部 `DSH_*` 变量后，`nodePath` 落在运行时布局里仍能定出 ABI 基准；
+  9. **fix-shape** —— 无 CLI 时给 `cordis.patch.yml` 片段与 `cliPath:` / `enginePath:` 两行，
+     并把同样的两个值放进 `agentAction`（`tool: 'cocos_configure_env'`、`args.cliPath` / `args.enginePath`
+     非空），文案开头要求先调那个工具、再给手改方案；
+  9b. **patch-row-name** —— 上面那段片段里的 row `id`/`name` 必须与 profile 里**真实存在**的那一行
+      一致（临时往 `<profile>/cordis.patch.yml` 写一行 `cocos4` 验证），没有 profile 行时回退到
+      插件自己的名字并在 note 里说明；
+  10. **fix-shape-guidance** —— CLI 找到、引擎缺失时只给 `enginePath:` 一条（`agentAction.args` 里
+      也只有 `enginePath`），且标成 guidance
+      （不可直接跑）；文案含「CLI 已解析出来」（`already resolved`）、不重新提 `cliPath:`、
+      仍指向 profile 的 `cordis.patch.yml`，并在 `note` 里解释「没有任何引擎形状的候选被探过」
+      而不是以空的 `Probed:` 结尾；
+  11. **empty-probe** —— 引擎候选全被跳过时，错误文案要说出「是 CLI 没找到，所以这些候选
+      根本没被探过」，而不是以 `probed: ` 空结尾；
+  11b. **probe-rows** —— 被拒绝的候选带着 `reason` 列在命中那条旁边，一次 miss 能从头读到尾；
+  12. **two-fix-kinds** —— runnable 与 guidance 两种修复建议在端到端输出里仍可区分
+      （一种带 `agentAction`、一种只有 `command`）；
+  13. **fixed-root** —— `DSH_DATA_ROOT` 指向一个含 `cocos-cli-main` 与 `engine-src` 的目录时，
+      两半都从它解析出来并标成 `fixed-root`，**一条配置都不需要**；`installRoot` 段报
+      `exists: true` 且 `scope: 'env'`；`probes` 里那条 `phase: 'fixed-root'` 的候选就是命中的那条；
+  14. **install-root** —— 根不存在时仍然报出路径（修复指令需要一个目标）、`DSH_DATA_ROOT`
+      在场时不枚举盘、答案是进程内记忆化的、`cocos_doctor` 的 `installRoot` 五字段齐全；
+      配好两半时 `probes` 里**没有** `fixed-root` 行；两半都失败时才枚举盘（`enumerated: true`）
+      且第二次调用返回同一个对象；
+  15. **configure-env** —— `cocos_configure_env` 一次调用同时写 patch 行与 `cocos-env.local.json`：
+      `written.localFile` 与 `written.patchFile` 都是 `yes`、`shadowedBy: null`，且**同一次调用**
+      返回的 `env` 里两半 `source === 'local-override'`；读回 local 文件（`schemaVersion`、值与
+      `shadow`）与 patch 行（两行新值，且 `name:` / `enabled:` 原样保留）逐项核对；
+  16. **superseded** —— 工具写完之后**手改** patch 行的 `cliPath`：local 文件被删除，`warnings`
+      说明它已被取代（`edited by hand`），下一次解析以 patch 为准；
+  17. **find-env** —— `cocos_find_env` 接受真 checkout（`matchedBy: candidate`）、拒绝空目录
+      （reason 是 `dist/cli.js not found`）、并把含 `cocos-cli-main/` 子目录的父目录认成
+      `matchedBy: candidate-child`；
+  18. **read-only-patch** —— patch 文件设成只读后仍调工具写新值：`written.patchFile === 'failed'`、
+      `shadowedBy` 点名那个文件，但 `env.cli.path` **仍是新值**（本地覆盖照常生效）。
 - `verify-create.mjs` 是**唯一从零建项目**的验证，全部在 `%TEMP%` 下的临时目录里做，
   跑完即删。六组场景：
   1. **fresh** —— 新建一个 2d 项目，断言 `ok`/`buildable`/`created`、`sceneUrl`、
@@ -810,7 +916,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
 
 ## Web 工作台（对话右侧栏 `Cocos` tab）
 
-除了 11 个工具，插件还给 DSH Web GUI 装了一个**图形工作台**：打开**对话右侧栏**，在「开始」面板
+除了 13 个工具，插件还给 DSH Web GUI 装了一个**图形工作台**：打开**对话右侧栏**，在「开始」面板
 点「Cocos 工作台」guide 卡片（立方体图标），就会打开 `Cocos` tab；它不再常驻左上角
 sidebar 列表，**也不在会话标题栏放图标**。它和工具层是两套独立机制——工具给模型用，工作台给人用，同一个项目、
 同一套引擎探测结果。
@@ -847,7 +953,7 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
 `keepMounted: true` 让同一个会话内切换右侧栏 tab 时保住构建/预览状态；切到新会话则从 `/state`
 重新读项目状态。没有会话时 guide 卡片不渲染。
 
-`/cocos off` **不会**移除这个入口，只会遮挡 11 个工具。这是有意设计，不是 bug。
+`/cocos off` **不会**移除这个入口，只会遮挡 13 个工具。这是有意设计，不是 bug。
 
 理由在 `src/client.js` 的注释里：旧的左栏入口由 **entry metadata** 渲染，组件本身
 返回 `null` 只会留下一个空白但**仍可点**的按钮——比不显示更糟。所以工作台注册在
@@ -859,6 +965,37 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
 | `/cocos off --stop` | 全部隐藏 + 杀引擎进程 | **仍在**（有会话时） | 能，但下次操作要重新冷启动 |
 | `/cocos on`（或 `/cocos reset`） | 恢复 | 仍在 | 能 |
 
+### 面板上的「让 agent 安装环境」按钮
+
+环境不完整时（`/state` 里 `cli.path` 或 `engine.path` 为 `null`），「已探测到的环境」那块
+fieldset 里会多出一个按钮。**环境完整时它完全不渲染**——不是禁用，是不存在。
+
+| 缺什么 | 按钮文案 |
+| --- | --- |
+| 只缺 CLI | `让 agent 补装 cocos-cli` |
+| 只缺引擎 | `让 agent 补装 Engine SDK` |
+| 两个都缺 | `让 agent 安装环境` |
+
+点它会发生什么：生成一段**安装提示词**（目标位置、开始之前的检查、硬约束、分步命令、复验项），
+然后按三级降级把它交出去——**全程不会替你发送**：
+
+1. **写进输入框**：`inputActions.setDraft(text)`（宿主 API，整体替换草稿、写后自动持久化、
+   不触发发送）。提示行显示「可以编辑后发送。」
+2. **输入框已有内容时不覆盖**：草稿非空就跳过写入，改把提示词复制到剪贴板，提示行说明
+   「输入框已有内容，没有覆盖它：提示词已复制到剪贴板，请自行粘贴。」
+3. **正在发送时不写**：`useInput(s => s.phase)` 不是 `'plain'`（`adjudicating` / `claimed` /
+   `submitting` / `sending`）时跳过写入——否则宿主的 `commitDraft` 会把刚写进去的内容清掉。
+
+再往下还有两级兜底，任何一级失败都不会抛异常：先试
+`conversation.input.requestDraftInitialization(binding, { prompt, whenDraftExists: 'keep' })`
+（拿不到 `sessions.binding` 就跳过），最后试 `navigator.clipboard.writeText`。全都失败时按钮
+旁会出现 `ErrorBar` 与一个「复制提示词」按钮（把上次生成的文本再复制一次）。
+
+提示词里的路径顺序与探测链一致（工具参数 → 环境变量 → 本地覆盖 → patch 行 → 项目设置 →
+固定安装根 → `config.local.json` → 用户级约定），并明确要求 agent 用 `cocos_configure_env`
+一次写两个文件，`ok: false` 时把 `message` 与 `validated` 的原因原样写进报告、不要自己改 YAML。
+按钮带 `data-install-prompt="true"`，验证脚本用它定位。
+
 ### HTTP 路由（12 条，全部挂在 `/plugins/dsh-cocos-workbench/`）
 
 工作台是**纯 HTTP 客户端**，没有私有 IPC。所有路由都是 `kind: 'exact'`、只监听
@@ -866,7 +1003,7 @@ loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打
 
 | 方法 | 路径 | 作用 | 实现 |
 | --- | --- | --- | --- |
-| `GET` | `/state` | 当前项目、平台、debug、引擎/CLI/Node 版本、上次构建、预览状态、产物大小 | `src/workbench/routes.ts` |
+| `GET` | `/state` | 当前项目、平台、debug、引擎/CLI/Node 版本、**固定安装根**（`installRoot`：`path`/`exists`/`drive`/`scope`/`enumerated`，来自 `describeInstallRoot()`，**一次 stat、绝不枚举盘**）、上次构建、预览状态、产物大小 | `src/workbench/routes.ts` |
 | `GET` | `/projects` | 会话工作区里的 Cocos 项目候选（`?sid=`；见「项目选择器」一节） | `src/workbench/routes-project.ts` |
 | `POST` | `/project` | 选定项目：写会话内存里的默认项目 + 环境默认 `projectPath`，返回新的 `/state` | `src/workbench/routes-project.ts` |
 | `POST` | `/run` | 一步编排：构建 → 起预览 → 返回预览 URL（`run.` 前缀的错误码答 200，见下） | `src/workbench/routes-run.ts` |
@@ -961,7 +1098,7 @@ loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打
 | 在同一会话里刷新页面 | 选择**还在**（宿主进程内存里），`/state` 直接答新项目 |
 | 关掉 DSH 再启动 | 选择**没了**，回到 `cordis.patch.yml` 的 `projectPath`（没配就是「未选择项目」） |
 | 换一个新会话 | 新会话的工作目录不同 → 候选列表不同；`/state` 仍然读宿主级的默认项目，所以顶栏通常还是同一个名字 |
-| 想让它长期生效 | 改 `cordis.patch.yml` 的 `projectPath`（安装期配置），见「装进 profile 后必须配置 `cliPath` / `enginePath`」 |
+| 想让它长期生效 | 改 `cordis.patch.yml` 的 `projectPath`（安装期配置），见「装进 profile 后：让插件找到那两个 checkout」 |
 
 这条取舍的理由是**最小惊讶**：面板里点一下是「这次我要看这个项目」，不是「以后所有
 会话都改用它」。要改长期配置，用户应该去改配置文件——那是一处他能看见、能 review、
@@ -1436,7 +1573,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（0.0.1 起已发布，`latest` 即 0.0.1）：
+从 npm（`latest` 仍是 0.0.1 那份旧快照，不含 13 个工具与环境安装通道；本地开发请用下面的 `file:` 装法，源码里的版本号是 `0.0.2-dev.N`）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
@@ -1463,23 +1600,31 @@ dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbenc
 有它就会挂上。（反过来说：**不要**把插件 `cordis.patch.yml` 里的 `insert` 块抄进 profile 的
 `cordis.patch.yml`，那会重复 entry id。）
 
-但**配置**必须手写：下一节要在 profile 的 `cordis.patch.yml` 里给同一个 `id: cocos4`
-补 `cliPath` / `enginePath`，否则插件找不到 CLI 与引擎。
+但**路径**必须告诉插件：profile 布局下探测链找不到 checkout。下一节给四条出路，最省事的是
+让 agent 调 `cocos_configure_env`（它自己写 profile 的 `cordis.patch.yml`），或者把 checkout
+放进固定安装根。
 
-### 装进 profile 后必须配置 `cliPath` / `enginePath`
+### 装进 profile 后：让插件找到那两个 checkout
 
-**装完必须做这一步**，否则 `cocos_doctor` 会报 `cocos-cli: NOT FOUND`，`cocos_create` /
+**装完必须解决这一步**，否则 `cocos_doctor` 会报 `cocos-cli: NOT FOUND`，`cocos_create` /
 `cocos_build` 直接以 `the Cocos toolchain could not be resolved` 失败。
 
-原因在探测链的第 3 级（从插件自己的安装位置向上找同级 checkout）。开发期布局是
+原因是探测链里唯一「从插件自身位置推导」的候选（插件同级 `cocos-cli-main`）。开发期布局是
 `<workspace>/dsh-cocos-workbench` 与 `<workspace>/cocos-cli-main` 并列，向上 1 级就命中；
-装进 profile 之后插件落在 `<profile>/node_modules/dsh-cocos-workbench`，向上 4 级分别是
+装进 profile 之后插件落在 `<profile>/node_modules/dsh-cocos-workbench`，父目录是
+`<profile>/node_modules/`，那里不会有 checkout——**这条链必然落空**，而它后面只剩
+固定安装根与用户级约定两级。
 
-```
-<profile>/node_modules/    <profile>/    <DSH_HOME>/profiles/    <DSH_HOME>/
-```
+四条出路，按推荐顺序：
 
-没有一级是工作区，所以第 3 级必然落空。这时只能靠第 1 级（插件配置）或第 2 级（环境变量）。
+1. **让 agent 装**——在面板上说一句，或者直接让 agent 调 `cocos_find_env` + `cocos_configure_env`
+   （见下面「让 agent 接管」一节）。两个文件一起写，同一次调用里返回新结果，不用重启 DSH；
+2. **放进固定安装根**——把 checkout 放到 `<DRIVE>:/DSH-Data/cocos/cocos-cli-main` 与
+   `<DRIVE>:/DSH-Data/cocos/engine-src`（默认 `D:`，可用 `DSH_DATA_ROOT` 改）。机器级约定，
+   一条配置都不用写，重装插件也不丢；
+3. **写 ①/③/④ 级**——`cliPath` / `enginePath`（或同名环境变量），或者让工具写进 profile，
+   见下一小节；
+4. **靠用户级约定**——只在 checkout 恰好在 `<home>/cocos-cli` 时成立。
 
 #### 写到哪个文件
 
@@ -1508,6 +1653,59 @@ dsh --profile web --dump-config | grep -n -A4 'id: cocos4'
 上面两行是**本机示例路径**，换成你自己的工作区。用正斜杠；路径含空格时按 YAML 规则加引号
 （`cliPath: "C:/Program Files/cocos-cli"`）。
 
+#### 让 agent 接管：`cocos_find_env` → `cocos_configure_env`
+
+不用手写 YAML。告诉 agent「cocos-cli 在 E:/work/games/cocos-cli-main，引擎在
+E:/work/games/engine-src」，它按两步做完：
+
+1. **`cocos_find_env`**——只校验你给的路径，**不遍历、不扫描**。每个候选先当 checkout 自身测
+   （`matchedBy: "candidate"`），再当安装根测它下面的 `cocos-cli-main/` 与 `engine-src/`
+   （`matchedBy: "candidate-child"`）。命中的进 `found`，没命中的进 `rejected` 并带上原因
+   （`dist/cli.js not found` / `package.json not found` / `directory not found`），一次就能看清
+   是路径指错还是没构建。传父目录（比如 `E:/work/games`）也行，它自己往下看那两级。
+2. **`cocos_configure_env`**——先校验再落盘，**一次调用写两个文件**：
+   - `<profile>/cordis.patch.yml` 里 `cocos4` 那行的 `config:` 段（持久答案，重装插件后还在）；
+   - `<profile>/cocos-env.local.json`（本轮热生效的镜像，带 `shadow` 指纹）。
+   写完立刻 `clearEnvironmentCache()` + 重新 `resolveEnvironment()`，**同一次调用**就返回新状态
+   （`env.cli.path` / `env.engine.path` / `requiredFilesPass` / `warnings`），不用重启 DSH、
+   也不用再调一次 `cocos_doctor`。某个值传 `null` 表示清除它；`dryRun: true` 只校验不写盘。
+
+```json
+{ "cliPath": "E:/work/games/cocos-cli-main", "enginePath": "E:/work/games/engine-src" }
+```
+
+返回里几个字段值得看：`validated.cli/engine`（校验结果与拒绝原因）、`written.localFile` /
+`written.patchFile`（`yes` / `no` / `failed` / `skipped`）、`written.backups`（改之前的备份路径）、
+`shadowedBy`（patch 写不进去时点名那个文件，此时只有本地覆盖在生效）、`cache`（`hit` / `miss`）。
+
+**patch 写不进去也不等于失败。** 文件只读、行格式没法按行编辑、或者根本找不到 `cocos4` 那一行时，
+工具只写本地覆盖，`written.patchFile: "failed"`、`shadowedBy` 给出原因，但 `env` 里已经是新路径
+（下一次解析仍走本地覆盖）。代价是：等有人手改那一行 patch 时，本地覆盖会立刻作废——
+所以能修 patch 就修一下。
+
+#### 或者放进固定安装根
+
+把 checkout 放到 `<DRIVE>:/DSH-Data/cocos/cocos-cli-main` 与 `<DRIVE>:/DSH-Data/cocos/engine-src`
+（默认 `D:`，`DSH_DATA_ROOT` 可改），两个工具都不用调：固定安装根是探测链的第 ⑥ 级，
+插件重装、profile 重建都不影响它。细节见上面「固定安装根」一节。
+
+#### 手改 patch 的注意事项
+
+**patch 是整块替换 `config`，不做深合并。** 同一个 `id` 出现两次时，后一层会**替换**掉前一层的
+整个 `config`，不是把键合起来。所以 `cliPath` 必须和 `enabled` 写在**同一个** `- id: cocos4` 块里；
+另起一个同 id 的块会把前面的设置清掉。
+
+**手改 patch 会让本地覆盖作废。** 本地覆盖记着写入那一刻 patch 行的值（`shadow`），下次解析先比：
+一致才用它，不一致说明是你手改的，于是删掉镜像、以 patch 为准，并在 `warnings` 里说明
+（`... was superseded by an edit to ...`）。想让它彻底忘掉一个旧答案，改 patch 行就够——
+不需要去删 `cocos-env.local.json`，它会自己消失。
+
+| 想做的事 | 做法 |
+| --- | --- |
+| 只是重探一次 | `cocos_doctor` 传 `refresh: true`（丢掉进程内快照） |
+| 换路径 | 调 `cocos_configure_env`（两个文件一起改）；或手改 patch 行（镜像作废，下次以 patch 为准） |
+| 彻底清空 | 调 `cocos_configure_env` 传 `cliPath: null` / `enginePath: null` |
+
 #### 两个路径各指什么
 
 | 字段 | 指向 | 接受条件（探测层真正检查的） |
@@ -1519,20 +1717,25 @@ dsh --profile web --dump-config | grep -n -A4 'id: cocos4'
 
 `cordis.patch.yml` 在 HMR 的监听范围内（见「生效时机」一节），保存后插件会被重新合成，
 **不需要重启 DSH**。用 `cocos_doctor` 复验：`cocos-cli:` 与 `engine:` 两行应显示真实路径与版本
-（`engine:` 括号里的来源会从 `cli-config-local` 变成 `config`，那说明走的是这一级）。
+（`engine:` 括号里会标出来源：`config` 是这一级、`local-override` 是本地覆盖、`fixed-root` 是固定安装根）。
 
 #### 替代方案：环境变量
 
-不想写 patch 文件就用同名环境变量（优先级在 ①插件配置之后、③推导之前）：
+不想写 patch 文件就用同名环境变量（优先级在 ①工具参数/插件配置之后、③本地覆盖与后续所有推导之前）：
 
 | 变量 | 等价于 | 备注 |
 | --- | --- | --- |
 | `COCOS_CLI_PATH` | `cliPath` | 也接受 `<root>/dist/cli.js`；历史别名 `COCOS_CLI_HOME` |
 | `COCOS_ENGINE_PATH` | `enginePath` | — |
-| `COCOS_DEV_WORKSPACE` | 只给工作区根目录 | 由它推导 `<ws>/cocos-cli-main` 与 `<ws>/engine-src`，一次配两个 |
+| `DSH_DATA_ROOT` | 固定安装根的父目录 | 三种写法都认：`<base>/DSH-Data/cocos`、`<base>/cocos`、直接含 `cocos-cli-main` 的 `<base>`；都没有就按 `<base>/DSH-Data/cocos` 报（仍然报路径，只是 `exists: false`） |
 
 注意环境变量读的是**宿主进程自己的环境**：DSH 已经在跑之后再 `export`（或在系统设置里改）
 它看不到，必须重启宿主。patch 文件是热生效的，所以日常更推荐 patch。
+
+热生效意味着**改配置要连删除一起想**：patch 里删掉 `cliPath` / `enginePath` 后保存，插件重新
+apply 时这两个键就真的没了（整体替换，不是与上次合并），解析会立刻退回固定安装根或约定位置。
+同时本地覆盖也会作废——它记的 `shadow` 与新的 patch 行对不上，下一次解析会删掉它并以 patch 为准。
+反之，若把整个 `- id: cocos4` 块删掉，插件本身就不再加载，那时讨论的是另一件事。
 
 #### 安装后必须检查 `node_modules/.ignored`
 
@@ -1593,7 +1796,7 @@ await this.watchConfig(manifestPath, () => refresh(true))   // ← profile 的 p
 
 实测（2026-11-17 23:54 安装）：**没有重启任何进程**，同一个 PID 34224 的宿主进程里
 `cocos_ping` 立刻返回 `dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)`，
-`cordis_inspect_query` 的工具表里已列出 11 个 `cocos_*`。
+`cordis_inspect_query` 的工具表里已列出 13 个 `cocos_*`。
 
 反过来，这几种情况**必须重启**：
 
@@ -1693,7 +1896,7 @@ dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbenc
 
 `remove` + `add` 只改 `node_modules` 和 profile 的 `package.json`。**宿主是在自己启动时建立
 entry 集的**，如果它没有重新对账，就会出现「配置里明明有 `- id: cocos4`、`--dump-config` 也认得，
-但 11 个工具和 `/cocos` 全都不存在」的状态。本机实测过一次：宿主 09:16 启动、插件 10:28 重装，
+但 13 个工具和 `/cocos` 全都不存在」的状态。本机实测过一次：宿主 09:16 启动、插件 10:28 重装，
 此后 `/cocos` 一直被当成普通聊天，直到手工逼它重新对账（见下）。
 
 **判定方法**：
@@ -1772,14 +1975,14 @@ dsh --profile web --dump-config | grep -A3 cocos4
 |---|---|---|
 | 插件活着 | `cocos_ping` | `dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)` |
 | 环境探测可用 | `cocos_doctor {project: ".../HelloCocos"}` | `Environment OK.` + node v24.21.0 (ABI 137) / cocos-cli 0.2.0-beta.2 / engine 4.0.0-beta.2 / required files PASS / toolchain complete |
-| 工具进了模型可见的工具表 | `cordis_inspect_query` → `host/Tool.listTools` | 158 个工具里含全部 **11 个 `cocos_*`**，description 与源码一致 |
+| 工具进了模型可见的工具表 | `cordis_inspect_query` → `host/Tool.listTools` | 158 个工具里含全部 **13 个 `cocos_*`**，description 与源码一致 |
 | 系统提示段也热挂上了 | 同一会话的系统提示里直接读 | 出现 `## Cocos Creator 4 (dsh-cocos-workbench)` 段（27 行），`Project:` 与 `Engine:` 已填上真实路径与 `v4.0.0-beta.2` |
 | 配置层没被污染 | `diff cordis.patch.yml.before cordis.patch.yml` | 逐字节相同（3557 行） |
 
-11 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_create`、
-`cocos_scene_create`、`cocos_scene_node`、`cocos_scene_query`、`cocos_build`、
-`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、`cocos_mcp_call`。
-
+13 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_find_env`、
+`cocos_configure_env`、`cocos_create`、`cocos_scene_create`、`cocos_scene_node`、
+`cocos_scene_query`、`cocos_build`、`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、
+`cocos_mcp_call`。
 ### 临时挂载（不改 profile）
 
 不想动 profile 的话，可以用 overlay patch 直接 boot：
@@ -1896,7 +2099,7 @@ diff -u "$BASELINE/cordis.patch.yml.before" cordis.patch.yml   # 应该没有差
   写进 `export const inject` 后，宿主（或测试）没有该服务时整个插件永久 pending，
   `apply` 根本不跑——实测 `verify:load` 从 39/39 掉到 12/39。子 fiber pending 则只影响命令。
 - **不传空数组、不传未注册名。** `restrict({})` 与 `restrict({ deny: [] })` 都会抛；
-  未注册名同样抛。名字的单一真相来源是 `src/gating/names.ts`，7 个注册点都从那里导入，
+  未注册名同样抛。名字的单一真相来源是 `src/gating/names.ts`，9 个注册点都从那里导入，
   所以「注册名」与「遮挡名」不可能漂移。
 - **开关是视图，不是第二套决策。** `/cocos` 只写 ledger 然后让 gate 重算，所以「命令改的」
   和「`agent/pre-step` 修好的」最终落在同一个状态上。不要在命令里直接调 `restrict()`。
@@ -1945,14 +2148,28 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   到引擎初始化才炸）。
 - **ABI 基准必须实测。** 宿主跑插件的可能是任意 Node，所以 `expectedAbi` 来自对内置
   二进制执行 `-e "process.version|process.versions.modules"` 的结果，不是 `process.versions.modules`。
-- **配置优先于探测，探测优先于推导。** `config.nodePath` / `cliPath` / `enginePath`
-  永远第一顺位，紧随其后的是同名环境变量（`COCOS_CLI_PATH` / `COCOS_ENGINE_PATH` /
-  `COCOS_DEV_WORKSPACE` 等）；用户显式配错要报硬错（进 `errors`），探测到的候选不合格只算 warning。
+- **配置优先于探测，探测优先于推导。** 工具参数与 `config.nodePath` / `cliPath` / `enginePath`
+  永远第一顺位，紧随其后的是同名环境变量（`COCOS_CLI_PATH` / `COCOS_CLI_HOME` /
+  `COCOS_ENGINE_PATH`）；用户显式配错要报硬错（进 `errors`），探测到的候选不合格只算 warning。
 - **候选链里不许出现写死的本机路径。** 这是设计文档 §5 anti-goal 2 的红线：
-  每个候选要么由使用者显式指定（插件配置 / 环境变量），要么从插件自身位置推导
-  （向上找同级 `cocos-cli-main`、`<cliPath>/../engine-src`）或来自平台约定
-  （`%LOCALAPPDATA%\Programs\DSH`）。要固定到某台机器的某个工作区，用
-  `COCOS_DEV_WORKSPACE` 注入，不要改源码。
+  每个候选要么由使用者显式指定（工具参数 / 插件配置 / 环境变量 / 本地覆盖 / 项目 settings），
+  要么从固定安装根或插件自身位置推导（`<安装根>/cocos-cli-main`、同级 `cocos-cli-main`、
+  `<cliRoot>/config.local.json`），要么来自平台约定（`<home>/cocos-cli`）。要固定到某台机器的
+  某个工作区，调 `cocos_configure_env` 把它写进 profile（或直接放进固定安装根），不要改源码。
+- **盘符枚举只有一处，且只在两半都没解析时才跑。** `src/env/install-root.ts` 的
+  `resolveInstallRoot()` 先试首选盘（`D:`）的 `<盘>:\DSH-Data\cocos`，没命中才按 `C`、`E`…`Z`
+  的顺序试（跳过 `A:`/`B:` 软盘），命中即停。它**只在 CLI 与 Engine 都没解析出来时**被调用一次，
+  结果按 `DSH_DATA_ROOT` / `DSH_HOME` 记忆化到进程内——面板每次轮询用的是
+  `describeInstallRoot()`（一次 stat，绝不枚举）。没有向上走查、没有向下递归、没有磁盘扫描。
+- **本地覆盖只在 shadow 仍匹配时生效。** `<profile>/cocos-env.local.json` 不是第二个真相源，
+  而是 patch 行的带指纹镜像：写入时记下当时 patch 行的 `cliPath`/`enginePath`，读取时先比。
+  一致 → 用它；不一致 → 用户手改了 patch，镜像**立刻作废并被删除**，只留一条 warning。
+  解析失败、`schemaVersion` 不认识、或 shadow 为 null 而 patch 行后来出现了，同样删除 + warning。
+  两种情况都**不产生 attempt**（没探过的东西不该出现在探测行里）；读不动（权限、磁盘）
+  只降级成「没有这个文件」，绝不让可选文件挡住整条探测链（只读 profile 也要能用）。
+- **`Attempt` 的 `skipped` 不是 `ok:false`。** 没有 CLI 时，`config.local.json` 与
+  `packages/engine` 两条根本没被探过，记 `skipped: true`；它们不进修复建议的 `Probed: …` 文案，
+  否则读起来像是探过且不合格。
 - **`ok` 只看 `errors`。** warnings 是「能跑但不完美」（引擎 revision 未记录、工具链缺可选件、
   引擎来自 `packages/engine`）；errors 是「现在跑不了」（Node 缺失/ABI 不符、CLI 缺失、
   引擎缺失、必需文件缺失、引擎版本不受支持）。
@@ -2078,6 +2295,18 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 - **路由基座的东西从 `routes.ts` 拿，别复制。** `json()` / `err()` / `readBody()` /
   `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；复制一份就会
   在信封格式或 loopback 判定上漂移。
+- **`/state` 里的 `installRoot` 用 `describeInstallRoot()`，绝不用 `resolveInstallRoot()`。**
+  面板每次轮询都会调 `statePayload()`，而解析版在首选盘没有根时会枚举 `C`…`Z`；
+  一次 stat 就能回答安装指南真正要问的那个问题。类型 `WorkbenchInstallRootView` 是在
+  `src/workbench/types.ts` 里**重声明**的，不是从 `src/env/install-root.ts` import 的——
+  workbench 层不依赖探测层的模块图，两边形状一旦漂移，`statePayload()` 里那次赋值就会编译报错。
+- **「让 agent 安装环境」按钮只在环境不完整时渲染，且永不替你发送。** 判定是
+  `state.cli.path === null || state.engine.path === null`（`/state` 没有 `requiredFilesPass`，
+  所以「装了没构建」不会让按钮出现）。交付顺序固定：`inputActions.setDraft` →（草稿非空或
+  `phase !== 'plain'` 就跳过写入，改复制到剪贴板）→ `requestDraftInitialization` →
+  `navigator.clipboard.writeText`。**任何一级都不许调 `submit()`**，也不许抛异常——按钮旁边
+  有 `ErrorBar` 与「复制提示词」兜底。提示词在客户端生成（`buildInstallPrompt`），
+  因为写死路径的清单必须跟着探测链一起改，两处维护必然漂移。
 
 ## 预览（`src/preview/`）的约定
 
@@ -2188,9 +2417,11 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 | `cocos_preview` 用了非 7456 端口 | 7456 被占（Cocos 编辑器常占） | 正常，`notes` 会说明；也可显式传 `port` |
 | 预览 URL 打不开 | 服务器只绑 `127.0.0.1` | 这是有意的；从别的机器访问请用端口转发 |
 | `preview.unavailable` | 插件没加载 | 先 `cocos_ping` 确认插件活着；没活就按上一条处理（查 `bundles` → 必要时重启） |
-| `cocos-cli: NOT FOUND`（装进 profile 之后） | 探测链第 3 级在 profile 布局下必然落空，且没配第 ①/② 级 | 在 profile 的 `cordis.patch.yml` 里补 `cliPath` / `enginePath`，或导出 `COCOS_CLI_PATH` / `COCOS_ENGINE_PATH`；见「装进 profile 后必须配置」 |
+| `cocos-cli: NOT FOUND`（装进 profile 之后） | 插件同级候选在 profile 布局下必然落空，且没配第 ①②③④ 级、固定安装根里也没有 | 调 `cocos_configure_env { cliPath, enginePath }` 一次写两个文件（推荐）；或把 checkout 放进 `<DRIVE>:/DSH-Data/cocos/cocos-cli-main` 与 `engine-src`；或手改 patch 行的 `cliPath` / `enginePath`；或导出 `COCOS_CLI_PATH` / `COCOS_ENGINE_PATH`。见「装进 profile 后：让插件找到那两个 checkout」 |
+| 面板上「已探测到的环境」里写着缺一半，但不知道路径填哪 | 插件只知道自己试过哪些候选，不知道你的 checkout 在哪 | 点那个「让 agent 安装环境」按钮（缺 CLI 时文案是「让 agent 补装 cocos-cli」，缺引擎时是「让 agent 补装 Engine SDK」）——它把一段带位置、硬约束、分步命令与复验项的提示词**填进输入框**（不发送），发出去之后 agent 会调 `cocos_find_env` 校验、`cocos_configure_env` 落盘、`cocos_doctor` 复验。输入框已有内容时不覆盖，只把提示词复制到剪贴板；正在发送（`phase !== 'plain'`）时也不写，同样走剪贴板 |
+| 工具说 `ok: true`，但 `requiredFilesPass: false`（装了没构建） | 探测层只认 `dist/cli.js` 与 `package.json.version`，**编译状态不参与判定**——一个没跑过 `npm run build` 的 checkout 也算「找到了」 | 缺的是构建产物：CLI 侧 `dist/cli.js`（`npm run build`），引擎侧 `bin/.dev-cli/editor/loader.js`、`bin/.editor/web-adapter.js`、`bin/.editor/engine-adapter.js`、`bin/.declarations/cc.d.ts`、`bin/.declarations/cc.editor.d.ts`。`cocos_doctor` 的 `required files` 行会逐项列出缺哪个；修复建议里会给出 `compiler:engine` / `build:declaration` 这两条可执行命令（带 `cwd`） |
 | 改了源码、`npm run build` 通过，但插件行为没变 | `file:` 装进 profile 的是**快照**，源目录改了它不会跟着变（跨盘时连已有文件也不同步） | `dsh plugin remove dsh-cocos-workbench` → `dsh plugin add "file:<绝对路径>"` 重装；见「重新安装」一节 |
-| `dsh plugin remove` + `add` 之后，11 个工具和 `/cocos` **一起消失**，而 `dsh --profile web --dump-config` 里明明有 `- id: cocos4` | 合成配置正确，但**运行时 Loader 里没有这个 entry**：宿主启动时建立 entry 集，那次 `remove`/`add` 改的是 `node_modules`，宿主没有重新对账就还是只认启动快照。实测：宿主 09:16 启动、插件 10:28 重装，此后 `/cocos` 二十多分钟一直当普通聊天 | 先判定：`cordis_inspect_query` host `Config/listConfigs { name: "dsh-cocos-workbench" }` 返回 **`total: 0` = 根本没加载**。`total: 1` 才算在 Loader 里；`status: "absent"` 只表示「没有可投影的 Config schema」，不代表没加载（`windows-mcp-plugin` 也是 `absent` 而工具正常）。修法：`touch` profile 的 `cordis.patch.yml`（追加一个换行再立刻撤回，净字节不变、只更新 mtime）逼 watcher 重新对账，数秒后 `total` 变 1；仍不行就重启 DSH |
+| `dsh plugin remove` + `add` 之后，13 个工具和 `/cocos` **一起消失**，而 `dsh --profile web --dump-config` 里明明有 `- id: cocos4` | 合成配置正确，但**运行时 Loader 里没有这个 entry**：宿主启动时建立 entry 集，那次 `remove`/`add` 改的是 `node_modules`，宿主没有重新对账就还是只认启动快照。实测：宿主 09:16 启动、插件 10:28 重装，此后 `/cocos` 二十多分钟一直当普通聊天 | 先判定：`cordis_inspect_query` host `Config/listConfigs { name: "dsh-cocos-workbench" }` 返回 **`total: 0` = 根本没加载**。`total: 1` 才算在 Loader 里；`status: "absent"` 只表示「没有可投影的 Config schema」，不代表没加载（`windows-mcp-plugin` 也是 `absent` 而工具正常）。修法：`touch` profile 的 `cordis.patch.yml`（追加一个换行再立刻撤回，净字节不变、只更新 mtime）逼 watcher 重新对账，数秒后 `total` 变 1；仍不行就重启 DSH |
 | 主会话 `/cocos off` 了，但队员（子 agent）还能调 `cocos_*` | 只给父 scope 加了 mask，没给子 scope 加——子 scope 与父是**兄弟**（`bindScopeParent(agentKey, standing.key)`），父的 restriction 到不了子 | 每个 agent 都要在自己的 `agent.ctx` 上加 mask（`src/gating/gate.ts` 的 `applyToAgent`）；继承靠 session lineage 逐 agent 重推，别指望 scope 链；见「scope 拓扑真相」 |
 | `/cocos off` 之后 `/cocos on` 拿不回工具 | 叠了孤儿 mask：`restrict()` 同步触发 `tools/change`，监听器重入 `reapply()` 时每层多叠一个、丢了 disposer | 新版用 `applying` 断递归；确认没有别的插件也在该 scope 上 `restrict` 同一批名字 |
 | `/cocos` 命令不存在，但工具正常 | 宿主没提供 `commands` 服务；命令走的是 `ctx.inject(['commands'])` 子 fiber（pending 不影响主插件） | 确认 `dsh-base` 里 `dsh-commands` 那行进了合成结果：`dsh --profile <p> --dump-config \| grep -n dsh-commands` |

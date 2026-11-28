@@ -188,6 +188,28 @@ export interface WorkbenchBuildOutputView {
   readonly mtimeMs: number | null
 }
 
+/**
+ * The fixed install root, mirrored from `src/env/install-root.ts`.
+ *
+ * Declared here instead of imported: the workbench layer reads this shape but
+ * must not depend on the probe layer's module graph. The copy is not free —
+ * `statePayload()` assigns `describeInstallRoot()` to this field, so the two
+ * shapes drifting apart is a compile error there rather than a silently widened
+ * contract here.
+ */
+export interface WorkbenchInstallRootView {
+  /** Absolute path. Present even when the directory does not exist. */
+  readonly path: string
+  /** True when that directory exists right now. */
+  readonly exists: boolean
+  /** Windows drive letter the path was derived from, or null off Windows. */
+  readonly drive: string | null
+  /** Which rule produced the path. */
+  readonly scope: 'env' | 'drive' | 'home'
+  /** True when deciding the path looked at drives other than the preferred one. */
+  readonly enumerated: boolean
+}
+
 /** The whole `/state` payload: one round trip for the entire status card. */
 export interface WorkbenchState {
   /** Absolute project root, or null when nothing is selected. */
@@ -200,6 +222,14 @@ export interface WorkbenchState {
   readonly debug: boolean
   /** Platform ids the Cocos CLI declares a literal schema for. */
   readonly platforms: readonly string[]
+  /**
+   * Where the fixed install root is, as a single `stat` sees it.
+   *
+   * The panel renders on every poll, so this must never enumerate drives. It is
+   * here because the install guide names a location: a guide that points at a
+   * directory the resolver will not probe is worse than one that points nowhere.
+   */
+  readonly installRoot: WorkbenchInstallRootView
   readonly engine: WorkbenchEngineView
   readonly cli: WorkbenchCliView
   /** Newest build task — the running one when a build is in flight. */

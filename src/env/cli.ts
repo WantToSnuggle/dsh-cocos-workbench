@@ -7,14 +7,36 @@
  * to: `config.local.json` (the CLI's own engine pointer) and
  * `engine-compatibility.json` (its compatibility policy).
  *
- * Probe order (design §8.2): explicit plugin config → explicit environment
- * variables → roots *derived* from where this plugin is installed → per-user
- * conventions. Nothing here is a machine-specific literal (design §5,
- * anti-goal 2): a path only enters the chain because the operator named it or
- * because it can be computed from the plugin's own location.
+ * Probe order, and the phase each stage is tagged with:
  *
- * The CLI's `dist/cli.js` is the only thing that must exist; everything else is
- * recorded for diagnostics.
+ * 1. `override` — explicit plugin config (`cliPath`), then `COCOS_CLI_PATH` /
+ *    `COCOS_CLI_HOME`. An operator who named a path meant it.
+ * 2. `fixed-root` — `<installRoot>/cocos-cli-main`, the product-level location
+ *    every install is expected to share. One candidate, one `stat`, no guessing:
+ *    the directory name is written down in `install-root.ts`.
+ * 3. `convention` — the layouts this plugin documents: the checkout next to the
+ *    plugin (`<plugin>/../cocos-cli-main`, the source-checkout layout), then the
+ *    per-user conventions (`%USERPROFILE%/cocos-cli`, …).
+ *
+ * Every stage records an {@link Attempt}, including the ones that were skipped
+ * and why, so a failed resolution can say what it looked at instead of showing
+ * an empty list.
+ *
+ * There is deliberately no guessing stage between these. The one non-obvious
+ * stage is the profile-local override: it is not a guess, it is the copy of the
+ * patch row that `cocos_configure_env` wrote so a new answer takes effect without
+ * a reload, and it only counts while the row still matches the shadow it recorded
+ * (see `env-config.ts`).
+ *
+ * This plugin used to
+ * walk upwards from a set of roots and remember whatever it hit, which spent a
+ * hundred directory probes to pick a location nobody asked for and then pinned
+ * that guess in a profile-level file. A checkout that is neither configured nor
+ * conventional is now reported as missing, together with the exact key to set.
+ *
+ * No machine-specific literal appears here (design §5, anti-goal 2): a path only
+ * enters the chain because the operator named it, because it sits next to the
+ * plugin by the documented layout, or because it follows a per-user convention.
  *
  * @module dsh-cocos-workbench/env/cli
  */
@@ -22,13 +44,19 @@
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDirectory, isFile, readJsonFile, stringAt } from './fs-util.js'
-import type { Attempt, CliResolution, CliSource, ConfigLocalStatus } from './types.js'
+import { FIXED_CLI_DIR, installRootPath } from './install-root.js'
+import { readLocalOverrides } from './env-config.js'
+import { readPatchRowPaths } from './patch-row.js'
+import type { Attempt, CliResolution, CliSource, ConfigLocalStatus, ProbePhase } from './types.js'
 
 /** Directory holding this plugin's `lib/` (or `src/` in dev). */
 export function pluginRootFromModule(moduleUrl: string): string {
   // <plugin>/lib/env/cli.js → <plugin>
   return resolve(fileURLToPath(moduleUrl), '..', '..', '..')
 }
+
+/** Marker file that proves a directory is still this checkout. */
+const CLI_MARKER = join('dist', 'cli.js')
 
 /** Read `<cli>/config.local.json`, the CLI's own engine pointer. */
 function readConfigLocal(cliRoot: string): ConfigLocalStatus {
@@ -41,16 +69,6 @@ function readConfigLocal(cliRoot: string): ConfigLocalStatus {
   return { path, present: true, enginePath: resolve(cliRoot, enginePath) }
 }
 
-/** One probe candidate. */
-interface CliCandidate {
-  label: string
-  root: string
-  source: CliSource
-}
-
-/** How many ancestors of this plugin to search for a sibling checkout. */
-const MAX_WALK_UP = 4
-
 /**
  * Normalise a user-supplied CLI location to its checkout root.
  *
@@ -62,143 +80,279 @@ function normalizeCliRoot(value: string): string {
   return resolved.endsWith('cli.js') ? resolve(resolved, '..', '..') : resolved
 }
 
-/**
- * Sibling `cocos-cli-main` checkouts, derived from where this plugin lives.
- *
- * `<workspace>/dsh-cocos-workbench` → `<workspace>/cocos-cli-main` is the layout this
- * plugin is developed in, and `<workspace>/plugins/dsh-cocos-workbench` →
- * `<workspace>/cocos-cli-main` is the layout it is installed in. Walking up
- * covers both without naming a drive letter.
- */
-function derivedSiblings(pluginRoot: string): CliCandidate[] {
-  const list: CliCandidate[] = []
-  let dir = resolve(pluginRoot)
-  for (let depth = 0; depth < MAX_WALK_UP; depth += 1) {
-    const parent = dirname(dir)
-    if (parent === dir) break
-    list.push({
-      label: depth === 0 ? 'plugin-sibling' : `ancestor-sibling:${depth}`,
-      root: join(parent, 'cocos-cli-main'),
-      source: depth === 0 ? 'plugin-sibling' : 'workspace-sibling',
-    })
-    dir = parent
-  }
-  return list
+/** The verdict on one candidate directory. */
+interface CliVerdict {
+  ok: boolean
+  reason?: string
+  version?: string
 }
 
 /**
- * Candidate checkout roots, in probe order.
+ * Decide whether a directory is a cocos-cli checkout.
  *
- * 1. explicit plugin config (`cliPath`);
- * 2. explicit environment overrides (`COCOS_CLI_PATH`, `COCOS_CLI_HOME`);
- * 3. roots derived from this plugin's own install location;
- * 4. a development workspace named by `COCOS_DEV_WORKSPACE`;
- * 5. per-user conventions (`%USERPROFILE%\cocos-cli`, `$HOME/cocos-cli`).
- *
- * No machine-specific literal appears here (design §5, anti-goal 2): every
- * candidate is either named by the operator or computed from the plugin.
- *
- * A candidate is accepted when `<root>/dist/cli.js` exists; a bare `dist/cli.js`
- * in the config is normalised back to its root so the engine probes have a base
- * directory to work from.
+ * This is the single definition of "usable checkout": the direct candidates and
+ * a hand-written `cliPath` all call it, so they cannot disagree about what they
+ * found. `dist/cli.js` is the only file that must exist; `package.json` is read
+ * for the version but its absence is not fatal (a half-installed checkout is
+ * still worth reporting as found, with the version unknown).
  */
-function cliCandidates(cliPath: string | undefined, pluginRoot: string): CliCandidate[] {
-  const list: CliCandidate[] = []
+export function acceptCliCheckout(candidate: string): CliVerdict {
+  if (!isDirectory(candidate)) return { ok: false, reason: 'directory not found' }
+  if (!isFile(join(candidate, CLI_MARKER))) return { ok: false, reason: 'dist/cli.js not found' }
+  const pkg = readJsonFile(join(candidate, 'package.json'))
+  const version = stringAt(pkg.value, 'version')
+  return version === undefined ? { ok: true } : { ok: true, version }
+}
 
-  if (cliPath !== undefined && cliPath.length > 0) {
-    list.push({ label: 'config.cliPath', root: normalizeCliRoot(cliPath), source: 'config' })
-  }
+/** How a candidate was produced. */
+interface DirectCandidate {
+  label: string
+  root: string
+  source: CliSource
+  phase: ProbePhase
+}
 
-  // Environment overrides sit directly behind the plugin config: an operator who
-  // exported one of these meant it, so it must beat anything we derive. They are
-  // tagged `config` because that is what they are — an explicit decision, not a
-  // lucky guess — and the label records which variable supplied it.
-  for (const name of ['COCOS_CLI_PATH', 'COCOS_CLI_HOME'] as const) {
-    const value = process.env[name]
-    if (value !== undefined && value.length > 0) {
-      list.push({ label: `env.${name}`, root: normalizeCliRoot(value), source: 'config' })
-    }
-  }
+/** One accepted location, with the facts the caller may want to report. */
+export interface CliLocation {
+  /** Checkout root. */
+  root: string
+  /** Which probe step produced it. */
+  source: CliSource
+  /** Which stage produced it. */
+  phase: ProbePhase
+  /** Version from `package.json`, when readable. */
+  version?: string
+}
 
-  list.push(...derivedSiblings(pluginRoot))
-
-  const workspace = process.env.COCOS_DEV_WORKSPACE
-  if (workspace !== undefined && workspace.length > 0) {
-    list.push({
-      label: 'env.COCOS_DEV_WORKSPACE:cocos-cli-main',
-      root: join(resolve(workspace), 'cocos-cli-main'),
-      source: 'workspace-sibling',
-    })
-  }
-
-  for (const [name, base] of [
-    ['USERPROFILE', process.env.USERPROFILE],
-    ['HOME', process.env.HOME],
-    ['LOCALAPPDATA', process.env.LOCALAPPDATA],
-  ] as const) {
-    if (base !== undefined && base.length > 0) {
-      list.push({ label: `user-convention:${name}`, root: join(base, 'cocos-cli'), source: 'known-location' })
-    }
-  }
-
-  const seen = new Set<string>()
-  return list.filter((entry) => {
-    const key = process.platform === 'win32' ? entry.root.toLowerCase() : entry.root
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+/** Options for {@link resolveCli}. */
+export interface CliProbeOptions {
+  /** Cancellation from the tool runtime. */
+  signal?: AbortSignal
+  /**
+   * Install root to probe instead of the preferred one.
+   *
+   * The resolver passes the enumerated root on a retry, after the preferred
+   * location and every other candidate came up empty. Omitted, the probe uses
+   * {@link installRootPath}, which never enumerates drives.
+   */
+  installRoot?: string
 }
 
 /** Result of the CLI probe. */
 export interface CliProbeOutcome {
   /** The resolution, or null when no checkout was found. */
   resolution: CliResolution | null
+  /** Where it was found, or null. */
+  location: CliLocation | null
   /** Human-readable failure when {@link resolution} is null. */
   error: string | null
   /** Every candidate tested, in order — present even when nothing was found. */
   attempts: Attempt[]
+  /**
+   * Notes the caller should surface but that are not failures.
+   *
+   * Today only the local override writes here: a file that was discarded or
+   * superseded has to be reported, because it silently stopped being used.
+   */
+  warnings: string[]
+}
+
+/** Turn a verdict into an {@link Attempt}. */
+function toAttempt(label: string, candidate: string, verdict: CliVerdict, phase: ProbePhase): Attempt {
+  return {
+    label,
+    candidate,
+    ok: verdict.ok,
+    ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+    phase,
+  }
+}
+
+/** Probe a list of direct candidates, returning the first hit. */
+function probeDirect(candidates: readonly DirectCandidate[], attempts: Attempt[]): CliLocation | null {
+  for (const entry of candidates) {
+    const verdict = acceptCliCheckout(entry.root)
+    attempts.push(toAttempt(entry.label, entry.root, verdict, entry.phase))
+    if (verdict.ok) {
+      return {
+        root: entry.root,
+        source: entry.source,
+        phase: entry.phase,
+        ...(verdict.version === undefined ? {} : { version: verdict.version }),
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Candidate directories named by the operator, in priority order.
+ *
+ * Environment overrides sit directly behind the plugin config: an operator who
+ * exported one of these meant it, so it must beat anything we derive. They are
+ * tagged `config` because that is what they are — an explicit decision, not a
+ * lucky guess — while the label records which variable supplied it.
+ */
+function overrideCandidates(cliPath: string | undefined): DirectCandidate[] {
+  const list: DirectCandidate[] = []
+  if (cliPath !== undefined && cliPath.length > 0) {
+    list.push({ label: 'config.cliPath', root: normalizeCliRoot(cliPath), source: 'config', phase: 'override' })
+  }
+  for (const name of ['COCOS_CLI_PATH', 'COCOS_CLI_HOME'] as const) {
+    const value = process.env[name]
+    if (value !== undefined && value.length > 0) {
+      list.push({ label: `env.${name}`, root: normalizeCliRoot(value), source: 'config', phase: 'override' })
+    }
+  }
+  return list
+}
+
+/**
+ * The checkout that sits next to this plugin, the layout a source install uses.
+ *
+ * One directory, two names — the maintainer's `cocos-cli-main` and the name a
+ * plain clone gets. This is a *convention* rather than a search: it costs two
+ * `stat` calls and it is the layout the failure message has always told people
+ * to use.
+ */
+function siblingCandidates(pluginRoot: string): DirectCandidate[] {
+  const parent = dirname(pluginRoot)
+  return ['cocos-cli-main', 'cocos-cli'].map((name) => ({
+    label: `plugin-sibling:${name}`,
+    root: join(parent, name),
+    source: 'plugin-sibling' as const,
+    phase: 'convention' as const,
+  }))
+}
+
+/** Per-user conventions, tried last. */
+function conventionCandidates(): DirectCandidate[] {
+  const list: DirectCandidate[] = []
+  for (const [name, base] of [
+    ['USERPROFILE', process.env.USERPROFILE],
+    ['HOME', process.env.HOME],
+    ['LOCALAPPDATA', process.env.LOCALAPPDATA],
+  ] as const) {
+    if (base !== undefined && base.length > 0) {
+      list.push({
+        label: `user-convention:${name}`,
+        root: join(base, 'cocos-cli'),
+        source: 'known-location',
+        phase: 'convention',
+      })
+    }
+  }
+  return list
+}
+
+/** Build the resolution for a hit, reading the checkout's own engine pointer. */
+function toResolution(hit: CliLocation, attempts: Attempt[]): CliResolution {
+  return {
+    root: hit.root,
+    script: join(hit.root, CLI_MARKER),
+    source: hit.source,
+    configLocal: readConfigLocal(hit.root),
+    attempts,
+    ...(hit.version === undefined ? {} : { version: hit.version }),
+  }
+}
+
+/**
+ * The profile-local override, as a candidate.
+ *
+ * Read through the shadow rule: the file only counts while the patch row still
+ * matches the values recorded when it was written, so a hand edit of the row
+ * wins and this file quietly retires. Both outcomes are recorded — a usable file
+ * becomes one candidate, a discarded or superseded one becomes a warning — and
+ * nothing here can throw: an unreadable file must not stop the probe chain.
+ */
+function localOverrideCandidate(warnings: string[]): DirectCandidate | null {
+  let row
+  try {
+    row = readPatchRowPaths()
+  } catch {
+    return null
+  }
+  const read = readLocalOverrides(row)
+  if (read.reason !== undefined) warnings.push(read.reason)
+  if (read.status !== 'usable' || read.values === undefined) return null
+  const value = read.values.cliPath
+  if (value === null || value.length === 0) return null
+  return {
+    label: 'local-override:cliPath',
+    root: normalizeCliRoot(value),
+    source: 'local-override',
+    phase: 'local-override',
+  }
+}
+
+/** The result object for one accepted location. */
+function outcomeFor(
+  hit: CliLocation,
+  base: Omit<CliProbeOutcome, 'resolution' | 'location' | 'error'>,
+): CliProbeOutcome {
+  return {
+    resolution: toResolution(hit, base.attempts),
+    location: hit,
+    error: null,
+    ...base,
+  }
 }
 
 /**
  * Resolve the cocos-cli checkout.
  *
  * @param cliPath — explicit override from the plugin config (root or script).
- * @param pluginRoot — this plugin's directory, for sibling probing.
+ * @param pluginRoot — this plugin's directory, whose parent is the documented
+ *   sibling layout.
+ * @param options — cancellation.
  */
-export function resolveCli(cliPath: string | undefined, pluginRoot: string): CliProbeOutcome {
+export function resolveCli(
+  cliPath: string | undefined,
+  pluginRoot: string,
+  options: CliProbeOptions = {},
+): CliProbeOutcome {
   const attempts: Attempt[] = []
+  const warnings: string[] = []
 
-  for (const entry of cliCandidates(cliPath, pluginRoot)) {
-    const script = join(entry.root, 'dist', 'cli.js')
-    if (!isDirectory(entry.root)) {
-      attempts.push({ label: entry.label, candidate: entry.root, ok: false, reason: 'directory not found' })
-      continue
-    }
-    if (!isFile(script)) {
-      attempts.push({ label: entry.label, candidate: entry.root, ok: false, reason: 'dist/cli.js not found' })
-      continue
-    }
-    attempts.push({ label: entry.label, candidate: entry.root, ok: true })
+  // ── 1. Explicit overrides ────────────────────────────────────────────────
+  const overrideHit = probeDirect(overrideCandidates(cliPath), attempts)
+  if (overrideHit !== null) return outcomeFor(overrideHit, { attempts, warnings })
 
-    const pkg = readJsonFile(join(entry.root, 'package.json'))
-    const version = stringAt(pkg.value, 'version')
-    const resolution: CliResolution = {
-      root: entry.root,
-      script,
-      source: entry.source,
-      configLocal: readConfigLocal(entry.root),
-      attempts,
-      ...(version === undefined ? {} : { version }),
-    }
-    return { resolution, error: null, attempts }
+  // ── 1.5. The profile-local override ──────────────────────────────────────
+  // Written by `cocos_configure_env` alongside the patch row so a new answer
+  // takes effect in this session. Only usable while the row still matches the
+  // shadow it recorded, so a hand-edited row beats it.
+  const localCandidate = localOverrideCandidate(warnings)
+  if (localCandidate !== null) {
+    const localHit = probeDirect([localCandidate], attempts)
+    if (localHit !== null) return outcomeFor(localHit, { attempts, warnings })
   }
 
+  // ── 2. The fixed install root ────────────────────────────────────────────
+  // `installRootPath()` never enumerates drives, so this is one `stat` on a path
+  // that is simply absent on a machine installed elsewhere.
+  const fixedRoot = options.installRoot ?? installRootPath()
+  const fixedHit = probeDirect(
+    [{ label: `fixed-root:${FIXED_CLI_DIR}`, root: join(fixedRoot, FIXED_CLI_DIR), source: 'fixed-root', phase: 'fixed-root' }],
+    attempts,
+  )
+  if (fixedHit !== null) return outcomeFor(fixedHit, { attempts, warnings })
+
+  // ── 3. Documented conventions ────────────────────────────────────────────
+  // The sibling layout first: it is the one a source install has, and it is what
+  // the failure message below points at.
+  const conventionHit = probeDirect(
+    [...siblingCandidates(pluginRoot), ...conventionCandidates()],
+    attempts,
+  )
+  if (conventionHit !== null) return outcomeFor(conventionHit, { attempts, warnings })
+
   const error = cliPath !== undefined
-    ? `The cocos-cli checkout from \`cliPath\` (${cliPath}) does not contain dist/cli.js. `
+    ? `The cocos-cli checkout from 'cliPath' (${cliPath}) does not contain dist/cli.js. `
       + 'Point `cliPath` at the checkout root (the directory holding dist/ and package.json).'
     : 'Cannot find the cocos-cli checkout (a directory containing dist/cli.js). '
       + 'Set `cliPath` in the plugin config, or export `COCOS_CLI_PATH`, to the checkout root; '
-      + 'otherwise cocos-cli-main must sit next to this plugin.'
-  return { resolution: null, error, attempts }
+      + `otherwise cocos-cli-main must sit next to this plugin or under ${fixedRoot}.`
+  return { resolution: null, location: null, error, attempts, warnings }
 }

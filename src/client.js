@@ -842,7 +842,18 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'cw-empty' }, '加载中…')
               : null,
             state !== null && state.project === null
-              ? h(NoProject, { state, picker: pickerProps })
+              ? h(NoProject, {
+                state: state,
+                picker: pickerProps,
+                // Slot standard props, forwarded unchanged: the install guide
+                // needs the composer's action face and its two hooks, and the
+                // tab body receives them from the slot, not from the plugin's
+                // inject list.
+                inputActions: props.inputActions,
+                useInput: props.useInput,
+                useConversation: props.useConversation,
+                sessionId: props.sessionId === undefined ? sid : props.sessionId,
+              })
               : null,
             state !== null && state.project !== null && tab === 'params'
               ? h(ParamsPage, { state, onChanged: loadState })
@@ -963,6 +974,401 @@ window.__ModuleLoader__.load({
      * profile simply has no `projectPath` — so this says that once, names the
      * three ways to fix it, and leaves the tabs alone.
      */
+    // -----------------------------------------------------------------------
+    // The install guide: when the environment is incomplete the panel offers to
+    // put a ready-to-run prompt into the composer. Design: docs/env-install-guide-design.md
+    // section 4 (the prompt) and section 5 (the button and the three delivery tiers).
+    // -----------------------------------------------------------------------
+
+    /** Where the product expects both checkouts when nothing else says. */
+    const DEFAULT_INSTALL_ROOT = 'D:/DSH-Data/cocos'
+
+    /** The drive letter a path names, or the preferred drive when it names none. */
+    function driveOfPath(path) {
+      const match = typeof path === 'string' ? /^([A-Za-z]):/.exec(path) : null
+      return match === null ? 'D' : match[1].toUpperCase()
+    }
+
+    /**
+     * The install root the panel should name.
+     *
+     * /state may carry an installRoot segment (the doctor reports one); when it
+     * does, that is the answer and it wins over the product default, because it
+     * is what the resolver will actually probe. When it does not, the panel
+     * still has to name somewhere — a button that says "install it" without
+     * saying where is not actionable — so it falls back to the product default
+     * and reports exists: null rather than pretending to know.
+     */
+    function installRootOf(state) {
+      const reported = state && state.installRoot ? state.installRoot : null
+      const path = reported !== null && typeof reported.path === 'string' && reported.path !== ''
+        ? reported.path
+        : null
+      if (path === null) return { path: DEFAULT_INSTALL_ROOT, drive: 'D', exists: null, reported: false }
+      return {
+        path: path,
+        drive: driveOfPath(path),
+        exists: typeof reported.exists === 'boolean' ? reported.exists : null,
+        reported: true,
+      }
+    }
+
+    /** Which halves /state reports as unresolved, in the order the prompt names them. */
+    function missingHalves(state) {
+      const missing = []
+      if (!state || !state.cli || state.cli.path === null || state.cli.path === undefined) missing.push('cli')
+      if (!state || !state.engine || state.engine.path === null || state.engine.path === undefined) missing.push('engine')
+      return missing
+    }
+
+    /** The button label says what is missing, so one click is never a surprise. */
+    function installButtonLabel(missing) {
+      if (missing.length === 1 && missing[0] === 'cli') return '让 agent 补装 cocos-cli'
+      if (missing.length === 1 && missing[0] === 'engine') return '让 agent 补装 Engine SDK'
+      return '让 agent 安装环境'
+    }
+
+    /** One half, named the way the prompt's report section names it. */
+    function halfName(half) {
+      return half === 'cli' ? 'cocos-cli' : 'Engine SDK'
+    }
+
+    /**
+     * The prompt the button hands to the agent.
+     *
+     * It has to stand on its own: the agent reads this text and nothing else.
+     * Everything the design learned the hard way is in here — the archive's top
+     * directory is not engine-src so it must be renamed, cocos4 tags carry no
+     * "v", the five runtime files are what "built" means, and the engine's own
+     * postinstall is not optional. Paths use forward slashes: Windows accepts
+     * them and they survive Markdown without escaping.
+     */
+    function buildInstallPrompt(options) {
+      const root = options.installRoot
+      const missing = Array.isArray(options.missing) ? options.missing : []
+      const rootNote = options.exists === false
+        ? '（' + options.drive + ' 盘，目前不存在，需要新建）'
+        : '（' + options.drive + ' 盘）'
+      const missingLine = missing.length === 0
+        ? '当前 CLI 与引擎都已解析到，本提示词可能不需要执行'
+        : '当前缺失：' + missing.map(halfName).join('、')
+      const lines = [
+        '请帮我把 Cocos 的 Engine SDK 和 cocos-cli 装好，并配置给 dsh-cocos-workbench 插件。',
+        '',
+        '## 目标位置（固定，不要换地方）',
+        '- 安装根：' + root + '  ' + rootNote,
+        '- CLI：  ' + root + '/cocos-cli-main',
+        '- 引擎： ' + root + '/engine-src',
+        '',
+        '## 开始之前',
+        '1. 如果你看不到 cocos_doctor 工具，说明插件工具当前被隐藏了。请让用户先发送 /cocos on，然后继续。不要因此改用其它办法。',
+        '2. 先调一次 cocos_doctor 看清现状（缺 CLI 还是缺引擎，或两者都缺）：' + missingLine,
+        '3. 磁盘：两个 checkout 合计约 5.2 GB，装完依赖与构建产物约 15 GB。开始前确认目标盘剩余空间不少于 15 GB。',
+        '',
+        '## 硬约束',
+        '- 不要 git clone。用 codeload 下载 zip：更快，不依赖 git 凭据和 SSL 后端。只有 zip 也失败时才退回 git clone，并在最终报告里说明原因。',
+        '- 归档格式不限：codeload 的 zip 与 api.github.com 的 tarball 都可以，解压命令不同、结果一样。本机历史上用的是 tar.gz，两种都要会。',
+        '- 不要装到 ' + root + ' 之外的任何位置。装完不要在别处留第二份。',
+        '- 不要修改用户已有的其它 checkout；不要动安装根里已存在的目录，除非它明显是上次失败留下的半成品（缺 package.json 或缺 dist/cli.js）——那种情况先备份再覆盖。',
+        '- 不要用全局 npm 包或 PATH 上的 cocos 启动器代替 checkout。',
+        '',
+        '## 步骤 1：准备目录',
+        '创建 ' + root + '（如果不存在）。',
+        '',
+        '## 步骤 2：下载 cocos-cli（先落暂存目录，再改名，最后移动）',
+        '优先 main 分支：https://codeload.github.com/cocos/cocos-cli/zip/refs/heads/main',
+        '2a. 解压到暂存目录 ' + root + '/.staging/ —— 不要直接解压到目标位置。',
+        '2b. 看解压出来的顶层目录叫什么，把它改名成 cocos-cli-main（不带版本号、不带 ref 后缀）：',
+        '      cocos-cli-main/          （分支 main 的归档，通常已经是这个名字）',
+        '      cocos-cli-main-<sha>/    （某些归档会带 commit 后缀，同样改成 cocos-cli-main）',
+        '2c. 移动到 ' + root + '/cocos-cli-main，然后删掉 .staging 里的残留。',
+        '校验：' + root + '/cocos-cli-main/package.json 存在，且 name 为 "cocos-cli"。',
+        '',
+        '## 步骤 3：决定引擎版本（以 CLI 的声明为准，不要自己猜）',
+        '读 ' + root + '/cocos-cli-main/engine-compatibility.json：',
+        '- 存在且含版本策略：按它的策略挑引擎 tag。',
+        '- 不存在：用内置策略，稳定版 ~4.0.0；预发布接受 core 4.0.0 且 tag 含 beta。',
+        '无论哪种，都从 https://api.github.com/repos/cocos/cocos4/tags 取实际 tag 列表来挑。',
+        '注意 cocos4 的 tag 不带 v 前缀（形如 4.0.0-beta.3，不是 v4.0.0-beta.3）。',
+        '把选中的 tag 与理由写进最终报告。',
+        '',
+        '## 步骤 4：下载引擎（这一步改名是必须的，别省）',
+        'https://codeload.github.com/cocos/cocos4/zip/refs/tags/<选中的 tag>',
+        '4a. 解压到暂存目录 ' + root + '/.staging/。',
+        '4b. 归档的顶层目录叫 cocos4-<tag>（实测 4.0.0-beta.2 的 tarball 顶层就是 cocos4-4.0.0-beta.2/），',
+        '    不是 engine-src。把它改名成 engine-src。',
+        '4c. 移动到 ' + root + '/engine-src，然后删掉 .staging 里的残留。',
+        '校验：' + root + '/engine-src/package.json 存在，name 为 "cocos-creator"，version 是字符串。',
+        '如果最终路径是 ' + root + '/cocos4-<tag>，说明漏了 4b——插件只认 engine-src 这个名字。',
+        '',
+        '## 步骤 5：装依赖并构建（两个目录都要）',
+        'cocos-cli-main：npm install，然后 npm run build，产出必须是 dist/cli.js（文件）。',
+        'engine-src：npm install，然后 npm run build。',
+        '  engine 的 npm install 会跑 postinstall（含 build:declaration），可能很久；',
+        '  构建耗内存，必要时加 NODE_OPTIONS=--max-old-space-size=8192。',
+        '  产出必须是这五个文件：',
+        '    bin/.cache/dev-cli/editor/loader.js',
+        '    bin/.editor/web-adapter.js',
+        '    bin/.editor/engine-adapter.js',
+        '    bin/.declarations/cc.d.ts',
+        '    bin/.declarations/cc.editor.d.ts',
+        '如果构建后仍缺文件，先试插件给的两条修复命令：',
+        '  - 在 cocos-cli-main 里跑 npm run compiler:engine',
+        '  - 在 engine-src 里跑 npm run build:declaration',
+        '',
+        '## 步骤 6：告诉 CLI 引擎在哪',
+        '写 ' + root + '/cocos-cli-main/config.local.json，内容：{ "enginePath": "../engine-src" }',
+        '（相对 cocos-cli-main 解析，不要写绝对路径。）',
+        '',
+        '## 步骤 7：把两个路径告诉插件',
+        '插件按这个顺序找路径，先命中的赢：',
+        '  1. 工具参数里显式给的 cliPath / enginePath；',
+        '  2. 环境变量 COCOS_CLI_PATH / COCOS_CLI_HOME / COCOS_ENGINE_PATH；',
+        '  3. <profile>/cocos-env.local.json —— cocos_configure_env 写的本地覆盖，只在它记录的 shadow 与 patch 行仍然一致时生效；',
+        '  4. <profile>/cordis.patch.yml 里 id: cocos4 那行的 cliPath / enginePath；手改这一行，第 3 级的覆盖会立刻作废并被删除；',
+        '  5. 项目设置 settings/cocos.config.json 的 engineSdk.path（只影响引擎）；',
+        '  6. 固定安装根 ' + root + '；',
+        '  7. cocos-cli-main/config.local.json 的 enginePath（只影响引擎）；',
+        '  8. 用户级约定 <home>/cocos-cli（只影响 CLI）。',
+        '装到固定安装根时这一步通常可以跳过：插件会自己去 ' + root + ' 找。只有你换了位置才必须配。',
+        '如果换了数据根，设环境变量 DSH_DATA_ROOT 指向新的 DSH-Data 父目录，插件会改去 <DSH_DATA_ROOT>/DSH-Data/cocos 找。',
+        '- 要配就调 cocos_configure_env，一次传两个路径：{ "cliPath": ..., "enginePath": ... }。它会先校验两个路径，再写 patch 行与 cocos-env.local.json 两个文件，并在同一次调用里返回新的探测结果；某个值传 null 表示清除它。',
+        '- 如果它返回 ok:false，把 message 与 validated 里的原因原样写进报告，不要自己去改 YAML，也不要反复重试。',
+        '',
+        '## 步骤 8：复验',
+        '调 cocos_doctor，确认这四项：ok = true、cliSource / engineSource 不为 null、requiredFilesPass = true、compatibilityPassed = true。',
+        '只有 warning 里出现 engine-sdk.json 缺失是正常的（引擎 checkout 不带这个文件）。',
+        '',
+        '## 失败时',
+        '- 只汇报事实，不要反复重试同一件事超过两次。',
+        '- 报告里必须给出：卡在哪一步、原始错误输出的关键行、已经完成了哪些步骤、目标路径上现在有什么。',
+        '- 不要为了让它跑起来而改插件源码，或改 profile 里的其它配置。',
+        '',
+        '## 完成后请报告',
+        '1. 引擎 tag 与选择理由；CLI 用的是 main 还是某个 tag。',
+        '2. 两个目录的最终绝对路径与各自 package.json 的 version。',
+        '3. 构建是否成功、五个产物文件是否都在。',
+        '4. cocos_doctor 的 ok / cliSource / engineSource / requiredFilesPass / compatibilityPassed / warnings。',
+        '5. 总耗时与占用空间。',
+      ]
+      return lines.join('\n')
+    }
+
+    /** Write to the clipboard, reporting success instead of throwing. */
+    async function copyText(text) {
+      try {
+        if (typeof navigator === 'undefined' || !navigator.clipboard) return false
+        if (typeof navigator.clipboard.writeText !== 'function') return false
+        await navigator.clipboard.writeText(text)
+        return true
+      } catch (error) {
+        return false
+      }
+    }
+
+    /** Clipboard fallback: one call, one outcome, never a throw. */
+    async function copyOutcome(text, copy, reason) {
+      let copied = false
+      try {
+        copied = typeof copy === 'function' ? (await copy(text)) === true : false
+      } catch (error) {
+        copied = false
+      }
+      return { outcome: copied ? 'copied' : 'failed', reason: reason, copied: copied }
+    }
+
+    /**
+     * Put the prompt where the user can see it, in three tiers, and never throw.
+     *
+     * setDraft replaces the whole draft and is not guarded by the submit phase,
+     * so it is used only when the composer is plain and empty: a half-written
+     * message belongs to the user, and a draft written during a submission is
+     * the one commitDraft drops. Everything else degrades —
+     * requestDraftInitialization keeps an existing draft, the clipboard always
+     * answers. Nothing here calls submit(): sending stays the user's decision.
+     */
+    async function deliverInstallPrompt(options) {
+      const text = options.text
+      const inputActions = options.inputActions === undefined ? null : options.inputActions
+      const phase = typeof options.phase === 'string' ? options.phase : 'plain'
+      const draft = typeof options.draft === 'string' ? options.draft : ''
+
+      if (inputActions !== null && typeof inputActions.setDraft === 'function') {
+        if (phase !== 'plain') return copyOutcome(text, options.copy, 'busy')
+        if (draft.trim() !== '') return copyOutcome(text, options.copy, 'draft-exists')
+        inputActions.setDraft(text)
+        return { outcome: 'applied', reason: 'set-draft', copied: false }
+      }
+
+      if (typeof options.requestDraftInitialization === 'function') {
+        try {
+          const result = await options.requestDraftInitialization(text)
+          if (result === 'applied') return { outcome: 'applied', reason: 'request-draft', copied: false }
+        } catch (error) {
+          /* fall through to the clipboard */
+        }
+      }
+
+      return copyOutcome(text, options.copy, 'no-input-actions')
+    }
+
+    /**
+     * The tier-2 writer, or null when this host does not expose one.
+     *
+     * requestDraftInitialization needs a session binding, which lives on the
+     * sessions service. That service is not in the plugin's inject list and the
+     * inject list stays as it is, so it is read defensively off the captured
+     * context: a Host without it simply skips this tier.
+     */
+    function requestInitializationOf(conversation, sessionId) {
+      try {
+        const input = conversation && conversation.input ? conversation.input : null
+        if (input === null || typeof input.requestDraftInitialization !== 'function') return null
+        if (sessionId === null || sessionId === undefined) return null
+        const sessions = hostContext && typeof hostContext.get === 'function' ? hostContext.get('sessions') : null
+        const binding = sessions && typeof sessions.binding === 'function' ? sessions.binding(sessionId) : null
+        if (binding === null || binding === undefined) return null
+        return (text) => input.requestDraftInitialization(binding, { prompt: text, whenDraftExists: 'keep' })
+      } catch (error) {
+        return null
+      }
+    }
+
+    // Selectors live at module scope: a fresh closure per render would tear the
+    // store subscription down and rebuild it on every keystroke.
+    function selectPhase(input) { return input && typeof input.phase === 'string' ? input.phase : 'plain' }
+    function selectDraft(input) { return input && typeof input.draft === 'string' ? input.draft : '' }
+
+    /**
+     * "Let an agent install it": the button, its state machine and the prompt.
+     *
+     * Rendered only while /state reports a missing half, and only inside the
+     * environment fieldset. It owns no route — the prompt is built here, so the
+     * panel works against a Host that has no install endpoint at all.
+     */
+    function InstallPrompt(props) {
+      const state = props.state
+      const inputActions = props.inputActions === undefined ? null : props.inputActions
+      const readInput = props.useInput
+      const readConversation = props.useConversation
+      const sessionId = props.sessionId === undefined ? null : props.sessionId
+      // Two fixed call sites: the host's hook identity is stable for the life of
+      // the mounted slot, so the hook order cannot change between renders.
+      const phase = typeof readInput === 'function' ? readInput(selectPhase) : 'plain'
+      const draft = typeof readInput === 'function' ? readInput(selectDraft) : ''
+      const conversation = typeof readConversation === 'function' ? readConversation() : null
+
+      const [status, setStatus] = useState('idle') // idle | loading | ready | copied | error
+      const [message, setMessage] = useState(null)
+      const [error, setError] = useState(null)
+      const [prompt, setPrompt] = useState(null)
+
+      const missing = missingHalves(state)
+      const root = installRootOf(state)
+      const missingKey = missing.join(',')
+
+      // ready is a confirmation, not a mode: fall back to idle so the button can
+      // be used again without a reload.
+      useEffect(() => {
+        if (status !== 'ready') return undefined
+        const timer = setTimeout(() => setStatus('idle'), 2000)
+        return () => clearTimeout(timer)
+      }, [status])
+
+      const onInstall = useCallback(async () => {
+        setStatus('loading')
+        setError(null)
+        setMessage(null)
+        try {
+          const text = buildInstallPrompt({
+            installRoot: root.path,
+            drive: root.drive,
+            exists: root.exists,
+            missing: missingKey === '' ? [] : missingKey.split(','),
+          })
+          setPrompt(text)
+          const result = await deliverInstallPrompt({
+            text: text,
+            inputActions: inputActions,
+            phase: phase,
+            draft: draft,
+            requestDraftInitialization: requestInitializationOf(conversation, sessionId),
+            copy: copyText,
+          })
+          if (result.outcome === 'applied') {
+            setStatus('ready')
+            setMessage('可以编辑后发送。')
+          } else if (result.outcome === 'copied') {
+            setStatus('copied')
+            setMessage(result.reason === 'draft-exists'
+              ? '输入框已有内容，没有覆盖它：提示词已复制到剪贴板，请自行粘贴。'
+              : '提示词已复制到剪贴板，请粘贴到输入框并发送。')
+          } else {
+            setStatus('error')
+            setMessage('提示词已生成，见下方。')
+            setError(apiError(
+              'install.copy-failed',
+              '提示词已经生成，但没能写进输入框，也没能复制到剪贴板。',
+              '可以点「复制提示词」重试，或手动选中下面的文字复制。',
+              0,
+            ))
+          }
+        } catch (failure) {
+          setStatus('error')
+          setError(apiError(
+            'install.prompt-failed',
+            '生成安装提示词时出错：' + (failure && failure.message ? failure.message : String(failure)),
+            '可以重试一次；如果一直失败，把这条错误告诉插件的维护者。',
+            0,
+          ))
+        }
+      }, [conversation, draft, inputActions, missingKey, phase, root.drive, root.exists, root.path, sessionId])
+
+      const label = status === 'loading'
+        ? '正在生成…'
+        : status === 'ready'
+          ? '已填入输入框'
+          : installButtonLabel(missing)
+
+      // `reported` is the difference between "the panel knows where the resolver
+      // will look" and "the panel is quoting the product default because /state
+      // did not carry a root". Only the first one is a location the agent may
+      // install into without a second thought, so the two read differently.
+      const rootSentence = root.reported
+        ? '可以让 agent 帮你装到 ' + root.path + '：'
+        : '可以让 agent 帮你装到 ' + root.path + '（面板没拿到 /state 的安装根，这里显示的是产品默认值）：'
+
+      return h('div', { style: { marginTop: '12px' } },
+        h('div', { className: 'cw-hint', style: { marginBottom: '6px' } },
+          (missing.length === 2
+            ? '没有探测到 Engine SDK 和 cocos-cli。'
+            : '没有探测到 ' + halfName(missing[0]) + '。')
+          + rootSentence),
+        h('div', { className: 'cw-row', style: { marginBottom: '0' } },
+          h('button', {
+            className: 'cw-btn cw-btn-primary',
+            type: 'button',
+            disabled: status === 'loading' || status === 'ready',
+            onClick: onInstall,
+            'data-install-prompt': 'true',
+            title: '生成安装步骤填进输入框，不会自动发送',
+          }, label),
+          status === 'error' && prompt !== null
+            ? h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              onClick: () => { copyText(prompt) },
+            }, '复制提示词')
+            : null,
+          message !== null ? h('span', { className: 'cw-hint' }, message) : null,
+        ),
+        h(ErrorBar, {
+          error: error,
+          onDismiss: () => { setError(null); setStatus('idle') },
+        }),
+      )
+    }
+
     function NoProject(props) {
       const state = props.state
       return h('div', null,
@@ -1002,6 +1408,17 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cw-kv-k' }, '默认平台'),
             h('span', { className: 'cw-kv-v' }, state.platform),
           ),
+          // The install guide appears only while a half is missing: with both
+          // resolved there is nothing to install and the offer would be noise.
+          missingHalves(state).length === 0
+            ? null
+            : h(InstallPrompt, {
+              state: state,
+              inputActions: props.inputActions,
+              useInput: props.useInput,
+              useConversation: props.useConversation,
+              sessionId: props.sessionId,
+            }),
         ),
       )
     }

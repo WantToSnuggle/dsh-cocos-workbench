@@ -8,6 +8,12 @@
  * is load-time state), calls the tool exactly as the agent loop would, and
  * asserts on the structured output.
  *
+ * There is no search machinery any more. A location is either given (plugin
+ * config or environment variable), found under the fixed install root, or found
+ * at one of the conventional spots next to the plugin, so the scenarios below
+ * assert that fixed chain instead of a walk: no root, no depth, no remembered
+ * hit.
+ *
  * Scenarios:
  *   1. healthy machine — finds the bundled Node 24 (ABI 137), the CLI, the
  *      engine and the toolchain, and reports `ok: true`;
@@ -25,19 +31,30 @@
  *      `static/tools` must produce `setup:cli` and `download-tools`;
  *   6. missing project — the CLI's ENOENT is merged into `errors`, and the tool
  *      still returns a complete report instead of throwing;
- *   7. no CLI anywhere — the repair step must be *configuration guidance*
+ *   9. no CLI anywhere — the repair step must be *configuration guidance*
  *      naming the profile's `cordis.patch.yml` and a pasteable `cocos4` YAML
  *      snippet, never a fake `cd <dir> && set \`cliPath\`` command;
- *   8. CLI found, engine missing — the guidance discusses only `enginePath`;
- *   9. fix kinds — `runnable` and the `cd`-prefix rendering come from the same
+ *   9b. renamed install — that snippet names the row the profile really has,
+ *      and omits `name:` when there is no row to read the name from;
+ *  10. CLI found, engine missing — the guidance discusses only `enginePath`;
+ *  11. empty probe list — the engine error explains *why* nothing was probed
+ *      instead of ending in a bare `probed: `;
+ * 11b. probe rows — a rejected candidate is listed with its reason, next to the
+ *      one that answered, so a miss can be read end to end;
+ *  12. fix kinds — `runnable` and the `cd`-prefix rendering come from the same
  *      fact (`argv`), so they cannot drift apart;
- *  10. cache — a repeat call is served from cache, `refresh: true` re-probes;
- *  11. no DSH environment — the ABI reference degrades by layout recognition.
+ *  20. fixed install root — `DSH_DATA_ROOT` naming a directory that holds
+ *      `cocos-cli-main` and `engine-src` makes both resolve from it, tagged
+ *      `fixed-root`, without a single configured path;
+ *  21. install root missing — the path is still reported (a repair instruction
+ *      needs a target), no drive is enumerated while `DSH_DATA_ROOT` is set, the
+ *      answer is memoized, and `cocos_doctor` exposes the whole thing;
+ *   7. cache — a repeat call is served from cache, `refresh: true` re-probes;
+ *   8. no DSH environment — the ABI reference degrades by layout recognition.
  *
  * Run with: npm run verify:doctor
  */
-
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -47,7 +64,16 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../lib/index.js'
 import { describeFixLocation, isRunnableFix, profilePatchPath, suggestFixes } from '../lib/env/fixes.js'
 import { abiForNodeVersion, nodeCandidates, resolveNode } from '../lib/env/node.js'
-import { resolveEnvironment } from '../lib/env/resolver.js'
+import { clearEnvironmentCache, configureEnvironmentDefaults, resolveEnvironment } from '../lib/env/resolver.js'
+import { readPatchRowPaths } from '../lib/env/patch-row.js'
+import { localOverridesPath } from '../lib/env/profile.js'
+import {
+  describeInstallRoot,
+  FIXED_CLI_DIR,
+  FIXED_ENGINE_DIR,
+  resetInstallRootCache,
+  resolveInstallRoot,
+} from '../lib/env/install-root.js'
 
 const checks = []
 function check(label, ok, detail) {
@@ -70,6 +96,18 @@ const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? 'E:/A08_AIGC/game/OpenCocos
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-doctor-'))
 
 /**
+ * Keep the suite hermetic: every probe must see a throwaway profile.
+ *
+ * The profile's `cordis.patch.yml` is what the repair suggestions quote, so it
+ * has to be a file this script owns; a real profile would make the expected
+ * snippet depend on how the plugin happens to be installed. Pointing
+ * `DSH_PROFILE_DIR` at the scratch tree keeps that deterministic.
+ */
+const PROFILE_DIR = join(scratch, 'profile')
+mkdirSync(PROFILE_DIR, { recursive: true })
+process.env.DSH_PROFILE_DIR = PROFILE_DIR
+
+/**
  * Load the plugin into a fresh context and call `cocos_doctor` once.
  *
  * @param config — plugin config (becomes the resolver defaults).
@@ -82,6 +120,30 @@ async function runDoctor(config, args = {}) {
   const fiber = await ctx.plugin(plugin, { enabled: true, ...config })
   try {
     return await callDoctor(ctx, args)
+  } finally {
+    await fiber.dispose()
+  }
+}
+
+/** Call any tool once on an already-loaded context. */
+async function callTool(ctx, name, args) {
+  const result = await ctx.tools.execute({
+    callId: `verify-${name}-${Math.random().toString(36).slice(2, 8)}`,
+    name,
+    arguments: args,
+    signal: AbortSignal.timeout(180_000),
+  })
+  return { result, value: result.value }
+}
+
+/** Load the plugin into a fresh context and run one callback against it. */
+async function withPlugin(config, callback) {
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  const fiber = await ctx.plugin(plugin, { enabled: true, ...config })
+  try {
+    return await callback(ctx)
   } finally {
     await fiber.dispose()
   }
@@ -125,7 +187,6 @@ function runsIn(value, directory, command) {
 }
 
 try {
-  // ── 1. Healthy machine ───────────────────────────────────────────────────
   const healthy = await runDoctor({ projectPath: PROJECT })
   check('healthy: the tool does not fail', healthy.result.isError === false, healthy.text.split('\n')[0])
   check('healthy: ok is true', healthy.value?.ok === true, `errors=${JSON.stringify(healthy.value?.errors)}`)
@@ -167,6 +228,23 @@ try {
     'healthy: probe history is exposed for debugging',
     Array.isArray(healthy.value?.probes) && healthy.value.probes.some((probe) => probe.ok === true),
     `${healthy.value?.probes?.length} probes`,
+  )
+  // The explicit configuration is the baseline the search machinery must not
+  // disturb: with `cliPath` / `enginePath` set, nothing else may win.
+  const configured = await runDoctor({ projectPath: PROJECT, enginePath: ENGINE_ROOT, cliPath: CLI_ROOT })
+  check(
+    'baseline: an explicit cliPath / enginePath still wins over every probe',
+    configured.value?.cliSource === 'config'
+    && configured.value?.engineSource === 'config'
+    && samePath(configured.value?.cliPath, CLI_ROOT)
+    && samePath(configured.value?.enginePath, ENGINE_ROOT),
+    `cli=${configured.value?.cliSource}@${configured.value?.cliPath} `
+    + `engine=${configured.value?.engineSource}@${configured.value?.enginePath}`,
+  )
+  check(
+    'baseline: the explicit configuration leaves the environment healthy',
+    configured.value?.ok === true && configured.value?.requiredFilesPass === true,
+    `ok=${configured.value?.ok} files=${configured.value?.requiredFilesPass}`,
   )
 
   // ── 2. Machine-level only ────────────────────────────────────────────────
@@ -414,6 +492,57 @@ try {
     `${cliFix?.cwd} vs ${String(patchPath)}`,
   )
 
+  // ── 9b. The snippet names the row that actually exists ───────────────────
+  // The loader rejects a row whose `name:` does not match the installed package,
+  // so the name is read back out of the profile instead of hardcoded. The row is
+  // located by its stable `id`, which is what every patch layer overwrites by.
+  const profilePatch = join(PROFILE_DIR, 'cordis.patch.yml')
+  writeFileSync(profilePatch, '- id: cocos4\n  name: cocos-tools-fork\n  config:\n    enabled: true\n')
+  try {
+    const renamed = suggestFixes(noCliSnapshot)
+    const renamedFix = renamed.find((fix) => fix.problem.includes('cocos-cli'))
+    const renamedRendered = renamedFix === undefined ? '' : describeFixLocation(renamedFix)
+    check(
+      'no-cli: the snippet names the row the profile actually declares',
+      renamedRendered.includes('- id: cocos4') && renamedRendered.includes('name: cocos-tools-fork'),
+      renamedRendered.split('\n').filter((line) => line.includes('id:') || line.includes('name:')).join(' / '),
+    )
+    check(
+      'no-cli: the snippet never contradicts the profile with the package name',
+      !renamedRendered.includes('name: dsh-cocos-workbench'),
+      renamedRendered.split('\n').find((line) => line.includes('name:'))?.trim(),
+    )
+  } finally {
+    rmSync(profilePatch, { force: true })
+  }
+  // A row that merely shares a name prefix is not ours: the id decides, so a
+  // lookalike must not be quoted as if it were this plugin's row.
+  writeFileSync(profilePatch, '- id: other\n  name: dsh-cocos-something-else\n  config:\n    enabled: true\n')
+  try {
+    const neighbour = suggestFixes(noCliSnapshot)
+    const neighbourFix = neighbour.find((fix) => fix.problem.includes('cocos-cli'))
+    const neighbourRendered = neighbourFix === undefined ? '' : describeFixLocation(neighbourFix)
+    check(
+      'no-cli: a lookalike row is not mistaken for this plugin',
+      neighbourRendered.includes('- id: cocos4') && !neighbourRendered.includes('dsh-cocos-something-else'),
+      neighbourRendered.split('\n').slice(0, 3).join(' / '),
+    )
+  } finally {
+    rmSync(profilePatch, { force: true })
+  }
+  // With no row to read, the name is genuinely unknown: this package's own name is
+  // only correct for an unrenamed install, and the loader rejects a row whose
+  // name does not match the installed package. So the snippet omits the line and
+  // the note tells the user to fill it in rather than inventing one.
+  check(
+    'no-cli: a profile with no row omits the name line and says how to fill it in',
+    cliRendered.includes('- id: cocos4')
+    && !cliRendered.includes('name: dsh-cocos-workbench')
+    && (cliFix?.note ?? '').includes('omits `name:`')
+    && (cliFix?.note ?? '').includes('Fill it in'),
+    `${cliRendered.split('\n').slice(0, 3).join(' / ')} :: ${(cliFix?.note ?? '').slice(0, 150)}`,
+  )
+
   // ── 10. Fix shape: CLI found, engine missing ─────────────────────────────
   // Same reasoning: on this machine `<cli>/config.local.json` always supplies an
   // engine, so the "engine half is missing" state is asserted at the suggestion
@@ -479,6 +608,35 @@ try {
     engineError?.slice(-120),
   )
 
+  // ── 11b. Probe rows stay the debugging surface ───────────────────────────
+  // A rejected candidate is only actionable if the report says *which* path was
+  // tried and *why* it lost, so the rows are asserted as a pair: a bad
+  // `cliPath` must appear as a failed row with a reason, and the conventional
+  // sibling that then answered must appear next to it.
+  const badCheckout = join(scratch, 'no-such-checkout')
+  const probeDoctor = await runDoctor({ projectPath: PROJECT, cliPath: badCheckout })
+  const probeRows = probeDoctor.value?.probes ?? []
+  const rejectedRow = probeRows.find((probe) => samePath(probe.candidate, badCheckout))
+  check(
+    'probes: a rejected candidate is listed with the reason it lost',
+    rejectedRow !== undefined
+    && rejectedRow.ok === false
+    && typeof rejectedRow.reason === 'string'
+    && rejectedRow.reason.length > 0
+    && rejectedRow.label === 'config.cliPath',
+    `${rejectedRow?.label} ok=${String(rejectedRow?.ok)} reason=${String(rejectedRow?.reason).slice(0, 80)}`,
+  )
+  check(
+    'probes: the candidate that did answer is listed too, so the pair reads end to end',
+    probeRows.some((probe) => probe.ok === true)
+    && probeRows.every(
+      (probe) => typeof probe.label === 'string'
+        && typeof probe.candidate === 'string'
+        && (probe.ok === true || (typeof probe.reason === 'string' && probe.reason.length > 0)),
+    ),
+    `${probeRows.length} rows: ${probeRows.map((probe) => `${probe.label}:${probe.ok}`).join(', ')}`,
+  )
+
   // ── 12. The two fix kinds stay distinguishable end to end ────────────────
   // `runnable` is what the model branches on, so it must come from the same fact
   // the renderer uses (`argv` present), not from a guess about the text.
@@ -495,6 +653,339 @@ try {
     healthyGuidance.every((fix) => !describeFixLocation(fix).startsWith('cd ')),
     healthyGuidance.map((fix) => describeFixLocation(fix).split('\n')[0].slice(0, 50)).join(' ; ') || '(none)',
   )
+
+  // ── 22. cocos_configure_env writes both files and re-probes ─────────────
+  // The durable answer is the patch row, but it only takes effect on the next
+  // profile load. So the tool writes the profile-local override as well, and the
+  // check that matters is the one at the end: after a single call, a *fresh*
+  // resolution must already answer with the new path. Both fixtures are
+  // throwaway checkouts, so "found" cannot be the plugin's sibling layout.
+  const cfgCli = join(scratch, 'cfg-cli')
+  const cfgEngine = join(scratch, 'cfg-engine')
+  mkdirSync(join(cfgCli, 'dist'), { recursive: true })
+  writeFileSync(join(cfgCli, 'package.json'), JSON.stringify({ name: 'cocos-cli', version: '0.2.0-beta.7' }))
+  writeFileSync(join(cfgCli, 'dist', 'cli.js'), 'process.exitCode = 1\n')
+  mkdirSync(cfgEngine, { recursive: true })
+  writeFileSync(join(cfgEngine, 'package.json'), JSON.stringify({ name: 'cocos-creator', version: '4.0.0-beta.7' }))
+  const cfgPatch = join(PROFILE_DIR, 'cordis.patch.yml')
+  const cfgLocal = localOverridesPath()
+  writeFileSync(cfgPatch, '- id: cocos4\n  name: dsh-cocos-workbench\n  config:\n    enabled: true\n')
+  try {
+    const configured = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+      callTool(ctx, 'cocos_configure_env', { cliPath: cfgCli, enginePath: cfgEngine }))
+    check(
+      'configure: the call succeeds and reports both files written',
+      configured.value?.ok === true
+      && configured.value?.written?.localFile === 'yes'
+      && configured.value?.written?.patchFile === 'yes',
+      JSON.stringify(configured.value?.written),
+    )
+    check(
+      'configure: nothing is shadowed when the row was writable',
+      configured.value?.shadowedBy === null,
+      String(configured.value?.shadowedBy),
+    )
+    check(
+      'configure: the same call already answers with the new paths',
+      samePath(configured.value?.env?.cli?.path, cfgCli)
+      && configured.value?.env?.cli?.source === 'local-override'
+      && samePath(configured.value?.env?.engine?.path, cfgEngine)
+      && configured.value?.env?.engine?.source === 'local-override',
+      `${configured.value?.env?.cli?.source} / ${configured.value?.env?.engine?.source}`,
+    )
+    check(
+      'configure: the local override carries the values and their shadow',
+      cfgLocal !== null
+      && existsSync(cfgLocal)
+      && JSON.parse(readFileSync(cfgLocal, 'utf8')).schemaVersion === 1
+      && samePath(JSON.parse(readFileSync(cfgLocal, 'utf8')).cliPath, cfgCli)
+      && samePath(JSON.parse(readFileSync(cfgLocal, 'utf8')).shadow?.cliPath, cfgCli),
+      cfgLocal === null ? 'no profile' : readFileSync(cfgLocal, 'utf8').replaceAll('\n', ' ').slice(0, 160),
+    )
+    const rowAfterConfigure = readPatchRowPaths()
+    check(
+      'configure: the patch row holds the same two paths',
+      rowAfterConfigure.exists === true
+      && samePath(rowAfterConfigure.cliPath, cfgCli)
+      && samePath(rowAfterConfigure.enginePath, cfgEngine),
+      JSON.stringify(rowAfterConfigure),
+    )
+    check(
+      'configure: the patch file keeps the row it edited and its other keys',
+      readFileSync(cfgPatch, 'utf8').includes('name: dsh-cocos-workbench')
+      && readFileSync(cfgPatch, 'utf8').includes('    enabled: true'),
+      readFileSync(cfgPatch, 'utf8').replaceAll('\n', ' / ').slice(0, 160),
+    )
+
+    // ── 23. A hand edit of the row retires the local override ──────────────
+    // The local file is a mirror, never a second opinion: once the row moves, the
+    // row is the newer answer and the mirror must delete itself instead of
+    // quietly winning. This is the whole reason the shadow field exists.
+    const cfgCli2 = join(scratch, 'cfg-cli-2')
+    mkdirSync(join(cfgCli2, 'dist'), { recursive: true })
+    writeFileSync(join(cfgCli2, 'package.json'), JSON.stringify({ name: 'cocos-cli', version: '0.2.0-beta.8' }))
+    writeFileSync(join(cfgCli2, 'dist', 'cli.js'), 'process.exitCode = 1\n')
+    writeFileSync(
+      cfgPatch,
+      `- id: cocos4\n  name: dsh-cocos-workbench\n  config:\n    enabled: true\n    cliPath: ${cfgCli2}\n    enginePath: ${cfgEngine}\n`,
+    )
+    clearEnvironmentCache()
+    const afterHandEdit = await resolveEnvironment({ projectPath: PROJECT, refresh: true })
+    check(
+      'superseded: the local override is deleted once the row was edited',
+      cfgLocal !== null && !existsSync(cfgLocal),
+      cfgLocal === null ? 'no profile' : `exists=${String(existsSync(cfgLocal))}`,
+    )
+    check(
+      'superseded: the report says the row won, instead of dropping the file silently',
+      afterHandEdit.warnings.some((warning) => warning.includes('superseded') || warning.includes('edited by hand')),
+      afterHandEdit.warnings.join(' | ').slice(0, 200),
+    )
+    check(
+      'superseded: the edited row is what the next load will read',
+      samePath(readPatchRowPaths().cliPath, cfgCli2),
+      String(readPatchRowPaths().cliPath),
+    )
+
+    // ── 24. cocos_find_env validates exactly what it was handed ────────────
+    // No walk, no scan: one real checkout and one empty directory must produce
+    // one acceptance and one refusal that names the missing marker file.
+    const emptyDir = join(scratch, 'not-a-checkout')
+    mkdirSync(emptyDir, { recursive: true })
+    const found = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+      callTool(ctx, 'cocos_find_env', { candidates: [cfgCli, emptyDir], kind: 'cli' }))
+    check(
+      'find-env: the real checkout is accepted as a candidate',
+      found.value?.ok === true
+      && (found.value?.found ?? []).some((entry) => entry.kind === 'cli'
+        && samePath(entry.path, cfgCli)
+        && entry.matchedBy === 'candidate'),
+      JSON.stringify(found.value?.found),
+    )
+    check(
+      'find-env: the empty directory is refused with the marker it lacks',
+      (found.value?.rejected ?? []).some((entry) => samePath(entry.candidate, emptyDir)
+        && entry.kind === 'cli'
+        && entry.reason === 'dist/cli.js not found'),
+      JSON.stringify(found.value?.rejected),
+    )
+    // A user who pastes the *parent* of the checkouts is the common case, so the
+    // fixed subdirectory names are tested too — and only those names, not a walk.
+    const parentRoot = join(scratch, 'parent-root')
+    const parentCli = join(parentRoot, FIXED_CLI_DIR)
+    mkdirSync(join(parentCli, 'dist'), { recursive: true })
+    writeFileSync(join(parentCli, 'package.json'), JSON.stringify({ name: 'cocos-cli', version: '0.2.0-beta.7' }))
+    writeFileSync(join(parentCli, 'dist', 'cli.js'), 'process.exitCode = 1\n')
+    const parentLookup = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+      callTool(ctx, 'cocos_find_env', { candidates: [parentRoot], kind: 'cli' }))
+    check(
+      'find-env: a parent directory is resolved through its fixed subdirectory',
+      (parentLookup.value?.found ?? []).some((entry) => entry.kind === 'cli'
+        && samePath(entry.path, parentCli)
+        && entry.matchedBy === 'candidate-child'),
+      JSON.stringify(parentLookup.value?.found),
+    )
+
+    // ── 25. An unwritable row still leaves a working answer ────────────────
+    // A read-only profile is the normal state on a locked-down machine, and it
+    // must not make the tool useless: the local override still carries the value,
+    // and the report has to say that the row did not move.
+    writeFileSync(cfgPatch, '- id: cocos4\n  name: dsh-cocos-workbench\n  config:\n    enabled: true\n')
+    chmodSync(cfgPatch, 0o444)
+    let readOnlyResult
+    try {
+      readOnlyResult = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+        callTool(ctx, 'cocos_configure_env', { cliPath: cfgCli2 }))
+    } finally {
+      chmodSync(cfgPatch, 0o666)
+    }
+    check(
+      'read-only row: the patch write is reported as failed, not hidden',
+      readOnlyResult?.value?.written?.patchFile === 'failed',
+      JSON.stringify(readOnlyResult?.value?.written),
+    )
+    check(
+      'read-only row: shadowedBy names the row that did not move',
+      typeof readOnlyResult?.value?.shadowedBy === 'string'
+      && readOnlyResult.value.shadowedBy.includes('cordis.patch.yml'),
+      String(readOnlyResult?.value?.shadowedBy).slice(0, 160),
+    )
+    check(
+      'read-only row: the local override still answers in this session',
+      samePath(readOnlyResult?.value?.env?.cli?.path, cfgCli2)
+      && readOnlyResult?.value?.env?.cli?.source === 'local-override',
+      `${readOnlyResult?.value?.env?.cli?.source} at ${readOnlyResult?.value?.env?.cli?.path}`,
+    )
+  } finally {
+    // Later scenarios assert the fixed install root answers with nothing
+    // configured, so this scenario must leave no override and no row behind.
+    if (cfgLocal !== null) rmSync(cfgLocal, { force: true })
+    rmSync(cfgPatch, { force: true })
+    clearEnvironmentCache()
+  }
+
+  // ── 20. The fixed install root answers without any configuration ─────────
+  // The product-level layout keeps both halves in one place, so a machine that
+  // was set up that way needs no per-project paths at all. The fixture uses the
+  // exported directory names, so the assertion fails if either constant moves.
+  const fixedRoot = join(scratch, 'install-root')
+  const fixedCli = join(fixedRoot, FIXED_CLI_DIR)
+  const fixedEngine = join(fixedRoot, FIXED_ENGINE_DIR)
+  mkdirSync(join(fixedCli, 'dist'), { recursive: true })
+  writeFileSync(
+    join(fixedCli, 'package.json'),
+    JSON.stringify({ name: 'cocos-cli', version: '0.2.0-beta.9' }),
+  )
+  writeFileSync(join(fixedCli, 'dist', 'cli.js'), 'process.exitCode = 1\n')
+  mkdirSync(fixedEngine, { recursive: true })
+  writeFileSync(
+    join(fixedEngine, 'package.json'),
+    JSON.stringify({ name: 'cocos-creator', version: '4.0.0-beta.9' }),
+  )
+  // Nothing configured: the plugin config still carries whatever the previous
+  // scenario installed, and "found without a configured path" has to mean it.
+  configureEnvironmentDefaults({ projectPath: PROJECT })
+  const savedDataRoot = process.env.DSH_DATA_ROOT
+  process.env.DSH_DATA_ROOT = fixedRoot
+  resetInstallRootCache()
+  try {
+    const fixedEnv = await resolveEnvironment({
+      projectPath: PROJECT,
+      pluginRoot: join(scratch, 'plugin-nowhere'),
+      refresh: true,
+    })
+    check(
+      'fixed-root: the CLI is found under the install root, with nothing configured',
+      fixedEnv.cli !== null
+      && samePath(fixedEnv.cli.root, fixedCli)
+      && fixedEnv.cli.source === 'fixed-root',
+      `${fixedEnv.cli?.source} at ${fixedEnv.cli?.root}`,
+    )
+    check(
+      'fixed-root: the engine is found under the same root',
+      fixedEnv.engine.path !== null
+      && samePath(fixedEnv.engine.path, fixedEngine)
+      && fixedEnv.engine.source === 'fixed-root',
+      `${fixedEnv.engine.source} at ${fixedEnv.engine.path}`,
+    )
+    check(
+      'fixed-root: the root is reported as present and attributed to the env',
+      fixedEnv.installRoot.exists === true
+      && samePath(fixedEnv.installRoot.path, fixedRoot)
+      && fixedEnv.installRoot.scope === 'env',
+      JSON.stringify(fixedEnv.installRoot),
+    )
+    check(
+      'fixed-root: the probe rows name the stage that answered',
+      fixedEnv.cliAttempts.some((row) => row.phase === 'fixed-root' && row.ok === true)
+      && fixedEnv.engine.attempts.some((row) => row.phase === 'fixed-root' && row.ok === true),
+      fixedEnv.cliAttempts
+        .filter((row) => row.phase === 'fixed-root')
+        .map((row) => `${row.label}:ok=${row.ok}`)
+        .join(', '),
+    )
+  } finally {
+    if (savedDataRoot === undefined) delete process.env.DSH_DATA_ROOT
+    else process.env.DSH_DATA_ROOT = savedDataRoot
+    resetInstallRootCache()
+  }
+
+  // ── 21. The install root is reported even when it does not exist ─────────
+  // The path is what a repair instruction needs: "put the checkout here" is
+  // actionable, "nothing found" is not. Enumeration is the expensive part, so it
+  // must stay off while the env names the root, and the answer must be memoized.
+  const missingRoot = join(scratch, 'no-install-root')
+  process.env.DSH_DATA_ROOT = missingRoot
+  resetInstallRootCache()
+  try {
+    const described = describeInstallRoot()
+    check(
+      'install-root: a missing root still names where the halves belong',
+      described.exists === false
+      && samePath(described.path, join(missingRoot, 'DSH-Data', 'cocos')),
+      JSON.stringify(described),
+    )
+    const firstLookup = resolveInstallRoot()
+    const secondLookup = resolveInstallRoot()
+    check(
+      'install-root: the answer is memoized for the process',
+      firstLookup === secondLookup,
+      `exists=${firstLookup.exists} enumerated=${firstLookup.enumerated}`,
+    )
+    check(
+      'install-root: naming it through the env means no drive is enumerated',
+      firstLookup.enumerated === false && firstLookup.scope === 'env',
+      JSON.stringify(firstLookup),
+    )
+    const rootDoctor = await runDoctor({
+      projectPath: PROJECT,
+      cliPath: CLI_ROOT,
+      enginePath: ENGINE_ROOT,
+    })
+    const segment = rootDoctor.value?.installRoot
+    check(
+      'install-root: cocos_doctor exposes the whole segment',
+      segment !== undefined
+      && typeof segment.path === 'string'
+      && segment.exists === false
+      && segment.scope === 'env'
+      && typeof segment.enumerated === 'boolean'
+      && (process.platform === 'win32'
+        ? typeof segment.drive === 'string' && /^[A-Z]$/.test(segment.drive)
+        : segment.drive === undefined),
+      JSON.stringify(segment),
+    )
+    check(
+      'install-root: a configured CLI and engine never reach the fixed root',
+      (rootDoctor.value?.probes ?? []).every((row) => row.phase !== 'fixed-root'),
+      (rootDoctor.value?.probes ?? [])
+        .filter((row) => row.phase === 'fixed-root')
+        .map((row) => row.label)
+        .join(', ') || 'no fixed-root rows',
+    )
+  } finally {
+    if (savedDataRoot === undefined) delete process.env.DSH_DATA_ROOT
+    else process.env.DSH_DATA_ROOT = savedDataRoot
+    resetInstallRootCache()
+  }
+
+  // A fully configured machine must never pay for the drive enumeration: on this
+  // host nothing lives at a drive install root, so an enumeration that ran would
+  // report `enumerated: true` here.
+  const configuredEnv = await resolveEnvironment({
+    projectPath: PROJECT,
+    cliPath: CLI_ROOT,
+    enginePath: ENGINE_ROOT,
+    refresh: true,
+  })
+  check(
+    'install-root: a resolved environment never enumerates drives',
+    configuredEnv.installRoot.enumerated === false,
+    JSON.stringify(configuredEnv.installRoot),
+  )
+
+  // The other half of that rule: once nothing is configured, the drives are the
+  // last thing left, and they are consulted exactly once per process.
+  delete process.env.DSH_DATA_ROOT
+  resetInstallRootCache()
+  try {
+    const lastResort = resolveInstallRoot()
+    check(
+      'install-root: the drives are consulted when both halves failed',
+      process.platform === 'win32'
+        ? lastResort.enumerated === true && lastResort.scope === 'drive'
+        : lastResort.scope === 'home',
+      JSON.stringify(lastResort),
+    )
+    check(
+      'install-root: the enumeration is not repeated on the next call',
+      resolveInstallRoot() === lastResort,
+      JSON.stringify(lastResort),
+    )
+  } finally {
+    if (savedDataRoot !== undefined) process.env.DSH_DATA_ROOT = savedDataRoot
+    resetInstallRootCache()
+  }
 
   // ── 7. Cache and refresh ─────────────────────────────────────────────────
   // The resolver caches per process, so this scenario keeps one context alive
@@ -540,6 +1031,7 @@ try {
       if (value !== undefined) process.env[name] = value
     }
   }
+
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

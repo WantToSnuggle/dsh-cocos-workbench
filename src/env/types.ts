@@ -14,6 +14,8 @@
  * @module dsh-cocos-workbench/env/types
  */
 
+import type { InstallRoot } from './install-root.js'
+
 /** One probed candidate path, kept even when it loses, for diagnostics. */
 export interface Attempt {
   /** Short machine-readable label for the probe step, e.g. `config.enginePath`. */
@@ -24,18 +26,24 @@ export interface Attempt {
   ok: boolean
   /** Why it was rejected; absent when `ok` is true. */
   reason?: string
+  /** Which stage of the probe chain produced this candidate. */
+  phase?: ProbePhase
+  /** True when the candidate is recorded for diagnosis but was never probed. */
+  skipped?: boolean
 }
 
 /** Where the Node binary came from. */
 export type NodeSource = 'config' | 'dsh-runtime-dir' | 'dsh-install-dir' | 'dsh-node-exe' | 'known-prefix'
 
 /** Where the cocos-cli checkout came from. */
-export type CliSource = 'config' | 'plugin-sibling' | 'workspace-sibling' | 'known-location'
+export type CliSource = 'config' | 'local-override' | 'fixed-root' | 'plugin-sibling' | 'known-location'
 
 /** Where the Engine SDK came from — mirrors the CLI's own probe order. */
 export type EngineSource =
   | 'config'
+  | 'local-override'
   | 'project-settings'
+  | 'fixed-root'
   | 'cli-config-local'
   | 'cli-packages'
   | 'common-locations'
@@ -184,7 +192,39 @@ export interface FixSuggestion {
   argv?: string[]
   /** Extra context: why this command, or what to do afterwards. */
   note?: string
+  /**
+   * The tool call that performs this repair, when one exists.
+   *
+   * A suggestion that only prints YAML asks the user to leave the conversation,
+   * edit a file and reload the profile. `cocos_configure_env` performs the same
+   * two writes and re-probes in a single call, so a fix that can be expressed as
+   * a tool call says so. The text stays: a user who wants to see the file for
+   * themselves must still be able to.
+   */
+  agentAction?: {
+    /** The tool to call. */
+    tool: 'cocos_configure_env'
+    /** Its arguments; `<…>` marks a value the model has to supply. */
+    args: { cliPath?: string | null; enginePath?: string | null }
+    /** One sentence on what the call will change. */
+    effect: string
+  }
 }
+
+/**
+ * Which stage of the probe chain produced a candidate.
+ *
+ * Kept as an explicit tag because a failed resolution is read end to end: it is
+ * what tells a reader that a row came from an operator's `cliPath` rather than
+ * from a convention, without decoding the label.
+ */
+export type ProbePhase =
+  | 'override'
+  | 'local-override'
+  | 'project'
+  | 'fixed-root'
+  | 'cli-derived'
+  | 'convention'
 
 /** Everything the probe layer knows about the current machine + project. */
 export interface EnvironmentSnapshot {
@@ -202,6 +242,15 @@ export interface EnvironmentSnapshot {
   cli: CliResolution | null
   /** Why CLI resolution failed outright. */
   cliError: string | null
+  /**
+   * Every CLI candidate tested, in probe order.
+   *
+   * Kept on the snapshot rather than only on {@link cli} because the interesting
+   * case is the *miss*: when nothing is found, `cli` is null and its own
+   * `attempts` array is unreachable, which used to leave a failed probe with no
+   * record of what it looked at.
+   */
+  cliAttempts: Attempt[]
   /** Engine resolution (never null; `path` is null when nothing was found). */
   engine: EngineResolution
   /** Compatibility policy in force. */
@@ -210,6 +259,14 @@ export interface EnvironmentSnapshot {
   requiredFiles: RequiredFileCheck[]
   /** True when every required file for every profile is present. */
   requiredFilesPass: boolean
+  /**
+   * The product-level install root the fixed-root stage probes.
+   *
+   * Always present: it is the path a repair instruction has to name when nothing
+   * resolved, so "where should this go?" never becomes a guess. `exists: false`
+   * is the normal state on a machine installed elsewhere.
+   */
+  installRoot: InstallRoot
   /** Toolchain status; null when no CLI was found. */
   toolchain: ToolchainCheck | null
   /** Non-fatal issues worth telling the model about. */

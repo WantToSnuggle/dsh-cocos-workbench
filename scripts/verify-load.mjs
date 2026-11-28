@@ -105,13 +105,20 @@ check(
   !schemas.includes('scene-create') && !schemas.includes('scene-query-current'),
 )
 
-// 5b. `cocos_doctor` surface: it must be reachable and expose the four knobs.
+// 5b. `cocos_doctor` surface: it must be reachable and expose exactly the four
+// knobs the resolver takes. The order is asserted sorted, so adding a knob is a
+// deliberate edit here rather than a silent widening of the surface.
 const doctorSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_doctor')
 check('cocos_doctor is registered', doctorSchema !== undefined)
 check(
   'cocos_doctor takes project/enginePath/refresh/timeoutMs',
   JSON.stringify(Object.keys(doctorSchema?.parameters.properties ?? {}).sort())
-    === JSON.stringify(['enginePath', 'project', 'refresh', 'timeoutMs']),
+    === JSON.stringify([
+      'enginePath',
+      'project',
+      'refresh',
+      'timeoutMs',
+    ]),
   Object.keys(doctorSchema?.parameters.properties ?? {}).join(', '),
 )
 check(

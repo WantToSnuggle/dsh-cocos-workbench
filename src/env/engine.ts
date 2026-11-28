@@ -9,20 +9,47 @@
  * the source files and the compiled runtime artefacts — and reports exactly
  * which ones are absent.
  *
- * Probe order mirrors the CLI (design §8.2, `workflow/engine-path.js`):
- * `config.enginePath` → `COCOS_ENGINE_PATH` → project
- * `settings/cocos.config.json` `engineSdk.path` → `<cli>/config.local.json`
- * `enginePath` → `<cli>/packages/engine` → derived common locations (the CLI
- * checkout's `../engine-src` sibling, and `$COCOS_DEV_WORKSPACE/engine-src`).
+ * Probe order, and the phase each stage is tagged with:
+ *
+ * 1. `override` — `config.enginePath`, then `COCOS_ENGINE_PATH`.
+ * 1.5. `local-override` — the `enginePath` in the profile-local override that
+ *    `cocos_configure_env` wrote, while its shadow still matches the patch row.
+ *    It sits here because it *is* the operator's explicit answer, just delivered
+ *    through a file the tool can rewrite; a hand edit of the patch row retires it.
+ * 2. `project` — the project's `settings/cocos.config.json` `engineSdk.path`.
+ * 3. `fixed-root` — `<installRoot>/engine-src`, the product-level location every
+ *    install is expected to share. One candidate, one `stat`.
+ *    Deliberately *after* `project`: a project that names its engine is making a
+ *    project-level statement, which is more specific than a machine-level
+ *    convention, so the project wins and the fixed root only answers when the
+ *    project said nothing or named something unusable.
+ * 4. `cli-derived` — `<cli>/config.local.json` and `<cli>/packages/engine`.
+ *    These *depend* on the CLI, so when no checkout was resolved they are
+ *    recorded as skipped attempts rather than dropped: an empty probe list reads
+ *    like a bug, and it used to hide the real dependency.
+ *
+ * That is the whole chain. There is no upward search and no remembered location:
+ * an engine that is neither configured, nor named by the project, nor sitting in
+ * the fixed install root, nor pointed at by the CLI checkout is reported as
+ * missing together with the exact key to set.
+ *
+ * A candidate is accepted when it is a directory with a readable
+ * `package.json` whose `version` is a string — the same minimum the CLI
+ * requires. Compilation state is *not* part of acceptance: an uncompiled engine
+ * is still the engine the user chose, and the caller reports the missing
+ * artefacts as a repair task rather than silently switching to another tree.
  *
  * No candidate is a machine-specific literal (design §5, anti-goal 2): each one
- * is either named by the operator or computed from a checkout we already found.
+ * is either named by the operator or computed from a checkout we already have.
  *
  * @module dsh-cocos-workbench/env/engine
  */
 
 import { join, resolve } from 'node:path'
 import { isDirectory, isFile, readJsonFile, asRecord, stringAt } from './fs-util.js'
+import { FIXED_ENGINE_DIR, installRootPath } from './install-root.js'
+import { readLocalOverrides } from './env-config.js'
+import { readPatchRowPaths } from './patch-row.js'
 import type {
   Attempt,
   CompatibilityPolicy,
@@ -30,6 +57,7 @@ import type {
   EngineResolution,
   EngineSdkRecord,
   EngineSource,
+  ProbePhase,
   RequiredFileCheck,
 } from './types.js'
 
@@ -146,18 +174,34 @@ function readEngineSdk(engineRoot: string): { sdk: EngineSdkRecord | null; probl
   return { sdk }
 }
 
-/** One engine probe candidate. */
-interface EngineCandidate {
-  label: string
-  path: string
-  source: EngineSource
+/** The verdict on one candidate directory. */
+interface EngineVerdict {
+  ok: boolean
+  reason?: string
+  version?: string
+}
+
+/**
+ * Decide whether a directory is a usable Engine SDK root.
+ *
+ * This is the single definition of "engine-shaped": every candidate calls it, so
+ * two candidates cannot disagree about what they found.
+ */
+export function acceptEngineRoot(candidate: string): EngineVerdict {
+  if (!isDirectory(candidate)) return { ok: false, reason: 'directory not found' }
+  const pkgPath = join(candidate, 'package.json')
+  if (!isFile(pkgPath)) return { ok: false, reason: 'package.json not found' }
+  const pkg = readJsonFile(pkgPath)
+  const version = stringAt(pkg.value, 'version')
+  if (version === undefined) return { ok: false, reason: 'package.json has no version' }
+  return { ok: true, version }
 }
 
 /**
  * Project engine pointer from `<project>/settings/cocos.config.json`, falling
  * back to `<project>/cocos.config.json` exactly like the CLI does.
  */
-function projectEngineCandidate(projectPath: string | undefined): EngineCandidate | undefined {
+function projectEngineCandidate(projectPath: string | undefined): { label: string; path: string } | undefined {
   if (projectPath === undefined || projectPath.length === 0) return undefined
   const root = resolve(projectPath)
   const settingsPath = join(root, 'settings', 'cocos.config.json')
@@ -167,130 +211,236 @@ function projectEngineCandidate(projectPath: string | undefined): EngineCandidat
   const { value } = readJsonFile(path)
   const enginePath = stringAt(value, 'engineSdk', 'path')
   if (enginePath === undefined) return undefined
-  return { label: 'project.settings.engineSdk.path', path: resolve(root, enginePath), source: 'project-settings' }
+  return { label: 'project.settings.engineSdk.path', path: resolve(root, enginePath) }
 }
 
-/** Candidate engine roots, in probe order. */
-function engineCandidates(
-  enginePath: string | undefined,
-  cliRoot: string | null,
-  configLocalEnginePath: string | undefined,
-  projectPath: string | undefined,
-): EngineCandidate[] {
-  const list: EngineCandidate[] = []
+/** A candidate engine root plus how it was produced. */
+interface EngineCandidate {
+  label: string
+  path: string
+  source: EngineSource
+  phase: ProbePhase
+}
 
-  if (enginePath !== undefined && enginePath.length > 0) {
-    list.push({ label: 'config.enginePath', path: resolve(enginePath), source: 'config' })
-  }
-  // An exported override is an explicit operator decision, so it outranks every
-  // path we would otherwise derive.
-  const fromEnv = process.env.COCOS_ENGINE_PATH
-  if (fromEnv !== undefined && fromEnv.length > 0) {
-    list.push({ label: 'env.COCOS_ENGINE_PATH', path: resolve(fromEnv), source: 'config' })
-  }
-  const fromProject = projectEngineCandidate(projectPath)
-  if (fromProject !== undefined) list.push(fromProject)
-  if (configLocalEnginePath !== undefined) {
-    list.push({
-      label: 'cli.config.local.enginePath',
-      path: configLocalEnginePath,
-      source: 'cli-config-local',
-    })
-  }
-  if (cliRoot !== null) {
-    list.push({ label: 'cli.packages.engine', path: join(cliRoot, 'packages', 'engine'), source: 'cli-packages' })
-    // The CLI checkout's parent is the workspace it was cloned into, so its
-    // `engine-src` sibling is derivable — no drive letter required.
-    list.push({
-      label: 'common-location:cli-parent',
-      path: join(cliRoot, '..', 'engine-src'),
-      source: 'common-locations',
-    })
-  }
-  // Last resort, and still not a literal: a workspace named by the operator.
-  const workspace = process.env.COCOS_DEV_WORKSPACE
-  if (workspace !== undefined && workspace.length > 0) {
-    list.push({
-      label: 'env.COCOS_DEV_WORKSPACE:engine-src',
-      path: join(resolve(workspace), 'engine-src'),
-      source: 'common-locations',
-    })
-  }
+/** Options for {@link resolveEngine}. */
+export interface EngineProbeOptions {
+  /** Explicit engine root from the plugin config. */
+  enginePath?: string
+  /** Resolved CLI checkout root, or null. */
+  cliRoot?: string | null
+  /** `enginePath` read from the CLI's own `config.local.json`. */
+  configLocalEnginePath?: string
+  /** Project whose settings may name an engine. */
+  projectPath?: string
+  /** Cancellation from the tool runtime. */
+  signal?: AbortSignal
+  /**
+   * Install root to probe instead of the preferred one.
+   *
+   * The resolver passes the enumerated root on a retry, after the preferred
+   * location and every other candidate came up empty. Omitted, the probe uses
+   * {@link installRootPath}, which never enumerates drives.
+   */
+  installRoot?: string
+}
 
-  const seen = new Set<string>()
-  return list.filter((entry) => {
-    const key = process.platform === 'win32' ? entry.path.toLowerCase() : entry.path
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+/** One accepted engine location. */
+export interface EngineLocation {
+  /** Absolute engine root. */
+  path: string
+  /** Which probe step produced it. */
+  source: EngineSource
+  /** Which stage produced it. */
+  phase: ProbePhase
+  /** `package.json` version read at resolution time. */
+  version?: string
+}
+
+/** Result of the engine probe. */
+export interface EngineProbeOutcome {
+  /** The resolution; `path` is null when nothing was found. */
+  resolution: EngineResolution
+  /** Where it was found, or null. */
+  location: EngineLocation | null
+  /** Notes the caller should surface but that are not failures. */
+  warnings: string[]
+}
+
+/**
+ * The profile-local override's `enginePath`, as a candidate.
+ *
+ * The same shadow rule the CLI probe applies: the file counts only while the
+ * patch row still matches what was recorded when it was written. Read failures
+ * degrade to "no candidate" so an optional file can never stop the chain.
+ */
+function localOverrideCandidate(warnings: string[]): EngineCandidate | null {
+  let row
+  try {
+    row = readPatchRowPaths()
+  } catch {
+    return null
+  }
+  const read = readLocalOverrides(row)
+  if (read.reason !== undefined) warnings.push(read.reason)
+  if (read.status !== 'usable' || read.values === undefined) return null
+  const value = read.values.enginePath
+  if (value === null || value.length === 0) return null
+  return {
+    label: 'local-override:enginePath',
+    path: resolve(value),
+    source: 'local-override',
+    phase: 'local-override',
+  }
+}
+
+/** Turn a verdict into an {@link Attempt}. */
+function toAttempt(label: string, candidate: string, verdict: EngineVerdict, phase: ProbePhase): Attempt {
+  return {
+    label,
+    candidate,
+    ok: verdict.ok,
+    ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+    phase,
+  }
+}
+
+/** The resolution object for "nothing found yet". */
+function emptyResolution(attempts: Attempt[]): EngineResolution {
+  return { path: null, version: null, revision: null, sdk: null, source: null, attempts, problems: [] }
+}
+
+/** Finish a resolution for an accepted root, reading its SDK record. */
+function acceptResolution(hit: {
+  path: string
+  source: EngineSource
+  version: string
+  attempts: Attempt[]
+}): EngineResolution {
+  const problems: string[] = []
+  const { sdk, problem } = readEngineSdk(hit.path)
+  if (problem !== undefined) problems.push(problem)
+  if (sdk !== null && sdk.engineVersion !== undefined && sdk.engineVersion !== hit.version) {
+    problems.push(
+      `engine-sdk.json records version ${sdk.engineVersion} but package.json says ${hit.version}; re-run pack:engine-sdk.`,
+    )
+  }
+  return {
+    path: hit.path,
+    version: hit.version,
+    revision: sdk?.revision ?? null,
+    sdk,
+    source: hit.source,
+    attempts: hit.attempts,
+    problems,
+  }
 }
 
 /**
  * Resolve the Engine SDK root.
  *
- * A candidate is accepted when it is a directory with a readable
- * `package.json` whose `version` is a string — the same minimum the CLI
- * requires. Compilation state is *not* part of acceptance: an uncompiled engine
- * is still the engine the user chose, and the caller reports the missing
- * artefacts as a repair task rather than silently switching to another tree.
+ * Never throws: a missing engine is a result with `path: null` and a full list of
+ * attempts, which is what the doctor tool reports.
  */
-export function resolveEngine(
-  enginePath: string | undefined,
-  cliRoot: string | null,
-  configLocalEnginePath: string | undefined,
-  projectPath: string | undefined,
-): EngineResolution {
+export function resolveEngine(options: EngineProbeOptions = {}): EngineProbeOutcome {
   const attempts: Attempt[] = []
-  const empty: EngineResolution = {
-    path: null,
-    version: null,
-    revision: null,
-    sdk: null,
-    source: null,
-    attempts,
-    problems: [],
+  const warnings: string[] = []
+  const cliRoot = options.cliRoot ?? null
+  const direct: EngineCandidate[] = []
+
+  // ── 1-2. Explicit overrides and the project's own pointer ────────────────
+  if (options.enginePath !== undefined && options.enginePath.length > 0) {
+    direct.push({ label: 'config.enginePath', path: resolve(options.enginePath), source: 'config', phase: 'override' })
+  }
+  // An exported override is an explicit operator decision, so it outranks every
+  // path we would otherwise derive.
+  const fromEnv = process.env.COCOS_ENGINE_PATH
+  if (fromEnv !== undefined && fromEnv.length > 0) {
+    direct.push({ label: 'env.COCOS_ENGINE_PATH', path: resolve(fromEnv), source: 'config', phase: 'override' })
+  }
+  // ── 1.5. The profile-local override ──────────────────────────────────────
+  // The operator's own answer, delivered through the file `cocos_configure_env`
+  // rewrites. Ahead of `project` for the same reason the config and env vars are:
+  // it is a statement about this machine, not a hint the project supplied.
+  const localCandidate = localOverrideCandidate(warnings)
+  if (localCandidate !== null) direct.push(localCandidate)
+
+  const fromProject = projectEngineCandidate(options.projectPath)
+  if (fromProject !== undefined) {
+    direct.push({ label: fromProject.label, path: fromProject.path, source: 'project-settings', phase: 'project' })
   }
 
-  for (const entry of engineCandidates(enginePath, cliRoot, configLocalEnginePath, projectPath)) {
-    if (!isDirectory(entry.path)) {
-      attempts.push({ label: entry.label, candidate: entry.path, ok: false, reason: 'directory not found' })
-      continue
-    }
-    const pkgPath = join(entry.path, 'package.json')
-    if (!isFile(pkgPath)) {
-      attempts.push({ label: entry.label, candidate: entry.path, ok: false, reason: 'package.json not found' })
-      continue
-    }
-    const pkg = readJsonFile(pkgPath)
-    const version = stringAt(pkg.value, 'version')
-    if (version === undefined) {
-      attempts.push({ label: entry.label, candidate: entry.path, ok: false, reason: 'package.json has no version' })
-      continue
-    }
+  // ── 3. The fixed install root ────────────────────────────────────────────
+  // `installRootPath()` never enumerates drives, so this costs one `stat` on a
+  // path that is simply absent on a machine installed elsewhere.
+  const fixedRoot = options.installRoot ?? installRootPath()
+  direct.push({
+    label: `fixed-root:${FIXED_ENGINE_DIR}`,
+    path: join(fixedRoot, FIXED_ENGINE_DIR),
+    source: 'fixed-root',
+    phase: 'fixed-root',
+  })
 
-    attempts.push({ label: entry.label, candidate: entry.path, ok: true })
-    const problems: string[] = []
-    const { sdk, problem } = readEngineSdk(entry.path)
-    if (problem !== undefined) problems.push(problem)
-    if (sdk !== null && sdk.engineVersion !== undefined && sdk.engineVersion !== version) {
-      problems.push(
-        `engine-sdk.json records version ${sdk.engineVersion} but package.json says ${version}; re-run pack:engine-sdk.`,
-      )
-    }
+  // ── 4. Candidates derived from the CLI checkout ──────────────────────────
+  // These are recorded even when there is no CLI: a skipped attempt that names
+  // the dependency is the whole explanation the user needs, and dropping them
+  // made the engine attempt list look empty for no visible reason.
+  if (options.configLocalEnginePath !== undefined) {
+    direct.push({
+      label: 'cli.config.local.enginePath',
+      path: options.configLocalEnginePath,
+      source: 'cli-config-local',
+      phase: 'cli-derived',
+    })
+  } else {
+    attempts.push({
+      label: 'cli.config.local.enginePath',
+      candidate: cliRoot === null
+        ? '<cli>/config.local.json#enginePath'
+        : join(cliRoot, 'config.local.json') + '#enginePath',
+      ok: false,
+      reason: cliRoot === null
+        ? 'skipped: no cocos-cli checkout was resolved'
+        : 'skipped: config.local.json names no enginePath',
+      phase: 'cli-derived',
+      skipped: true,
+    })
+  }
+  if (cliRoot !== null) {
+    direct.push({
+      label: 'cli.packages.engine',
+      path: join(cliRoot, 'packages', 'engine'),
+      source: 'cli-packages',
+      phase: 'cli-derived',
+    })
+  } else {
+    attempts.push({
+      label: 'cli.packages.engine',
+      candidate: '<cli>/packages/engine',
+      ok: false,
+      reason: 'skipped: no cocos-cli checkout was resolved',
+      phase: 'cli-derived',
+      skipped: true,
+    })
+  }
 
-    return {
-      path: entry.path,
-      version,
-      revision: sdk?.revision ?? null,
-      sdk,
-      source: entry.source,
-      attempts,
-      problems,
+  for (const entry of direct) {
+    const verdict = acceptEngineRoot(entry.path)
+    attempts.push(toAttempt(entry.label, entry.path, verdict, entry.phase))
+    if (verdict.ok && verdict.version !== undefined) {
+      return {
+        resolution: acceptResolution({
+          path: entry.path,
+          source: entry.source,
+          version: verdict.version,
+          attempts,
+        }),
+        location: { path: entry.path, source: entry.source, phase: entry.phase, version: verdict.version },
+        warnings,
+      }
     }
   }
 
-  return empty
+  return { resolution: emptyResolution(attempts), location: null, warnings }
 }
 
 /**

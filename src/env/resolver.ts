@@ -6,10 +6,10 @@
  * they are enforced:
  *
  * 1. **One probe order, shared with the CLI** — config → project settings →
- *    `config.local.json` → `packages/engine` → common locations. The order
- *    lives in the individual probe modules; this module composes them so the
- *    CLI's engine pointer is read *after* the CLI is found, and the project
- *    pointer is read before it.
+ *    the fixed install root → `config.local.json` → `packages/engine` →
+ *    conventions. The order lives in the individual probe modules; this module
+ *    composes them so the CLI's engine pointer is read *after* the CLI is found,
+ *    and the project pointer is read before it.
  * 2. **No silent Node fallback** — the Node probe refuses to hand back a binary
  *    whose ABI differs from the DSH-bundled one without saying so. The
  *    resolution carries `abiMatch` so callers (and the doctor tool) can treat a
@@ -18,6 +18,13 @@
  *    process (~120 ms) and reads a dozen files, which is wasteful on every tool
  *    call but must not go stale when the user installs an engine mid-session.
  *    `resolveEnvironment({ refresh: true })` bypasses the cache.
+ *
+ * There is no remembered location and no upward search any more: this layer used
+ * to walk a set of roots and pin whatever it hit in a profile-level file, which
+ * spent a hundred directory probes to choose a location nobody had asked for.
+ * What replaced it is the fixed install root (see `install-root.ts`): one path,
+ * named in the repair instructions, that an agent can create without first
+ * reading anything.
  *
  * @module dsh-cocos-workbench/env/resolver
  */
@@ -33,6 +40,7 @@ import {
   resolveEngine,
 } from './engine.js'
 import { suggestFixes } from './fixes.js'
+import { describeInstallRoot, resolveInstallRoot } from './install-root.js'
 import { resolveNode } from './node.js'
 import { resolveToolchain } from './toolchain.js'
 import type {
@@ -83,12 +91,15 @@ function cacheKey(options: ResolveEnvironmentOptions): string {
     options.cliPath ?? null,
     options.enginePath ?? null,
     options.nodePath ?? null,
+    options.pluginRoot ?? null,
     // Every variable the probes consult, so exporting one of them invalidates
     // the cache instead of being served a stale snapshot.
     process.env.DSH_NODE_EXECUTABLE ?? null,
     process.env.DSH_INSTALL_DIR ?? null,
     process.env.DSH_RUNTIME_DIR ?? null,
     process.env.DSH_INSTALL_ROOT ?? null,
+    // Read by the fixed-install-root probe, which looks under <DSH-Data>/cocos.
+    process.env.DSH_DATA_ROOT ?? null,
     process.env.COCOS_DSH_PREFIX ?? null,
     process.env.COCOS_CLI_HOME ?? null,
     process.env.COCOS_CLI_PATH ?? null,
@@ -174,20 +185,94 @@ export async function resolveEnvironment(
   }
 
   // ── CLI ─────────────────────────────────────────────────────────────────
-  const cliOutcome = resolveCli(options.cliPath, pluginRoot)
+  // The fixed-root stage inside these probes uses `installRootPath()`, which never
+  // enumerates drives: on a machine installed elsewhere it costs one `stat` on a
+  // path that is simply absent.
+  const probeCli = (installRoot: string | undefined): ReturnType<typeof resolveCli> =>
+    resolveCli(options.cliPath, pluginRoot, {
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(installRoot === undefined ? {} : { installRoot }),
+    })
+  const probeEngine = (
+    cliRoot: string | null,
+    configLocalEnginePath: string | undefined,
+    installRoot: string | undefined,
+  ): ReturnType<typeof resolveEngine> =>
+    resolveEngine({
+      ...(options.enginePath === undefined ? {} : { enginePath: options.enginePath }),
+      cliRoot,
+      ...(configLocalEnginePath === undefined ? {} : { configLocalEnginePath }),
+      ...(options.projectPath === undefined ? {} : { projectPath: options.projectPath }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(installRoot === undefined ? {} : { installRoot }),
+    })
+
+  let cliOutcome = probeCli(undefined)
+  let engineOutcome = probeEngine(
+    cliOutcome.resolution?.root ?? null,
+    cliOutcome.resolution?.configLocal.enginePath,
+    undefined,
+  )
+  let installRoot = describeInstallRoot()
+
+  // ── Last resort: a fixed install root on another drive ──────────────────
+  // Enumerating drives is the most expensive step of the whole probe, so it only
+  // runs here: the CLI *and* the engine both came up empty, which means the
+  // answer is the last thing left that could help. The result is memoized per
+  // process, so a second resolution pays nothing.
+  if (cliOutcome.resolution === null && engineOutcome.resolution.path === null) {
+    const preferred = installRoot
+    const enumerated = resolveInstallRoot()
+    // Report what actually happened: `enumerated` is the only thing that tells a
+    // reader whether drives were consulted, and that is true even when the search
+    // came back empty and the path did not move.
+    installRoot = enumerated
+    if (enumerated.exists && enumerated.path !== preferred.path) {
+      const retriedCli = probeCli(enumerated.path)
+      const retriedEngine = probeEngine(
+        retriedCli.resolution?.root ?? null,
+        retriedCli.resolution?.configLocal.enginePath,
+        enumerated.path,
+      )
+      // Keep the story readable: the first pass already recorded the preferred
+      // fixed root, and the retry records the one that actually exists, so the
+      // retried rows replace the preferred-root row instead of doubling the list.
+      cliOutcome = {
+        ...retriedCli,
+        attempts: [
+          ...cliOutcome.attempts.filter((attempt) => attempt.phase !== 'fixed-root'),
+          ...retriedCli.attempts,
+        ],
+        // Both passes read the same local override, so merge instead of letting
+        // the retry replace the first pass's notes.
+        warnings: [...new Set([...cliOutcome.warnings, ...retriedCli.warnings])],
+      }
+      engineOutcome = {
+        ...retriedEngine,
+        warnings: [...new Set([...engineOutcome.warnings, ...retriedEngine.warnings])],
+        resolution: {
+          ...retriedEngine.resolution,
+          attempts: [
+            ...engineOutcome.resolution.attempts.filter((attempt) => attempt.phase !== 'fixed-root'),
+            ...retriedEngine.resolution.attempts,
+          ],
+        },
+      }
+      warnings.push(
+        `The fixed install root was not at ${preferred.path}; it was found at ${enumerated.path}.`,
+      )
+    }
+  }
+
+  for (const note of cliOutcome.warnings) warnings.push(note)
+  for (const note of engineOutcome.warnings) warnings.push(note)
+
   const cli = cliOutcome.resolution
   if (cli === null && cliOutcome.error !== null) errors.push(cliOutcome.error)
   if (cli !== null && cli.configLocal.parseError !== undefined) {
     warnings.push(`<cli>/config.local.json could not be parsed: ${cli.configLocal.parseError}`)
   }
-
-  // ── Engine ──────────────────────────────────────────────────────────────
-  const engine = resolveEngine(
-    options.enginePath,
-    cli?.root ?? null,
-    cli?.configLocal.enginePath,
-    options.projectPath,
-  )
+  const engine = engineOutcome.resolution
 
   // ── Compatibility policy + required files ───────────────────────────────
   const compatibility = readCompatibilityPolicy(cli?.root ?? null)
@@ -195,20 +280,34 @@ export async function resolveEnvironment(
   const filesPass = requiredFilesPass(requiredChecks)
 
   if (engine.path === null) {
-    // With no CLI checkout there is nothing to probe: config.local.json,
-    // packages/engine and `<cli>/../engine-src` all hang off it, so the attempt
-    // list is legitimately empty. Saying "probed: " and nothing else reads like
-    // a bug, so name the dependency instead.
+    // Name what was probed, and what could not be probed at all: with no CLI
+    // checkout, config.local.json and packages/engine hang off it, so those
+    // attempts are skipped rather than rejected. Saying "probed: " and nothing
+    // else reads like a bug, so name the dependency.
     const probed = engine.attempts
+      .filter((attempt) => attempt.skipped !== true)
       .map((attempt) => `${attempt.candidate} (${attempt.reason ?? 'ok'})`)
       .join(' | ')
+    const skipped = engine.attempts
+      .filter((attempt) => attempt.skipped === true)
+      .map((attempt) => attempt.label)
+    // Two of the engine candidates are computed from the CLI checkout. When that
+    // checkout is missing they cannot be probed at all, so saying only
+    // "probed: <nothing>" would read like a bug: name the dependency and the
+    // first thing to fix.
+    const cliDependency = cli === null
+      ? ` The cocos-cli checkout was not found either, so ${skipped.length === 0 ? 'its candidates' : `${skipped.length} candidate(s) (${skipped.join(', ')})`} could not be probed at all. Resolve cliPath first.`
+      : ''
     errors.push(
       'No Engine SDK was found. Cocos build and preview need a compiled engine; '
       + (probed === ''
-        ? 'nothing could be probed because every engine candidate depends on the cocos-cli checkout '
-          + '(config.local.json, packages/engine, <cli>/../engine-src), the project settings or an '
-          + 'explicit enginePath, and none of those supplied one. Resolve cliPath first.'
-        : `probed: ${probed}`),
+        ? 'nothing engine-shaped could be probed'
+        : `probed: ${probed}`)
+      + '.'
+      + cliDependency
+      + (cliDependency === '' && skipped.length > 0
+        ? ` Not probed at all: ${skipped.join(', ')}.`
+        : ''),
     )
   } else {
     const missing = requiredChecks.filter((check) => !check.present)
@@ -258,10 +357,12 @@ export async function resolveEnvironment(
     nodeError: nodeOutcome.error,
     cli,
     cliError: cliOutcome.error,
+    cliAttempts: cliOutcome.attempts,
     engine,
     compatibility,
     requiredFiles: requiredChecks,
     requiredFilesPass: filesPass,
+    installRoot,
     toolchain,
     warnings,
     errors,

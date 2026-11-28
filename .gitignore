@@ -4,3 +4,5 @@ lib/
 .qa-artifacts/
 *.tsbuildinfo
 *.tgz
+.dsh-backup/
+.agent-teams/
