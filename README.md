@@ -1,5 +1,7 @@
 # dsh-cocos-workbench
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 > 项目名 `dsh-cocos-workbench`。npm 包名、插件 `name` 导出、profile patch 的 `name` 字段、
 > HTTP 路由前缀 `/plugins/dsh-cocos-workbench` 全部与项目名一致（v0.0.1 起）。
 > 历史文档中出现过的 `dsh-cocos4` 是本项目改名前的旧标识，已全部替换。
@@ -2202,4 +2204,4 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 
 ## License
 
-MIT
+Released under the [MIT License](LICENSE) © 2026 Luo (WantToSnuggle)
