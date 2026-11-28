@@ -366,6 +366,77 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * The outermost error boundary this plugin owns.
+     *
+     * The host already wraps every slot body in a boundary, but that one renders
+     * a bare empty `<div data-slot-error>` for anything it does not recognise —
+     * which is precisely how a render-time TypeError presented itself: the tab's
+     * title chip stayed, the body went blank, and nothing on screen said why. A
+     * failure below this point must therefore be caught *here* first, where it
+     * can still be described, retried, and kept inside a pane that looks like the
+     * workbench instead of vanishing.
+     *
+     * A class, not a hook: React only exposes boundary behaviour through
+     * `getDerivedStateFromError` / `componentDidCatch`. `React.Component` is
+     * taken off the namespace because this bundle destructures only the three
+     * hooks it uses.
+     */
+    class WorkbenchBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failure: null }
+        this.retry = this.retry.bind(this)
+      }
+
+      static getDerivedStateFromError(failure) {
+        return {
+          failure: failure === null || failure === undefined
+            ? new Error('unknown render failure')
+            : failure,
+        }
+      }
+
+      componentDidCatch(failure, info) {
+        // Nothing useful to report upward: the host's own boundary would blank
+        // the pane, so the console is where a maintainer looks. Never rethrow.
+        console.error(
+          '[dsh-cocos-workbench] workbench render failed:',
+          failure,
+          info && info.componentStack ? info.componentStack : '',
+        )
+      }
+
+      retry() {
+        this.setState({ failure: null })
+      }
+
+      render() {
+        const failure = this.state.failure
+        if (failure === null || failure === undefined) return this.props.children
+        return h('div', { className: 'cw-root', 'data-render-failed': 'true' },
+          h('div', { className: 'cw-body' },
+            h('div', { className: 'cw-empty' }, '工作台渲染出错了，这一块没能画出来。'),
+            h(ErrorBar, {
+              error: apiError(
+                'render.failed',
+                failure && failure.message ? failure.message : String(failure),
+                '可以点「重试」重新渲染；如果一直失败，把这条错误告诉插件的维护者。',
+                0,
+              ),
+            }),
+            h('div', { className: 'cw-row', style: { marginBottom: '0' } },
+              h('button', {
+                className: 'cw-btn cw-btn-primary',
+                type: 'button',
+                onClick: this.retry,
+              }, '重试'),
+            ),
+          ),
+        )
+      }
+    }
+
     /** The Cocos glyph: a cube, drawn in one path plus a seam. */
     function PanelIcon(props) {
       const size = props && typeof props.size === 'number' && props.size > 0 ? props.size : 16
@@ -1034,6 +1105,24 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * One half's version/path text, tolerating a half that is absent altogether.
+     *
+     * `/state` projects `engine` and `cli` as objects, so `state.engine.version`
+     * is normally safe. It is not *always* safe: a projection that omits a half,
+     * or a resolver that could not even name one, leaves it undefined — and a
+     * render-time TypeError blanks the whole tab through the host's slot error
+     * boundary instead of showing the empty state. Every read of a half goes
+     * through here so a missing half degrades to 「未知」/「—」 and the install
+     * guide still renders. `preferred` is the settings echo, which the 参数 tab
+     * shows in place of the live probe whenever it carries a value.
+     */
+    function halfField(preferred, half, field, placeholder) {
+      if (preferred && preferred[field]) return preferred[field]
+      if (half && half[field]) return half[field]
+      return placeholder
+    }
+
+    /**
      * The prompt the button hands to the agent.
      *
      * It has to stand on its own: the agent reads this text and nothing else.
@@ -1238,6 +1327,12 @@ window.__ModuleLoader__.load({
     // store subscription down and rebuild it on every keystroke.
     function selectPhase(input) { return input && typeof input.phase === 'string' ? input.phase : 'plain' }
     function selectDraft(input) { return input && typeof input.draft === 'string' ? input.draft : '' }
+    // `SnapshotSelectorHook<T> = <S>(sel: (s: T) => S, eq?) => S` — the selector is
+    // mandatory. Calling the hook without one throws `selector is not a function`
+    // from useSyncExternalStoreWithSelector, so the identity selector is declared
+    // here rather than built per render (a fresh closure would tear the
+    // subscription down; `Object.is` on the snapshot itself is what we want).
+    function selectConversation(snapshot) { return snapshot }
 
     /**
      * "Let an agent install it": the button, its state machine and the prompt.
@@ -1256,7 +1351,7 @@ window.__ModuleLoader__.load({
       // the mounted slot, so the hook order cannot change between renders.
       const phase = typeof readInput === 'function' ? readInput(selectPhase) : 'plain'
       const draft = typeof readInput === 'function' ? readInput(selectDraft) : ''
-      const conversation = typeof readConversation === 'function' ? readConversation() : null
+      const conversation = typeof readConversation === 'function' ? readConversation(selectConversation) : null
 
       const [status, setStatus] = useState('idle') // idle | loading | ready | copied | error
       const [message, setMessage] = useState(null)
@@ -1371,6 +1466,20 @@ window.__ModuleLoader__.load({
 
     function NoProject(props) {
       const state = props.state
+      // Computed once and reused: the guide sentence, the legend and whether the
+      // install offer appears all key off the same answer, and reading it three
+      // times risks the three disagreeing.
+      const missing = missingHalves(state)
+      const root = installRootOf(state)
+      const environmentHint = missing.length === 0
+        // Both halves resolved: the original sentence, unchanged.
+        ? '引擎和 CLI 已经探测到了（见下方只读信息），项目还差一步：'
+        // Nothing detected at all: this is the deleted/never-installed
+        // environment. Saying "already detected" here would be a lie, and the
+        // install root is the one fact the user needs to act on.
+        : missing.length === 2
+          ? '未检测到 Cocos 环境：Engine SDK 和 cocos-cli 都没有探测到，安装根是 ' + root.path + '。让 agent 装好之后，项目还差一步：'
+          : '未检测到 ' + halfName(missing[0]) + '，安装根是 ' + root.path + '。让 agent 装好之后，项目还差一步：'
       return h('div', null,
         h('div', { className: 'cw-empty', style: { paddingBottom: '4px' } },
           '这个 DSH profile 还没有选定 Cocos 项目，所以工作台没有东西可显示。'),
@@ -1379,8 +1488,7 @@ window.__ModuleLoader__.load({
         props.picker === undefined
           ? null
           : h('div', { style: { margin: '0 0 14px' } }, h(ProjectPicker, props.picker)),
-        h('div', { className: 'cw-hint', style: { marginBottom: '12px' } },
-          '引擎和 CLI 已经探测到了（见下方只读信息），项目还差一步：'),
+        h('div', { className: 'cw-hint', style: { marginBottom: '12px' } }, environmentHint),
         h('ol', { className: 'cw-hint', style: { margin: '0 0 12px 18px', lineHeight: '1.9' } },
           h('li', null, '让模型调用 ',
             h('code', null, 'cocos_create'),
@@ -1397,20 +1505,25 @@ window.__ModuleLoader__.load({
             ' 参数调用各个工具。'),
         ),
         h('fieldset', { className: 'cw-fieldset' },
-          h('legend', { className: 'cw-legend' }, '已探测到的环境'),
+          // "已探测到的环境" is only true once something was detected; with a
+          // half missing this block also carries the "not found" rows.
+          h('legend', { className: 'cw-legend' },
+            missing.length === 0 ? '已探测到的环境' : '环境探测结果'),
           h('div', { className: 'cw-kv' },
             h('span', { className: 'cw-kv-k' }, '引擎'),
             h('span', { className: 'cw-kv-v' },
-              (state.engine.version || '未知') + ' · ' + (state.engine.path || '—')),
+              halfField(null, state.engine, 'version', '未知') + ' · '
+              + halfField(null, state.engine, 'path', '—')),
             h('span', { className: 'cw-kv-k' }, 'CLI'),
             h('span', { className: 'cw-kv-v' },
-              (state.cli.version || '未知') + ' · ' + (state.cli.path || '—')),
+              halfField(null, state.cli, 'version', '未知') + ' · '
+              + halfField(null, state.cli, 'path', '—')),
             h('span', { className: 'cw-kv-k' }, '默认平台'),
             h('span', { className: 'cw-kv-v' }, state.platform),
           ),
           // The install guide appears only while a half is missing: with both
           // resolved there is nothing to install and the offer would be noise.
-          missingHalves(state).length === 0
+          missing.length === 0
             ? null
             : h(InstallPrompt, {
               state: state,
@@ -1628,17 +1741,20 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cw-kv-v' }, state.project === null ? '未选择' : state.project),
             h('span', { className: 'cw-kv-k' }, '引擎'),
             h('span', { className: 'cw-kv-v' },
-              (readOnly !== null && readOnly.engine.version ? readOnly.engine.version : (state.engine.version || '未知'))
-              + ' · '
-              + (readOnly !== null && readOnly.engine.path ? readOnly.engine.path : (state.engine.path || '—'))),
+              halfField(readOnly && readOnly.engine, state.engine, 'version', '未知') + ' · '
+              + halfField(readOnly && readOnly.engine, state.engine, 'path', '—')),
             h('span', { className: 'cw-kv-k' }, 'CLI'),
             h('span', { className: 'cw-kv-v' },
-              (readOnly !== null && readOnly.cli.version ? readOnly.cli.version : (state.cli.version || '未知'))
-              + ' · '
-              + (readOnly !== null && readOnly.cli.path ? readOnly.cli.path : (state.cli.path || '—'))),
+              halfField(readOnly && readOnly.cli, state.cli, 'version', '未知') + ' · '
+              + halfField(readOnly && readOnly.cli, state.cli, 'path', '—')),
             h('span', { className: 'cw-kv-k' }, 'Node'),
             h('span', { className: 'cw-kv-v' },
-              readOnly === null ? '—' : readOnly.node.version + '（ABI ' + readOnly.node.abi + '）'),
+              // The settings echo's own Node report. Guarded for absence rather
+              // than truthiness: `abi: 0` is a real value the resolver emits when
+              // the binary could not be executed, and it must still read as 0.
+              readOnly === null || !readOnly.node
+                ? '—'
+                : readOnly.node.version + '（ABI ' + readOnly.node.abi + '）'),
             h('span', { className: 'cw-kv-k' }, '上次构建'),
             h('span', { className: 'cw-kv-v' },
               lastBuild === null
@@ -1818,6 +1934,17 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * The component the host actually mounts: the page inside our own boundary.
+     *
+     * Registered instead of `WorkbenchPage` so that a throw anywhere in the page
+     * subtree — including inside a child that only mounts when the environment is
+     * missing — is caught before the host's slot boundary can blank the pane.
+     */
+    function WorkbenchTab(props) {
+      return h(WorkbenchBoundary, null, h(WorkbenchPage, props))
+    }
+
     /** Register the right-sidebar tab and its body. The entry lives only in the
      * right sidebar (tab list + guide card); there is no conversation title-bar
      * button by design. */
@@ -1862,7 +1989,7 @@ window.__ModuleLoader__.load({
           key: TAB_ID,
           locale: NS,
           inject: (sessionId) => ({ sid: sessionId, t }),
-        }, WorkbenchPage)), 'dsh-cocos-workbench: tab body')
+        }, WorkbenchTab)), 'dsh-cocos-workbench: tab body')
       } catch (error) {
         console.error('[dsh-cocos-workbench] workbench tab body failed to register:', error)
       }

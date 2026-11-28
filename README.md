@@ -540,6 +540,7 @@ dsh-cocos-workbench/
     ├── verify-preview.mjs # 验证 7：真实伺服（MIME / Range / 301 / 穿越防护 / 根归一化 / 端口 / 卸载）
     ├── verify-acceptance.mjs # 验证 8：设计文档 §10 的七条端到端验收（真建项目 / 真构建 / 真预览 / 真 CDP / 残留进程）
     ├── verify-workbench.mjs  # 验证 9：工作台路由基座（信封 / loopback / 405 / statusFor 全量表 / 只注册一次）
+    ├── verify-blank-panel.mjs # 验证 9b：环境被删时的空白面板回归（严格 selector stub + 真实 client.js + G 组负控）
     ├── verify-wb-settings.mjs # 验证 10：参数页宿主侧（备份 / 原子写 / 回滚 / 分辨率校验 / 深合并）
     ├── verify-wb-assets.mjs  # 验证 11：资源页（树结构 / uuid / 逃逸防护 / 大小上限）
     ├── verify-wb-run.mjs     # 验证 12：运行页编排（构建 → 预览 → 日志窗口 → 停止）
@@ -579,7 +580,7 @@ DSH 启动时会因为找不到入口模块而加载失败。
 | `DSH_WEB_LOG` | DSH Web 日志（取 GUI token） | `verify-client-ui` |
 
 ```bash
-npm run verify        # build + 上面七条 + verify:workbench + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
+npm run verify        # build + 上面七条 + verify:workbench + verify:blank-panel + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
 # 同一台机器上若有 GUI 宿主常驻的 Cocos daemon，务必用隔离项目跑 verify:all，避免机器级进程过滤假红：
 RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # 上面十条里的前七条 + verify:daemon + verify:build + verify:preview + verify:reclaim（真拉 MCP server、真构建、真伺服、真杀进程）
 npm run verify:load   # 只跑 Cordis 上下文级验证
@@ -589,6 +590,7 @@ npm run verify:doctor # 只跑 cocos_doctor 场景验证
 npm run verify:create # 只跑 cocos_create 验证（真建项目 + 真构建，约 1 分钟）
 npm run verify:dsh    # 只跑真实 DSH boot 验证
 npm run verify:workbench # 只跑工作台路由基座验证（信封 / loopback / 405 / 状态码全量表）
+npm run verify:blank-panel # 只跑「环境被删 → 面板空白」回归（严格 selector stub + 真实 client.js + G 组负控）
 npm run verify:project-picker # 只跑项目选择器验证（扫描 / 错误码 / HTTP / 客户端静态；真机 GUI 需额外参数）
 npm run verify:wb-settings # 只跑参数页宿主侧验证（备份 / 原子写 / 回滚 / 分辨率校验）
 npm run verify:wb-assets # 只跑资源页验证（树 / uuid / 逃逸防护）
@@ -599,7 +601,7 @@ npm run verify:preview # 只跑 cocos_preview 验证（真起服务器，几秒�
 npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（真建项目、真构建、真预览、真 CDP，约 5.5 分钟）
 ```
 
-> **`verify` 与 `verify:all` 的分工**：`verify` 是「改完代码要跑的」——含五条工作台脚本
+> **`verify` 与 `verify:all` 的分工**：`verify` 是「改完代码要跑的」——含六条工作台脚本
 > （快，几秒到几十秒），不含真拉引擎的那几条。`verify:all` 是「发布前要跑的」——含 daemon /
 > build / preview / reclaim 四条重活，但**故意不含**工作台五条（它们已经在 `verify` 里跑过）。
 > 两者都天然串行。
@@ -652,6 +654,7 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
 | `verify-reclaim.mjs` | 15 | 约 1 分钟 | **真起引擎再真杀掉**：`/cocos off` 不杀、`off --stop` 杀掉、下次调用重新拉起 |
 | `verify-workbench.mjs` | 93 | 秒 | 路由基座：统一信封、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
+| `verify-blank-panel.mjs` | 36 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 11 条钉住「环境被删时渲染空状态 + 安装引导」，B 组 7 条钉住健康态文案逐字不变且安装按钮**不存在**，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 5 条钉住只缺一半时按钮文案指向那一半，F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证） |
 | `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
 | `verify-wb-settings.mjs` | 82 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
 | `verify-wb-assets.mjs` | 83 | 秒 | 资源页：树结构、uuid、路径逃逸防护、大小上限 |
@@ -662,17 +665,17 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
 | **`verify:all` 合计** | **627** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
-| **`verify` 合计** | **795** | 约 2-3 分钟 | `verify` 链（七条基础 + 五条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim |
+| **`verify` 合计** | **831** | 约 2-3 分钟 | `verify` 链（七条基础 + 六条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-blank-panel.mjs` 的 36 条后由 795 变为 831 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 627 + 69 + 486 + 233 = **约 1415 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收、工作台与实时预览）= 627 + 69 + 522 + 233 = **约 1451 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
 > 注意 `verify:all` 与 `verify` 有 7 条重叠（load / prompt / gating / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1415 是「`verify:all` 十条 + 验收 + 五条工作台」的去重总和。
-> 五条工作台脚本合计 93 + 145 + 82 + 83 + 83 = **486**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
+> 所以「全部跑一遍」不等于两个合计相加；上面 1451 是「`verify:all` 十条 + 验收 + 六条工作台」的去重总和。
+> 六条工作台脚本合计 93 + 36 + 145 + 82 + 83 + 83 = **522**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
 > （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1415 + 44 = 1459）。
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1451 + 44 = 1495）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -965,6 +968,46 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
 | `/cocos off --stop` | 全部隐藏 + 杀引擎进程 | **仍在**（有会话时） | 能，但下次操作要重新冷启动 |
 | `/cocos on`（或 `/cocos reset`） | 恢复 | 仍在 | 能 |
 
+### 环境被删掉之后，面板应该长什么样（以及为什么曾经变成一整片空白）
+
+`/state` 在环境不存在时**仍然返回 200**，只是 `engine` / `cli` 两个对象里的 `path` 与 `version`
+都是 `null`、`installRoot.exists` 是 `false`（实测载荷 447 字节，11 个键齐全）。所以「环境没装」
+不是错误状态，面板必须照常渲染，只是把能做的事换成「告诉你去装」。
+
+| 场景 | 面板显示 |
+| --- | --- |
+| 引擎和 CLI 都在 | 「已探测到的环境」fieldset + 两行真实的版本与路径；**没有**安装按钮 |
+| 只缺 CLI | 同上，但 CLI 那行是 `未知 · —`，legend 改成「环境探测结果」，并给出「让 agent 补装 cocos-cli」 |
+| 只缺引擎 | 同上，按钮是「让 agent 补装 Engine SDK」 |
+| 两个都缺 | 同上，标题那句改成「未检测到 Cocos 环境：Engine SDK 和 cocos-cli 都没有探测到，安装根是 <路径>。」 |
+
+**0.0.2-dev.1 及更早的版本，这里会变成一整片空白（标题 chip 还在、body 全黑、控制台之外没有任何提示）。**
+原因不是环境缺失本身，而是面板里「安装引导」那块子组件在**环境缺失时才挂载**——环境正常时它
+从不渲染，所以这个 bug 在健康机器上永远看不到。它挂载时调用了宿主的 `useConversation` 却漏传了
+首个 selector 参数，而那个 hook 的类型是 `<S>(sel: (s: T) => S, eq?) => S`（首参必填、没有无参
+重载），于是每次渲染都抛 `TypeError: selector is not a function`。
+
+异常本身不会让整页消失——宿主 `SlotErrorBoundary` 接住了它。但宿主那个边界对**不认识的**异常
+只做一件事：渲染一个空的 `<div data-slot-error="sidebar.right.pane.tab">`。于是结果就是标题还在、
+内容区全黑、**连错误条都没有**。换句话说：恰恰是「有错误边界」把这个崩溃变成了零提示空白。
+
+修法分两层，都在 `src/client.js`：
+
+1. **修根因**：模块级 `selectConversation(snapshot) { return snapshot }`，调用点改成
+   `readConversation(selectConversation)`。放模块级而不是每次渲染新建闭包，是因为新闭包会让
+   `useSyncExternalStore` 每帧重建订阅。
+2. **插件自己的最外层边界**：`class WorkbenchBoundary extends React.Component` 包住整个 tab body，
+   `componentDidCatch` **只** `console.error`、从不 rethrow，降级 UI 是
+   「工作台渲染出错了，这一块没能画出来。」+ 原始 message + 一个「重试」按钮，容器带
+   `data-render-failed="true"`。这样同样的事再发生一次，用户看到的是**一句人话加一个按钮**，
+   而不是黑屏。注意重试只是 `setState({ failure: null })` 重渲一次：导致抛错的原因没消失时，
+   它会再次显示这张卡片，**不会**变白，也不会进入重试循环。
+
+回归用例是 `scripts/verify-blank-panel.mjs`（36 条，已进 `verify` 链）。它自带一个 React stub
+加载**真实**的 `src/client.js`，并刻意把 `SnapshotSelectorHook` 的严格语义实现进去（selector
+不是函数就抛），再用真实的 `/state` 载荷跑；**G 组 3 条是负控**——把源码改回
+`readConversation()` 必须立刻变红，否则这个脚本就只是自证。
+
 ### 面板上的「让 agent 安装环境」按钮
 
 环境不完整时（`/state` 里 `cli.path` 或 `engine.path` 为 `null`），「已探测到的环境」那块
@@ -1244,7 +1287,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
    客户端 bundle 发给浏览器。当前是 `"platform": "web"`，`exports` 里有
    `"./client": "./lib/client.js"`。
 2. **`lib/client.js` 存在吗？** `file:` 安装装的是**构建快照**——改了 `src/client.js`
-   但没 `npm run build`，装进去的还是旧的。`ls -l lib/client.js` 应看到约 68 KB（69756 字节）。
+   但没 `npm run build`，装进去的还是旧的。`ls -l lib/client.js` 应看到约 94 KB（96612 字节）。
 3. **重装后 `node_modules/.ignored/` 里是否躺着被移走的 bundle？** pnpm 有时会把
    未在 `package.json` 里声明的包挪到 `.ignored/`（本机是
    `dsh-vscode-file-links` / `dsh-vscode-open-external` / `dsh-webview-clipboard`）。
@@ -1252,6 +1295,10 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
    见「[安装后必须检查 `.ignored`](#安装后必须检查-node_modulesignored)」。
 4. **浏览器需要刷新。** 客户端 bundle 是随页面加载的，不是 HMR；宿主侧的插件改动
    要刷新页面才看得到。刷新前先在 DevTools console 看有没有 `[dsh-cocos-workbench]` 报错。
+5. **只有「环境不全」时才空白？** 那是 0.0.2-dev.1 及更早版本里的 bug（`useConversation` 漏传 selector，
+   异常被宿主的 `SlotErrorBoundary` 静默吞成一个空的 `<div data-slot-error>`）。升级到含该修复的
+   版本即可；装好之后同样的场景会显示空状态 + 安装引导，最坏情况也是一张「工作台渲染出错了」
+   的可重试卡片，**不会再是黑屏**。详见上一节「环境被删掉之后，面板应该长什么样」。
 
 如果四步都过了还是看不到右侧栏的 Cocos 工作台 guide 卡片 / tab，抓一次 `GET /plugins/dsh-cocos-workbench/state`：
 返回 200 说明**宿主侧**（插件 + 路由）是好的，问题在**客户端**（bundle 没加载 / 没刷新）；
