@@ -1,6 +1,6 @@
 {
   "name": "dsh-cocos-workbench",
-  "version": "0.0.2-dev.4",
+  "version": "0.0.2",
   "description": "DeepSeek Harness plugin that drives Cocos Creator 4 projects: project scaffold, build, preview and MCP scene tools.",
   "keywords": [
     "dsh",
@@ -10,6 +10,15 @@
     "game"
   ],
   "license": "MIT",
+  "author": "WantToSnuggle",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WantToSnuggle/dsh-cocos-workbench.git"
+  },
+  "homepage": "https://github.com/WantToSnuggle/dsh-cocos-workbench#readme",
+  "bugs": {
+    "url": "https://github.com/WantToSnuggle/dsh-cocos-workbench/issues"
+  },
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -95,6 +104,6 @@
     "node": ">=22"
   },
   "publishConfig": {
-    "tag": "dev"
+    "tag": "latest"
   }
 }
