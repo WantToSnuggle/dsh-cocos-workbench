@@ -23,6 +23,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import { BUILD_NOTICE_SOURCE } from '../lib/build/notice-source.js'
 
 /**
  * The tools this plugin registers today: the layer 0 environment check, the
@@ -283,6 +284,23 @@ check(
   'cocos_create reports a local rejection without an error result',
   badSceneName.isError === false && badSceneName.value?.buildable === false,
   `isError=${badSceneName.isError} buildable=${badSceneName.value?.buildable}`,
+)
+
+// 6b. The build completion notice's message source is a v4 producer-owned kind.
+// Session format v4 refuses `kind === 'plugin'` at admission, so the shape has
+// to be pinned here in one place: a non-empty own kind, no private `plugin`
+// field, and a frozen constant so a caller cannot mutate the identity in place.
+const noticeSource = BUILD_NOTICE_SOURCE
+check(
+  'the build notice source is a frozen producer-owned kind, not the retired plugin wrapper',
+  typeof noticeSource?.kind === 'string'
+    && noticeSource.kind.length > 0
+    && noticeSource.kind !== 'plugin'
+    && /^plugin:/.test(noticeSource.kind)
+    && noticeSource.plugin === undefined
+    && Object.isFrozen(noticeSource) === true
+    && Object.keys(noticeSource).join(',') === 'kind',
+  `kind=${noticeSource?.kind} keys=${Object.keys(noticeSource ?? {}).join(',')} frozen=${Object.isFrozen(noticeSource)}`,
 )
 
 // 7. Unloading must unregister every tool.

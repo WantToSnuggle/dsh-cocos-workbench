@@ -872,7 +872,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
   遍历目录的结果**逐字节相等**、`transport === 'mcp'`、日志确实写在 `temp/builder/log` 下；
   再断言 agent **只**收到一条通知、走的是 `followup`（agent 空闲时唤醒）、
   文本含 dest/size/duration 且**不超过 8 行**、`source` 是
-  `{kind:'plugin', plugin:'dsh-cocos-workbench'}`。
+  `{kind:'plugin:dsh-cocos-workbench'}`。
 - **B2 层：空项目失败构建**。fixture 是 `.dsh-verify/empty-project`（复制 settings、
   清空 assets、**换一个 uuid**，否则会和测试项目共用 asset-db 缓存）。断言
   `phase === 'failed'`、`exitCode === 34`、`errorLine` 含 `startScene("") validation failed`、
@@ -1687,7 +1687,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（`latest` 仍是 0.0.1 那份旧快照，不含 13 个工具与环境安装通道；本地开发请用下面的 `file:` 装法，源码里的版本号是 `0.0.2-dev.N`）：
+从 npm（`latest` 是 0.0.2，含 13 个工具与环境安装通道；本地开发请用下面的 `file:` 装法，源码里的版本号是 `0.0.2-dev.N`）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
@@ -2362,7 +2362,10 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   和插件卸载会 abort 它。
 - **通知走 `exec.agent`，动态 import。** 完成时用
   `await import('@deepseek-ai/dsh-llm')` 取 `createUserMessage`，`source` 用
-  `{kind:'plugin', plugin:'dsh-cocos-workbench'}`，然后 `agent.status === 'idle' ? followup : inject`。
+  `{kind:'plugin:dsh-cocos-workbench'}`，然后 `agent.status === 'idle' ? followup : inject`。
+  `kind` 必须**生产者自有**：会话格式 V4 会拒绝 `kind === 'plugin'` 的退役包装
+  （`format v4 message requires a producer-owned source kind`），且 `MessageSourceMap`
+  没有 catch-all 的 `plugin` 成员，所以这里只带一个自有 kind、不再带 `plugin` 字段。
   `dsh-llm` / `dsh-agent` **不是**本包的声明依赖，所以只能运行时按需 import；
   import 失败或没有 agent 时降级为只写日志（`cocos_build status` 仍能查到结果）。
 - **一个项目同时只跑一个构建。** Cocos builder 本身串行，第二个并发请求只会白等一分钟

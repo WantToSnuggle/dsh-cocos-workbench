@@ -22,6 +22,7 @@ import { directorySize, formatBytes, formatDuration, resolveProjectUrl } from '.
 import { describeExitCode, type BuildFailureCode, type BuildVerdict } from './outcome.js'
 import { mcpBuildAvailable, runMcpBuild } from './transport-mcp.js'
 import { runCliBuild } from './transport-cli.js'
+import { BUILD_NOTICE_SOURCE } from './notice-source.js'
 import type { BuildPhase, BuildRequest, BuildTask, BuildTransport, NoticeSink } from './types.js'
 
 /** Ten minutes: a cold `web-mobile` build measures 2m41s, native ones take longer. */
@@ -333,7 +334,7 @@ export class BuildManager {
       const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
       const message = createUserMessage({
         content: [{ type: 'text', text: formatNotice(task) }],
-        source: { kind: 'plugin', plugin: 'dsh-cocos-workbench' },
+        source: BUILD_NOTICE_SOURCE,
       })
       // Wake an idle agent so the result is actually acted on; otherwise drop it
       // into the next step so a running turn sees it without being interrupted.

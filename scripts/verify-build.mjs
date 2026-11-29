@@ -58,6 +58,7 @@ import {
   resolveProjectUrl,
 } from '../lib/build/fs.js'
 import { runCliBuild } from '../lib/build/transport-cli.js'
+import { BUILD_NOTICE_SOURCE } from '../lib/build/notice-source.js'
 import { configureEnvironmentDefaults, environmentDefaults } from '../lib/env/resolver.js'
 import { NO_PROJECT_REASON, resolveProjectPath } from '../lib/tools/project.js'
 
@@ -667,10 +668,17 @@ check(
     && noticeText.includes('duration:'),
   noticeText.split('\n').slice(1, 5).join(' | '),
 )
+// Session format v4 requires a producer-owned source kind: `kind === 'plugin'`
+// is refused at admission, so the notice must carry the plugin's own kind and
+// no private `plugin` field. Comparing against the exported constant keeps this
+// assertion from drifting away from what `BuildManager` actually stamps.
+const noticeSource = notice?.message?.source
 check(
   'the notice is attributed to the plugin',
-  notice?.message?.source?.kind === 'plugin' && notice?.message?.source?.plugin === 'dsh-cocos-workbench',
-  JSON.stringify(notice?.message?.source),
+  noticeSource?.kind === BUILD_NOTICE_SOURCE.kind
+    && noticeSource.kind === 'plugin:dsh-cocos-workbench'
+    && noticeSource.plugin === undefined,
+  JSON.stringify(noticeSource),
 )
 check(
   'the notice stays short instead of dumping the log',
