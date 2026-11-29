@@ -432,13 +432,16 @@ const doctorTool = defineTool({
             drive: { type: 'string', description: 'Drive letter the path was derived from (Windows only).' },
             scope: {
               type: 'string',
-              description: 'Which rule chose the path: env (DSH_DATA_ROOT), drive (preferred or enumerated drive), home.',
+              description:
+                'Which rule chose the path: env (DSH_DATA_ROOT), drive (the preferred drive, or the first one whose '
+                + 'drive root exists), home.',
             },
             enumerated: {
               type: 'boolean',
               description:
-                'True when deciding the path meant looking at drives other than the preferred one, which only '
-                + 'happens after the CLI and the engine both failed to resolve.',
+                'True when the answer involved drives other than the preferred one: either the path itself sits on '
+                + 'another drive because the preferred drive root does not exist here, or the other drives were '
+                + 'searched for an existing install root. False when the preferred drive answered on its own.',
             },
           },
         },

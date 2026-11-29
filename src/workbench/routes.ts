@@ -547,8 +547,11 @@ export async function statePayload(): Promise<WorkbenchState> {
   const session = getSessionState()
   const snapshot = await environmentFor()
   // `describeInstallRoot`, never `resolveInstallRoot`: this runs on every poll of
-  // a rendered panel, and the resolving form enumerates C..Z when the preferred
-  // drive has no root. One stat answers the question the guide actually asks.
+  // a rendered panel, and the resolving form searches every drive's install root
+  // when the preferred one is absent. The describing form only picks the drive —
+  // one stat of the preferred drive root, and the roots of the other drives in
+  // order when that root is missing — then one stat of the path itself. What it
+  // publishes is where to install, which is the question the guide asks.
   const installRoot = describeInstallRoot()
 
   const previewManager = getPreviewManager()

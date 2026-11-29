@@ -133,7 +133,8 @@ export interface CliProbeOptions {
    *
    * The resolver passes the enumerated root on a retry, after the preferred
    * location and every other candidate came up empty. Omitted, the probe uses
-   * {@link installRootPath}, which never enumerates drives.
+   * {@link installRootPath}, which never looks inside a drive but does test the
+   * root of one to decide which drive to name.
    */
   installRoot?: string
 }
@@ -330,8 +331,10 @@ export function resolveCli(
   }
 
   // ── 2. The fixed install root ────────────────────────────────────────────
-  // `installRootPath()` never enumerates drives, so this is one `stat` on a path
-  // that is simply absent on a machine installed elsewhere.
+  // `installRootPath()` never looks inside a drive, so this is one `stat` on a path
+  // that is simply absent on a machine installed elsewhere. On Windows it also
+  // tests drive roots to pick the drive — `D:/` first, one `stat`, and the other
+  // roots in order only when that one is missing.
   const fixedRoot = options.installRoot ?? installRootPath()
   const fixedHit = probeDirect(
     [{ label: `fixed-root:${FIXED_CLI_DIR}`, root: join(fixedRoot, FIXED_CLI_DIR), source: 'fixed-root', phase: 'fixed-root' }],

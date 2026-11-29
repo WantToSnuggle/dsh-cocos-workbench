@@ -1061,6 +1061,12 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The drive the product prefers, derived from the path above so the two can
+     * never drift apart.
+     */
+    const PREFERRED_INSTALL_DRIVE = driveOfPath(DEFAULT_INSTALL_ROOT)
+
+    /**
      * The install root the panel should name.
      *
      * /state may carry an installRoot segment (the doctor reports one); when it
@@ -1069,17 +1075,32 @@ window.__ModuleLoader__.load({
      * still has to name somewhere — a button that says "install it" without
      * saying where is not actionable — so it falls back to the product default
      * and reports exists: null rather than pretending to know.
+     *
+     * `enumerated` is the resolver's own word for "I did not land on the
+     * preferred drive by default, I looked". It is carried through untouched
+     * and only ever true when /state said so: the fallback above has no answer,
+     * and inventing one here would repeat the very bug the resolver is being
+     * fixed to stop — a panel that states a drive as if it knew.
      */
     function installRootOf(state) {
       const reported = state && state.installRoot ? state.installRoot : null
       const path = reported !== null && typeof reported.path === 'string' && reported.path !== ''
         ? reported.path
         : null
-      if (path === null) return { path: DEFAULT_INSTALL_ROOT, drive: 'D', exists: null, reported: false }
+      if (path === null) {
+        return {
+          path: DEFAULT_INSTALL_ROOT,
+          drive: PREFERRED_INSTALL_DRIVE,
+          exists: null,
+          enumerated: false,
+          reported: false,
+        }
+      }
       return {
         path: path,
         drive: driveOfPath(path),
         exists: typeof reported.exists === 'boolean' ? reported.exists : null,
+        enumerated: reported.enumerated === true,
         reported: true,
       }
     }
@@ -1123,6 +1144,58 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The parenthetical after 「安装根」: which drive, whether it exists yet, and
+     * — when the resolver had to go looking — why it is that drive.
+     *
+     * The last part matters because the drive here is not always the preferred
+     * one: on a machine with no D: the resolver lands on the first drive that
+     * has the directory, and the prompt would otherwise say 「（C 盘）」 with no
+     * explanation. A user who reads that and expects D: reads it as a bug. The
+     * wording is appended, never substituted, so the drive-and-exists text is
+     * literally unchanged for everyone whose preferred drive answered — that
+     * majority sees the same characters as before this change.
+     *
+     * Only `enumerated === true` earns the sentence. `false` covers both "the
+     * preferred drive answered" and "the panel never got /state at all"
+     * (`reported: false`), and in the second case the panel does not know which
+     * drive it is naming, let alone why — saying anything there would be the
+     * panel inventing a fact.
+     */
+    function installRootNote(options) {
+      const base = options.exists === false
+        ? '（' + options.drive + ' 盘，目前不存在，需要新建'
+        : '（' + options.drive + ' 盘'
+      // Nothing enumerated: the words above are the whole answer, character for
+      // character as they were before this note existed.
+      if (options.enumerated !== true) return base + '）'
+      // Enumerating means the preferred path did not answer. What that leaves
+      // differs by drive and by whether the directory is already there, and the
+      // four cases are all reachable, so each says its own thing rather than a
+      // sentence that would be half wrong somewhere.
+      const switched = String(options.drive).toUpperCase() !== PREFERRED_INSTALL_DRIVE
+      const present = options.exists === true
+      const preferredName = '首选 ' + PREFERRED_INSTALL_DRIVE + ' 盘'
+      let why
+      if (switched && present) {
+        // Found on another drive: this is that drive.
+        why = preferredName + '上没有这个目录，第一个有这个目录的盘就是这里'
+      } else if (switched) {
+        // The preferred drive is not usable, so the root is a place to create on
+        // the first drive that is. This is the common upgrade case: C exists,
+        // C:\DSH-Data\cocos does not yet.
+        why = preferredName + '不可用，改用第一个存在的盘来新建'
+      } else if (present) {
+        why = '就是首选位置，目录已经在了'
+      } else {
+        // Preferred drive still named, and it enumerated: the other drives were
+        // walked and none had the directory, so the preferred path stays the
+        // place to install into. Saying "本机没有 D 盘" here would be a lie.
+        why = '其它盘上也没有这个目录，仍按首选位置来装'
+      }
+      return base + '；' + why + '）'
+    }
+
+    /**
      * The prompt the button hands to the agent.
      *
      * It has to stand on its own: the agent reads this text and nothing else.
@@ -1135,9 +1208,7 @@ window.__ModuleLoader__.load({
     function buildInstallPrompt(options) {
       const root = options.installRoot
       const missing = Array.isArray(options.missing) ? options.missing : []
-      const rootNote = options.exists === false
-        ? '（' + options.drive + ' 盘，目前不存在，需要新建）'
-        : '（' + options.drive + ' 盘）'
+      const rootNote = installRootNote(options)
       const missingLine = missing.length === 0
         ? '当前 CLI 与引擎都已解析到，本提示词可能不需要执行'
         : '当前缺失：' + missing.map(halfName).join('、')
@@ -1379,6 +1450,7 @@ window.__ModuleLoader__.load({
             installRoot: root.path,
             drive: root.drive,
             exists: root.exists,
+            enumerated: root.enumerated,
             missing: missingKey === '' ? [] : missingKey.split(','),
           })
           setPrompt(text)

@@ -36,6 +36,13 @@
  *   not enough: it renders nothing. Case D throws from a `/state` field getter
  *   and asserts the panel degrades to a visible message plus a retry button,
  *   with no exception escaping the tab body.
+ * - **The install root is not always the preferred drive.** The resolver now
+ *   walks the other drives when the preferred drive's root is missing, so
+ *   `/state` can report a root on C: and set `enumerated`. Case H feeds all
+ *   four reachable shapes (moved + absent, moved + found, unchanged + present,
+ *   unchanged + absent) and asserts the prompt's install-root line each time:
+ *   the reason is appended, never substituted, and the host that never
+ *   enumerates reads exactly as before.
  * - **`lib/client.js` is the bundle that shipped.** Case F compares the two
  *   files byte-for-byte, because every assertion above reads `src/` while the
  *   desktop profile loads `lib/`.
@@ -516,7 +523,9 @@ async function renderTab(source, statePayload, options) {
     ? poisonInputState()
     : { phase: 'plain', draft: '', busy: false }
   const conversationSnapshot = { views: { get: () => undefined, grouped: () => undefined }, activeTargets: new Set() }
-  const inputActions = {
+  // Case H reads the prompt the button builds, so the composer actions are
+  // injectable; every other case keeps the accepting-and-discarding sink.
+  const inputActions = settings.inputActions !== undefined ? settings.inputActions : {
     setDraft() { return true },
     insertText() { return true },
     async requestDraftInitialization() { return true },
@@ -599,6 +608,19 @@ function poisonInputState() {
     get() { throw new Error('boom-from-child') },
   })
 }
+/**
+ * The deleted environment with the install root the resolver actually chose.
+ *
+ * `enumerated` is carried as given, because the two are independent: a full
+ * walk that finds nothing keeps the preferred path *and* sets the flag, so a
+ * payload cannot be assumed to "switched" just because it enumerates.
+ */
+function switchedRootState(path, exists, drive, enumerated) {
+  const state = baseState()
+  state.installRoot = { path: path, exists: exists, drive: drive, scope: 'drive', enumerated: enumerated }
+  return state
+}
+
 // ---------------------------------------------------------------------------
 // Cases.
 // ---------------------------------------------------------------------------
@@ -747,6 +769,87 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     escaped !== '' ? `escaped: ${escaped}` : 'boundary rendered: ' + rendered.slice(0, 120))
   check('G.3 with the bug present the install button is unreachable',
     result.failure !== null || installButtons(result.tree).length === 0)
+}
+
+// --- H: the resolver had to look — the panel explains the drive it names.
+//
+// `enumerated: true` is the resolver's word for "I did not land on the
+// preferred drive by default, I walked the others". It does *not* mean the
+// drive moved: when nothing anywhere has the directory the preferred path is
+// kept and the flag is still set. All four shapes are reachable, so all four
+// are checked here — the panel must say something true in each, and it must say
+// nothing extra for the host that never enumerates.
+{
+  console.log('\nH. switched install root (preferred drive missing)')
+
+  /** Run the install button for one payload and read the prompt it built. */
+  async function promptFor(state) {
+    const drafts = []
+    const sink = {
+      setDraft(text) { drafts.push(String(text)); return true },
+      insertText() { return true },
+      async requestDraftInitialization() { return true },
+    }
+    const rendered = await renderTab(srcSource, state, { inputActions: sink })
+    const buttons = installButtons(rendered.tree)
+    if (buttons.length !== 1) return { rendered, drafts, prompt: '', rootLine: '' }
+    await buttons[0].props.onClick()
+    await settle(rendered.runtime)
+    const prompt = drafts.length === 1 ? drafts[0] : ''
+    const rootLine = prompt.split('\n').find((line) => line.startsWith('- 安装根：')) || ''
+    return { rendered, drafts, prompt, rootLine }
+  }
+
+  const switched = await promptFor(switchedRootState('C:/DSH-Data/cocos', false, 'C', true))
+  check('H.1 the switched payload renders', switched.rendered.failure === null,
+    String(switched.rendered.failure && switched.rendered.failure.message))
+  const switchedText = textOf(switched.rendered.tree)
+  check('H.2 the panel names the switched root, not the preferred one',
+    switchedText.includes('C:/DSH-Data/cocos') && !switchedText.includes('D:/DSH-Data/cocos'),
+    switchedText.slice(0, 200))
+  check('H.3 the install button is still offered under the generic label',
+    installButtonText(switched.rendered.tree) === '让 agent 安装环境',
+    'label=' + String(installButtonText(switched.rendered.tree)))
+  check('H.4 the button still builds a prompt', switched.prompt !== '' && switched.rootLine !== '',
+    switched.rootLine)
+  check('H.5 the prompt is built for the switched root',
+    switched.prompt.includes('C:/DSH-Data/cocos') && !switched.prompt.includes('D:/DSH-Data/cocos'),
+    switched.rootLine)
+  check('H.6 a root that has to be created says so, and says why this drive',
+    switched.rootLine === '- 安装根：C:/DSH-Data/cocos  （C 盘，目前不存在，需要新建；首选 D 盘不可用，改用第一个存在的盘来新建）',
+    switched.rootLine)
+  check('H.7 the prompt does not claim the directory is already there',
+    !switched.prompt.includes('第一个有这个目录的盘'), switched.rootLine)
+  check('H.8 every fixed path in the prompt is the switched root',
+    switched.prompt.includes('不要装到 C:/DSH-Data/cocos 之外的任何位置')
+    && switched.prompt.includes('创建 C:/DSH-Data/cocos（如果不存在）'))
+
+  const found = await promptFor(switchedRootState('E:/DSH-Data/cocos', true, 'E', true))
+  check('H.9 a root found on another drive explains itself as the first one that has it',
+    found.rootLine === '- 安装根：E:/DSH-Data/cocos  （E 盘；首选 D 盘上没有这个目录，第一个有这个目录的盘就是这里）',
+    found.rootLine)
+
+  const kept = await promptFor(switchedRootState(INSTALL_ROOT, false, 'D', true))
+  check('H.10 a walk that found nothing keeps the preferred path and says so without lying',
+    kept.rootLine === '- 安装根：D:/DSH-Data/cocos  （D 盘，目前不存在，需要新建；其它盘上也没有这个目录，仍按首选位置来装）',
+    kept.rootLine)
+  check('H.11 that wording never claims the machine has no preferred drive',
+    !kept.prompt.includes('本机没有') && !kept.prompt.includes('没有 D 盘'))
+
+  const preferredPresent = await promptFor(switchedRootState(INSTALL_ROOT, true, 'D', true))
+  check('H.12 an enumeration that landed back on the preferred drive says it is the preferred spot',
+    preferredPresent.rootLine === '- 安装根：D:/DSH-Data/cocos  （D 盘；就是首选位置，目录已经在了）',
+    preferredPresent.rootLine)
+
+  const quiet = await promptFor(missingEnvironmentState())
+  check('H.13 the explanation is gated on `enumerated`, so the usual host reads as before',
+    quiet.rootLine === '- 安装根：D:/DSH-Data/cocos  （D 盘，目前不存在，需要新建）', quiet.rootLine)
+  check('H.14 nothing about the preferred drive is added when it was never enumerated',
+    !quiet.prompt.includes('首选') && !quiet.prompt.includes('其它盘'))
+
+  const inconsistent = await promptFor(switchedRootState('C:/DSH-Data/cocos', false, 'C', false))
+  check('H.15 a drive letter alone is not an enumeration: the flag has to say so',
+    inconsistent.rootLine === '- 安装根：C:/DSH-Data/cocos  （C 盘，目前不存在，需要新建）', inconsistent.rootLine)
 }
 
 // ---------------------------------------------------------------------------

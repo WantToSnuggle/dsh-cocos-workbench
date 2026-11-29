@@ -49,12 +49,20 @@
  *  21. install root missing — the path is still reported (a repair instruction
  *      needs a target), no drive is enumerated while `DSH_DATA_ROOT` is set, the
  *      answer is memoized, and `cocos_doctor` exposes the whole thing;
+ *  22. preferred drive missing — with the preferred drive's root absent the install
+ *      root moves to the first drive that does exist and says so (`enumerated`),
+ *      while an install that already exists elsewhere is still found and a host
+ *      that has the preferred drive is untouched. Driven through the real resolver
+ *      with a virtual drive tree, because this host's preferred drive cannot be
+ *      removed; the pure rule has its own suite in `verify-install-root.mjs`;
  *   7. cache — a repeat call is served from cache, `refresh: true` re-probes;
  *   8. no DSH environment — the ABI reference degrades by layout recognition.
  *
  * Run with: npm run verify:doctor
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -71,6 +79,9 @@ import {
   describeInstallRoot,
   FIXED_CLI_DIR,
   FIXED_ENGINE_DIR,
+  OTHER_DRIVES,
+  PREFERRED_DRIVE,
+  pickInstallDrive,
   resetInstallRootCache,
   resolveInstallRoot,
 } from '../lib/env/install-root.js'
@@ -177,6 +188,54 @@ function commandsOf(value) {
 function samePath(left, right) {
   return typeof left === 'string'
     && left.replaceAll('\\', '/').toLowerCase() === right.replaceAll('\\', '/').toLowerCase()
+}
+
+/**
+ * The real `statSync`, snapshotted before any scenario replaces it.
+ *
+ * `syncBuiltinESMExports()` rewrites the named ESM exports of `node:fs` from the
+ * patched CJS object, so a live binding would drag a fake drive tree into the
+ * assertions that are supposed to describe this host.
+ */
+const REAL_STAT_SYNC = statSync
+
+/** Key a path the way the fake drive tree does: slashes, no trailing slash, folded case. */
+function treePath(value) {
+  return String(value).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * Run `body` while the real install-root lookup sees only the listed drives.
+ *
+ * The preferred drive decides the reported root and cannot be physically removed
+ * from this host. That input reaches the code through `isDirectory()`, a thin
+ * `statSync`, so replacing `fs.statSync` for the duration of a scenario makes the
+ * *production* resolver run against a machine whose preferred drive is gone — no
+ * copy of the logic, no stubbed module.
+ *
+ * The tree is closed: the listed paths are the only paths, and a miss throws
+ * ENOENT. Falling through to the real filesystem would let a wrong expectation
+ * borrow this host's real drive and pass for the wrong reason.
+ *
+ * @param entries — paths (drive roots, install directories) that must read as present.
+ * @param body — scenario body; the real filesystem is restored in `finally`.
+ */
+async function withFakeDrives(entries, body) {
+  const present = new Set(entries.map(treePath))
+  const virtualDirectory = { isDirectory: () => true, isFile: () => false }
+  fs.statSync = (target) => {
+    if (present.has(treePath(target))) return virtualDirectory
+    const error = new Error(`ENOENT: no such file or directory, stat '${String(target)}'`)
+    error.code = 'ENOENT'
+    throw error
+  }
+  syncBuiltinESMExports()
+  try {
+    return await body()
+  } finally {
+    fs.statSync = REAL_STAT_SYNC
+    syncBuiltinESMExports()
+  }
 }
 
 /** True when a suggestion's cwd is the given directory. */
@@ -952,6 +1011,15 @@ try {
   // A fully configured machine must never pay for the drive enumeration: on this
   // host nothing lives at a drive install root, so an enumeration that ran would
   // report `enumerated: true` here.
+  //
+  // Note what this asserts, because it is narrower than it looks: it is about an
+  // *already resolved* environment, i.e. the case where both halves were named
+  // explicitly and the drives therefore cannot change the answer. It does not say
+  // the preferred drive exists here (this host does happen to have D:/, but the
+  // assertion would still hold on a host that does not, since the configured CLI
+  // and engine short-circuit the lookup either way). The switched-drive cases are
+  // exercised deliberately in scenario 22 below; the rule itself, `pickInstallDrive`,
+  // has its own suite in `scripts/verify-install-root.mjs`.
   const configuredEnv = await resolveEnvironment({
     projectPath: PROJECT,
     cliPath: CLI_ROOT,
@@ -984,6 +1052,141 @@ try {
     )
   } finally {
     if (savedDataRoot !== undefined) process.env.DSH_DATA_ROOT = savedDataRoot
+    resetInstallRootCache()
+  }
+
+  // ── 22. The preferred drive is missing: the root moves instead of lying ────
+  // The bug this repairs: the install root was spelled `D:/DSH-Data/cocos`
+  // unconditionally, so on a machine without a `D:` the agent was told to create
+  // a directory on a drive that does not exist and every repair instruction was
+  // dead on arrival. The switch is exercised through the *real* resolver, with
+  // `fs.statSync` answering from a virtual tree (`withFakeDrives` above): the
+  // preferred drive is physically present on this host, so this is the only way
+  // to observe what the code does without it.
+  //
+  // NOTE: the assertions here are additive. Scenario 21 above still pins the
+  // env-scope behaviour, and the configured-environment rule after it still pins
+  // "no enumeration when both halves are named".
+  delete process.env.DSH_DATA_ROOT
+  clearEnvironmentCache()
+  resetInstallRootCache()
+  try {
+    // (a) No D:, C: present, nothing installed anywhere yet.
+    const switched = await withFakeDrives([`C:/`], async () => {
+      resetInstallRootCache()
+      return { described: describeInstallRoot(), resolved: resolveInstallRoot() }
+    })
+
+    check(
+      'switched-root: without the preferred drive the root moves to the first drive that exists',
+      switched.described.drive === 'C'
+      && samePath(switched.described.path, 'C:/DSH-Data/cocos')
+      && switched.described.scope === 'drive',
+      JSON.stringify(switched.described),
+    )
+    check(
+      'switched-root: the move is reported as an enumeration, so the client can explain it',
+      switched.described.enumerated === true,
+      JSON.stringify(switched.described),
+    )
+    check(
+      'switched-root: the moved-to directory does not exist, so the instruction is to create it',
+      switched.described.exists === false,
+      JSON.stringify(switched.described),
+    )
+    check(
+      'switched-root: the resolver agrees with the described root when nothing is installed',
+      samePath(switched.resolved.path, switched.described.path)
+      && switched.resolved.drive === switched.described.drive,
+      `${JSON.stringify(switched.resolved)} vs ${JSON.stringify(switched.described)}`,
+    )
+
+    // (b) A whole toolchain still wins over the switched location: the switch picks
+    // where a *new* install goes, it does not hide an install that already exists.
+    const elsewhere = await withFakeDrives(['C:/', 'E:/', 'E:/DSH-Data/cocos'], async () => {
+      resetInstallRootCache()
+      return { described: describeInstallRoot(), resolved: resolveInstallRoot() }
+    })
+    check(
+      'switched-root: an install that already exists on another drive is still found',
+      elsewhere.resolved.exists === true
+      && elsewhere.resolved.drive === 'E'
+      && samePath(elsewhere.resolved.path, 'E:/DSH-Data/cocos'),
+      JSON.stringify(elsewhere.resolved),
+    )
+    check(
+      'switched-root: the described root still names the drive to create on, not the found one',
+      elsewhere.described.drive === 'C'
+      && samePath(elsewhere.described.path, 'C:/DSH-Data/cocos'),
+      JSON.stringify(elsewhere.described),
+    )
+    check(
+      'switched-root: drive and path never disagree after a switch',
+      [switched.described, switched.resolved, elsewhere.described, elsewhere.resolved]
+        .every((entry) => entry.drive === (/^([A-Za-z]):/.exec(entry.path)?.[1] ?? '').toUpperCase()),
+      [switched.described, switched.resolved, elsewhere.described, elsewhere.resolved]
+        .map((entry) => `${entry.drive}:${entry.path}`)
+        .join(' | '),
+    )
+
+    // (c) The whole diagnostic report follows the switch, not just the env layer:
+    // `cocos_doctor` is what an agent reads, so its installRoot segment — and the
+    // message that quotes the root — have to name the drive it can actually use.
+    const switchedDoctor = await withFakeDrives([`C:/`], async () => {
+      resetInstallRootCache()
+      return runDoctor({ projectPath: PROJECT })
+    })
+    check(
+      'switched-root: cocos_doctor reports the switched root, not the preferred one',
+      switchedDoctor.value?.installRoot?.drive === 'C'
+      && samePath(switchedDoctor.value?.installRoot?.path, 'C:/DSH-Data/cocos')
+      && switchedDoctor.value?.installRoot?.enumerated === true,
+      JSON.stringify(switchedDoctor.value?.installRoot),
+    )
+    check(
+      'switched-root: the guidance quotes the switched root, so the repair is runnable',
+      switchedDoctor.text.includes('C:\\DSH-Data\\cocos')
+      && !switchedDoctor.text.includes('D:\\DSH-Data\\cocos'),
+      (switchedDoctor.text.split('\n').find((line) => line.includes('DSH-Data')) ?? '(no line mentions DSH-Data)').slice(0, 160),
+    )
+
+    // (d) The untouched case, through the same seam: with the preferred drive
+    // present the reported root is exactly the pre-fix path and nothing is
+    // enumerated. This is the control that keeps the fix from being a behaviour
+    // change on healthy machines.
+    const untouched = await withFakeDrives([`${PREFERRED_DRIVE}:/`], async () => {
+      resetInstallRootCache()
+      return describeInstallRoot()
+    })
+    check(
+      'switched-root: with the preferred drive present the path and the flag are unchanged',
+      untouched.drive === PREFERRED_DRIVE
+      && samePath(untouched.path, `${PREFERRED_DRIVE}:/DSH-Data/cocos`)
+      && untouched.enumerated === false,
+      JSON.stringify(untouched),
+    )
+
+    // (e) The pure rule behind all of the above, pinned against the export the
+    // production path uses. Order and short-circuiting are the contract.
+    const probed = []
+    const answered = pickInstallDrive((letter) => { probed.push(letter); return letter === 'C' })
+    check(
+      'switched-root: the rule asks the preferred drive first, then walks OTHER_DRIVES',
+      answered === 'C' && probed[0] === PREFERRED_DRIVE && probed[1] === OTHER_DRIVES[0],
+      `answered=${answered} probed=${probed.join(',')}`,
+    )
+
+    // (f) Negative control in-place: the pre-fix answer must be *false* on a host
+    // without the preferred drive. If someone pins the drive again, this flips.
+    check(
+      'switched-root: the pre-fix answer (the preferred path on a host without it) does not happen',
+      samePath(switched.described.path, `${PREFERRED_DRIVE}:/DSH-Data/cocos`) === false
+      && switched.described.enumerated === true,
+      JSON.stringify(switched.described),
+    )
+  } finally {
+    if (savedDataRoot !== undefined) process.env.DSH_DATA_ROOT = savedDataRoot
+    clearEnvironmentCache()
     resetInstallRootCache()
   }
 

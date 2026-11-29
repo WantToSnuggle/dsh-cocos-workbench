@@ -225,8 +225,10 @@ export interface WorkbenchState {
   /**
    * Where the fixed install root is, as a single `stat` sees it.
    *
-   * The panel renders on every poll, so this must never enumerate drives. It is
-   * here because the install guide names a location: a guide that points at a
+   * The panel renders on every poll, so this must never search the drives. It
+   * picks one — testing the preferred drive's root, and the other roots in order
+   * only when that one is missing — then stats the path itself. It is here
+   * because the install guide names a location: a guide that points at a
    * directory the resolver will not probe is worse than one that points nowhere.
    */
   readonly installRoot: WorkbenchInstallRootView

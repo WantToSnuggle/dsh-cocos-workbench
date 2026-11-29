@@ -186,8 +186,10 @@ export async function resolveEnvironment(
 
   // ── CLI ─────────────────────────────────────────────────────────────────
   // The fixed-root stage inside these probes uses `installRootPath()`, which never
-  // enumerates drives: on a machine installed elsewhere it costs one `stat` on a
-  // path that is simply absent.
+  // looks inside a drive: on a machine installed elsewhere it costs one `stat` on a
+  // path that is simply absent. On Windows that path may sit on a drive other than
+  // the preferred one, because a drive root is tested first — one `stat` of `D:/`,
+  // and the roots of the other drives only when `D:/` does not exist.
   const probeCli = (installRoot: string | undefined): ReturnType<typeof resolveCli> =>
     resolveCli(options.cliPath, pluginRoot, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -215,11 +217,14 @@ export async function resolveEnvironment(
   )
   let installRoot = describeInstallRoot()
 
-  // ── Last resort: a fixed install root on another drive ──────────────────
-  // Enumerating drives is the most expensive step of the whole probe, so it only
-  // runs here: the CLI *and* the engine both came up empty, which means the
-  // answer is the last thing left that could help. The result is memoized per
-  // process, so a second resolution pays nothing.
+  // ── Last resort: an existing install root on another drive ──────────────
+  // Searching the other drives for an install root is the most expensive step of
+  // the whole probe, so it only runs here: the CLI *and* the engine both came up
+  // empty, which means the answer is the last thing left that could help. The
+  // result is memoized per process, so a second resolution pays nothing. Note this
+  // is not the same question `installRootPath()` answered: that one picks a drive
+  // whose root exists so a new install can be created there, this one looks for an
+  // install that is already on disk somewhere else.
   if (cliOutcome.resolution === null && engineOutcome.resolution.path === null) {
     const preferred = installRoot
     const enumerated = resolveInstallRoot()

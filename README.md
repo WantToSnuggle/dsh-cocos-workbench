@@ -395,7 +395,7 @@ anti-goal 2）：每个候选要么由使用者显式指定（工具参数 / 插
 └── engine-src/         # Engine SDK（判据：package.json.version 是字符串）
 ```
 
-**安装根怎么定**（`installRootPath()` / `describeInstallRoot()`，两者都**不枚举盘符**）：
+**安装根怎么定**（`installRootPath()` / `describeInstallRoot()`，两者都不搜索盘上的目录、只判断盘根在不在）：
 
 | 情形 | 结果 | `scope` |
 | --- | --- | --- |
@@ -403,15 +403,27 @@ anti-goal 2）：每个候选要么由使用者显式指定（工具参数 / 插
 | 设了 `DSH_DATA_ROOT`，`<base>/cocos` 存在 | 用它 | `env` |
 | 设了 `DSH_DATA_ROOT`，`<base>` 自身就含 `cocos-cli-main/` 或 `engine-src/` | 用 `<base>` 本身 | `env` |
 | 设了 `DSH_DATA_ROOT`，以上都不存在 | 仍报 `<base>/DSH-Data/cocos`（`exists: false`） | `env` |
-| Windows 且没设变量 | `D:\DSH-Data\cocos` | `drive` |
+| Windows 且没设变量 | `D:\DSH-Data\cocos`；`D:` 的**盘根**不存在时改用第一个盘根存在的盘（`C`、`E`…`Z`） | `drive` |
 | 非 Windows | `<home>/DSH-Data/cocos` | `home` |
 
-**盘符枚举只发生一次，而且只在最后。** 首选盘（`D`）的安装根不存在、且 CLI 与 Engine **两个都没**
-解析出来时，resolver 才调一次 `resolveInstallRoot()`：先 `D`，再 `C`、`E`…`Z`（跳过 `A`/`B`），
-命中就改用它并重跑一遍两个 probe，结果在**进程内缓存**（`DSH_DATA_ROOT` / `DSH_HOME` 变了才重算）。
-`cocos_doctor` 的 `installRoot` 段里的 `enumerated` 就是「这次有没有真的翻过盘符」。
-不查 `wmic`（当前 Windows 已移除）也不调 `Get-PSDrive`（约 1 秒）：缺盘和缺目录用同一个 `stat` 区分，
-两者失败的样子本来就一样。
+**盘符是两层，问的是两个不同的问题，都不能省。**
+
+*选盘*（`pickInstallDrive()`）：只判盘根在不在。`D:` 的盘根存在就直接用它——一次 `stat`，其余盘一个都不碰；
+不存在才按 `C`、`E`…`Z`（跳过 `A`/`B`）找第一个盘根存在的盘。这一层省不掉，因为「`D:\` 不存在」和
+「`D:\DSH-Data\cocos` 不存在」在 `stat` 眼里是同一个 `ENOENT`——不单独探盘根，就会给出一条**谁也创建不出来**
+的修复指令：agent 执行 `mkdir D:\DSH-Data\cocos` 只会拿到 `ENOENT`，而指令又禁止它自己换盘。
+
+*找已有安装根*（`resolveInstallRoot()`）：先试选出来的那个盘，没命中再按 `C`、`E`…`Z` 试一遍
+`<盘>:\DSH-Data\cocos`，命中即停。它**只在 CLI 与 Engine 都没解析出来时**被调用一次，结果按
+`DSH_DATA_ROOT` / `DSH_HOME` 记忆化到进程内。面板每次轮询用的是 `describeInstallRoot()`——只做选盘那一层，
+外加一次对路径本身的 `stat`。
+
+`installRoot.enumerated` 的含义是「这个答案牵扯到了首选盘以外的东西」：路径因换盘而搬家时为 `true`；
+`resolveInstallRoot()` 真的翻过其它盘时为 `true`（**包括翻遍所有盘都没找到**的情况）；`env` 与 `home`
+两种 scope 从不碰别的盘，恒为 `false`。所以**判「是不是换了盘」要用 `drive !== 'D'`，不能用 `enumerated`**。
+
+不查 `wmic`（当前 Windows 已移除）也不调 `Get-PSDrive`（约 1 秒）：盘根与目录用同一个 `stat` 探。
+本机实测 `isDirectory('D:/')` 单次约 6 µs，整个 `describeInstallRoot()` 约 24 µs——面板轮询完全无感。
 
 ##### 本地覆盖（`<profile>/cocos-env.local.json`）
 
@@ -477,7 +489,7 @@ dsh-cocos-workbench/
 │   ├── doctor.ts         # 调 `node24 dist/cli.js doctor --json` 并解析报告
 │   ├── fixes.ts          # 半装状态 → 带 cwd 的修复命令
 │   ├── process.ts        # 子进程封装：spawn 数组传参、超时、abort、输出截断
-│   ├── install-root.ts   # 固定安装根 <DRIVE>:/DSH-Data/cocos（含唯一的盘符枚举）
+│   ├── install-root.ts   # 固定安装根 <DRIVE>:/DSH-Data/cocos（选盘 + 找已有安装根）
 │   ├── env-config.ts     # <profile>/cocos-env.local.json 的读写 + shadow 指纹判定
 │   ├── patch-row.ts      # 按行文本编辑 patch 里 cocos 行的 config 段（不 round-trip YAML）
 │   ├── profile.ts        # profile 目录、cordis.patch.yml 与本地覆盖文件的位置（唯一真相）
@@ -535,7 +547,8 @@ dsh-cocos-workbench/
     ├── verify-load.mjs   # 验证 1：手搭 Cordis 上下文，验证 apply + 注册 + 派发 + 卸载
     ├── verify-prompt.mjs # 验证 1b：系统提示 section（行数 / 内容 / 8 条失败模式 / 卸载）
     ├── verify-gating.mjs # 验证 1c：会话级开关（restrict 遮挡 / 命令 / 父子继承 / 提示同步 / 卸载）
-    ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 20 组场景（健康 / 半装 / 修复建议 / 固定安装根 / 两个环境工具）
+    ├── verify-install-root.mjs # 验证 1d：安装根选盘（纯函数穷举 / 真实主机 / 虚拟盘树 / D 组负控）
+    ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 21 组场景（健康 / 半装 / 修复建议 / 固定安装根 / 两个环境工具）
     ├── verify-create.mjs # 验证 3：cocos_create 的 6 组场景（真建项目 + 真构建 / 重复调用 / skipScene / 坏工具链 / 本地校验 / daemon 起不来）
     ├── verify-dsh-boot.mjs # 验证 4：真实 DSH Loader 级 boot，验证整棵插件树能激活
     ├── verify-daemon.mjs # 验证 5：真实拉起 MCP server，跑状态机 / 工具分层 / 场景工具全生命周期 / 清理
@@ -584,12 +597,13 @@ DSH 启动时会因为找不到入口模块而加载失败。
 | `DSH_WEB_LOG` | DSH Web 日志（取 GUI token） | `verify-client-ui` |
 
 ```bash
-npm run verify        # build + 上面七条 + verify:workbench + verify:blank-panel + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
+npm run verify        # build + 上面七条基础（load / prompt / gating / install-root / doctor / create / dsh）+ verify:workbench + verify:blank-panel + verify:locale + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
 # 同一台机器上若有 GUI 宿主常驻的 Cocos daemon，务必用隔离项目跑 verify:all，避免机器级进程过滤假红：
-RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # 上面十条里的前七条 + verify:daemon + verify:build + verify:preview + verify:reclaim（真拉 MCP server、真构建、真伺服、真杀进程）
+RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # 上面十一条里的前七条 + verify:daemon + verify:build + verify:preview + verify:reclaim（真拉 MCP server、真构建、真伺服、真杀进程）
 npm run verify:load   # 只跑 Cordis 上下文级验证
 npm run verify:prompt # 只跑系统提示 / 失败模式验证
 npm run verify:gating # 只跑会话级开关验证（restrict 遮挡 / 命令 / 父子继承）
+npm run verify:install-root # 只跑安装根选盘验证（纯函数穷举 + 真实主机 + 虚拟盘树 + D 组负控）
 npm run verify:doctor # 只跑 cocos_doctor 场景验证
 npm run verify:create # 只跑 cocos_create 验证（真建项目 + 真构建，约 1 分钟）
 npm run verify:dsh    # 只跑真实 DSH boot 验证
@@ -605,9 +619,9 @@ npm run verify:preview # 只跑 cocos_preview 验证（真起服务器，几秒�
 npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（真建项目、真构建、真预览、真 CDP，约 5.5 分钟）
 ```
 
-> **`verify` 与 `verify:all` 的分工**：`verify` 是「改完代码要跑的」——含六条工作台脚本
+> **`verify` 与 `verify:all` 的分工**：`verify` 是「改完代码要跑的」——含七条工作台脚本
 > （快，几秒到几十秒），不含真拉引擎的那几条。`verify:all` 是「发布前要跑的」——含 daemon /
-> build / preview / reclaim 四条重活，但**故意不含**工作台五条（它们已经在 `verify` 里跑过）。
+> build / preview / reclaim 四条重活，但**故意不含**工作台那七条（它们已经在 `verify` 里跑过）。
 > 两者都天然串行。
 
 > `verify:project-picker` 的组 6（真机 GUI，6.0–6.11）是 **opt-in** 的：不传
@@ -650,7 +664,8 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-load.mjs` | 39 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
 | `verify-prompt.mjs` | 38 | 秒 | 系统提示 section 与 8 条失败模式 |
 | `verify-gating.mjs` | 71 | 秒 | 会话级开关：restrict 遮挡、`/cocos` 命令、父子继承、提示同步、`off --stop` 参数解析 |
-| `verify-doctor.mjs` | 83 | 秒 | 二十组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化，以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
+| `verify-doctor.mjs` | 96 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
+| `verify-install-root.mjs` | 33 | 毫秒 | 安装根选盘的全部规则：A 组 10 条用注入探针穷举 `pickInstallDrive()`（首选盘在 / 只有 C / C+E / 只有 E / 全缺→退回首选 / 短路顺序与调用次数），B 组 8 条钉住真实主机上的描述式接口（路径、`exists` 是真 stat 而非常量、`drive` 从最终路径反推、`DSH_DATA_ROOT` 作用域一个盘根都不碰），C 组 10 条在**虚拟盘树**上钉住换盘结果、既有安装根仍能被找到、`drive` 与 `path` 永远一致、以及记忆化返回同一对象，**D 组 5 条负控**证明同一条断言在假盘上会真的变红（把 `preferredPath` 短路回 `PREFERRED_DRIVE` 立刻 29/33 exit 1） |
 | `verify-create.mjs` | 61 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景 |
 | `verify-dsh-boot.mjs` | 17 | 数十秒 | 真实 `boot()` 加载整棵插件树 |
 | `verify-daemon.mjs` | 84 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s） |
@@ -658,7 +673,7 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
 | `verify-reclaim.mjs` | 15 | 约 1 分钟 | **真起引擎再真杀掉**：`/cocos off` 不杀、`off --stop` 杀掉、下次调用重新拉起 |
 | `verify-workbench.mjs` | 93 | 秒 | 路由基座：统一信封、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
-| `verify-blank-panel.mjs` | 36 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 11 条钉住「环境被删时渲染空状态 + 安装引导」，B 组 7 条钉住健康态文案逐字不变且安装按钮**不存在**，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 5 条钉住只缺一半时按钮文案指向那一半，F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证） |
+| `verify-blank-panel.mjs` | 51 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 11 条钉住「环境被删时渲染空状态 + 安装引导」，B 组 7 条钉住健康态文案逐字不变且安装按钮**不存在**，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 5 条钉住只缺一半时按钮文案指向那一半，F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证）；**H 组 15 条**钉住换盘后的安装提示词——`- 安装根：` 那一行的四种形状逐字符比对（换到已有目录的盘 / 换到空盘 / 翻遍仍回落首选 / 落回首选且目录已在），并断言 `enumerated !== true` 时文案与改动前**一字不差** |
 | `verify-locale.mjs` | 31 | 毫秒 | 插件页显示名与描述：A 组 12 条钉住 `locale/` 两份字典（`zh` 必须真的含 CJK、中英 title 必须不同、两份都**不许**带 `meta.detail`），B 组 4 条钉住 `package.json` 的 `exports` 通配与 `files`（漏任一个都是**静默回落英文、不报错**），C 组 10 条走**真实 Node ESM resolver** 复现宿主 `readPluginMeta` 全链并验证 `resolveText` 在 zh / en / 未知语言三种界面下的取值，**D 组 5 条负控**证明前四组的判据不是恒真 |
 | `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
 | `verify-wb-settings.mjs` | 82 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
@@ -669,18 +684,19 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
-| **`verify:all` 合计** | **627** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
-| **`verify` 合计** | **862** | 约 2-3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-blank-panel.mjs` 的 36 条后由 795 变为 831，再并入 `verify-locale.mjs` 的 31 条后为 862 |
+| **`verify:all` 合计** | **673** | **约 7-9 分钟**（实测 344-429 s） | 上面十一条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
+| **`verify` 合计** | **923** | 约 3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-install-root.mjs` 的 33 条、`verify-blank-panel.mjs` 的 15 条 H 组、`verify-doctor.mjs` 的换盘场景（+13）后由 862 变为 923 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 627 + 69 + 522 + 233 = **约 1451 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收、工作台与实时预览）= 673 + 69 + 568 + 233 = **约 1543 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
-> 注意 `verify:all` 与 `verify` 有 7 条重叠（load / prompt / gating / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1451 是「`verify:all` 十条 + 验收 + 六条工作台」的去重总和。
-> 七条工作台脚本合计 93 + 36 + 31 + 145 + 82 + 83 + 83 = **553**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
+> 注意 `verify:all` 与 `verify` 有 8 条重叠（`build` / load / prompt / gating / install-root / doctor / create / dsh），
+> 所以「全部跑一遍」不等于两个合计相加；上面 1543 是「`verify:all` 十一条 + 验收 + 七条工作台 +
+> 实时预览五条」的去重总和（七条工作台与实时预览五条都不在 `verify:all` 里，所以直接相加不会重复）。
+> 七条工作台脚本合计 93 + 51 + 31 + 145 + 82 + 83 + 83 = **568**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
 > （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1482 + 44 = 1526）。
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1543 + 44 = 1587）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -718,7 +734,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
      但 `origin` 不是 `subagent`）不继承；
   7. **提示同步** —— 可见时渲染出正文，隐藏时是空串，无 scope 的装配不受影响；
      `dispose` 后 section 与全部 mask 一起消失。
-- `verify-doctor.mjs` 覆盖 `cocos_doctor` 的二十组场景：
+- `verify-doctor.mjs` 覆盖 `cocos_doctor` 的二十一组场景：
   1. **healthy** —— 本机真实环境，要求 `nodeAbi` 与内置 Node 实测值一致、引擎必需文件齐全；
   2. **machine-only** —— 不传 `project`，只报机器级状态；
   3. **system-node** —— 故意把 `nodePath` 指到宿主（系统 Node v25，ABI 141），
@@ -751,8 +767,8 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
       两半都从它解析出来并标成 `fixed-root`，**一条配置都不需要**；`installRoot` 段报
       `exists: true` 且 `scope: 'env'`；`probes` 里那条 `phase: 'fixed-root'` 的候选就是命中的那条；
   14. **install-root** —— 根不存在时仍然报出路径（修复指令需要一个目标）、`DSH_DATA_ROOT`
-      在场时不枚举盘、答案是进程内记忆化的、`cocos_doctor` 的 `installRoot` 五字段齐全；
-      配好两半时 `probes` 里**没有** `fixed-root` 行；两半都失败时才枚举盘（`enumerated: true`）
+      在场时只判盘根不搜盘上的目录、答案是进程内记忆化的、`cocos_doctor` 的 `installRoot` 五字段齐全；
+      配好两半时 `probes` 里**没有** `fixed-root` 行；两半都失败时才去别的盘找已有安装根（`enumerated: true`）
       且第二次调用返回同一个对象；
   15. **configure-env** —— `cocos_configure_env` 一次调用同时写 patch 行与 `cocos-env.local.json`：
       `written.localFile` 与 `written.patchFile` 都是 `yes`、`shadowedBy: null`，且**同一次调用**
@@ -765,6 +781,10 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
       `matchedBy: candidate-child`；
   18. **read-only-patch** —— patch 文件设成只读后仍调工具写新值：`written.patchFile === 'failed'`、
       `shadowedBy` 点名那个文件，但 `env.cli.path` **仍是新值**（本地覆盖照常生效）。
+  19. **preferred-drive-missing** —— 首选盘的**盘根**不存在时，安装根要换到第一个盘根存在的盘并标 `enumerated: true`，
+      同时首选盘仍在的机器上行为**零变化**；已经在别的盘上的安装根照样能被找到。本机首选盘是真实存在的 `D:`、删不掉，
+      所以这一条靠 `fs.statSync` 打补丁 + `syncBuiltinESMExports()` 注入一棵闭合的虚拟盘树——**不回落真文件系统**，
+      否则坏断言会借本机 `C:/` 的答案蒙混过关。纯规则本身另有独立套件 `verify-install-root.mjs`。
 - `verify-create.mjs` 是**唯一从零建项目**的验证，全部在 `%TEMP%` 下的临时目录里做，
   跑完即删。六组场景：
   1. **fresh** —— 新建一个 2d 项目，断言 `ok`/`buildable`/`created`、`sceneUrl`、
@@ -1050,7 +1070,7 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
    而不是黑屏。注意重试只是 `setState({ failure: null })` 重渲一次：导致抛错的原因没消失时，
    它会再次显示这张卡片，**不会**变白，也不会进入重试循环。
 
-回归用例是 `scripts/verify-blank-panel.mjs`（36 条，已进 `verify` 链）。它自带一个 React stub
+回归用例是 `scripts/verify-blank-panel.mjs`（51 条，已进 `verify` 链）。它自带一个 React stub
 加载**真实**的 `src/client.js`，并刻意把 `SnapshotSelectorHook` 的严格语义实现进去（selector
 不是函数就抛），再用真实的 `/state` 载荷跑；**G 组 3 条是负控**——把源码改回
 `readConversation()` 必须立刻变红，否则这个脚本就只是自证。
@@ -1093,7 +1113,7 @@ loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打
 
 | 方法 | 路径 | 作用 | 实现 |
 | --- | --- | --- | --- |
-| `GET` | `/state` | 当前项目、平台、debug、引擎/CLI/Node 版本、**固定安装根**（`installRoot`：`path`/`exists`/`drive`/`scope`/`enumerated`，来自 `describeInstallRoot()`，**一次 stat、绝不枚举盘**）、上次构建、预览状态、产物大小 | `src/workbench/routes.ts` |
+| `GET` | `/state` | 当前项目、平台、debug、引擎/CLI/Node 版本、**固定安装根**（`installRoot`：`path`/`exists`/`drive`/`scope`/`enumerated`，来自 `describeInstallRoot()`，**只探盘根、不搜索盘上的目录**）、上次构建、预览状态、产物大小 | `src/workbench/routes.ts` |
 | `GET` | `/projects` | 会话工作区里的 Cocos 项目候选（`?sid=`；见「项目选择器」一节） | `src/workbench/routes-project.ts` |
 | `POST` | `/project` | 选定项目：写会话内存里的默认项目 + 环境默认 `projectPath`，返回新的 `/state` | `src/workbench/routes-project.ts` |
 | `POST` | `/run` | 一步编排：构建 → 起预览 → 返回预览 URL（`run.` 前缀的错误码答 200，见下） | `src/workbench/routes-run.ts` |
@@ -1714,8 +1734,8 @@ dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbenc
 1. **让 agent 装**——在面板上说一句，或者直接让 agent 调 `cocos_find_env` + `cocos_configure_env`
    （见下面「让 agent 接管」一节）。两个文件一起写，同一次调用里返回新结果，不用重启 DSH；
 2. **放进固定安装根**——把 checkout 放到 `<DRIVE>:/DSH-Data/cocos/cocos-cli-main` 与
-   `<DRIVE>:/DSH-Data/cocos/engine-src`（默认 `D:`，可用 `DSH_DATA_ROOT` 改）。机器级约定，
-   一条配置都不用写，重装插件也不丢；
+   `<DRIVE>:/DSH-Data/cocos/engine-src`（首选 `D:`；`D:` 的盘根不存在时自动改用第一个盘根
+   存在的盘，也可用 `DSH_DATA_ROOT` 指定）。机器级约定，一条配置都不用写，重装插件也不丢；
 3. **写 ①/③/④ 级**——`cliPath` / `enginePath`（或同名环境变量），或者让工具写进 profile，
    见下一小节；
 4. **靠用户级约定**——只在 checkout 恰好在 `<home>/cocos-cli` 时成立。
@@ -1780,8 +1800,8 @@ E:/work/games/engine-src」，它按两步做完：
 #### 或者放进固定安装根
 
 把 checkout 放到 `<DRIVE>:/DSH-Data/cocos/cocos-cli-main` 与 `<DRIVE>:/DSH-Data/cocos/engine-src`
-（默认 `D:`，`DSH_DATA_ROOT` 可改），两个工具都不用调：固定安装根是探测链的第 ⑥ 级，
-插件重装、profile 重建都不影响它。细节见上面「固定安装根」一节。
+（首选 `D:`，`D:` 的盘根不存在就用第一个盘根存在的盘，`DSH_DATA_ROOT` 可改），两个工具都不用调：
+固定安装根是探测链的第 ⑥ 级，插件重装、profile 重建都不影响它。细节见上面「固定安装根」一节。
 
 #### 手改 patch 的注意事项
 
@@ -2250,11 +2270,15 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   要么从固定安装根或插件自身位置推导（`<安装根>/cocos-cli-main`、同级 `cocos-cli-main`、
   `<cliRoot>/config.local.json`），要么来自平台约定（`<home>/cocos-cli`）。要固定到某台机器的
   某个工作区，调 `cocos_configure_env` 把它写进 profile（或直接放进固定安装根），不要改源码。
-- **盘符枚举只有一处，且只在两半都没解析时才跑。** `src/env/install-root.ts` 的
-  `resolveInstallRoot()` 先试首选盘（`D:`）的 `<盘>:\DSH-Data\cocos`，没命中才按 `C`、`E`…`Z`
-  的顺序试（跳过 `A:`/`B:` 软盘），命中即停。它**只在 CLI 与 Engine 都没解析出来时**被调用一次，
-  结果按 `DSH_DATA_ROOT` / `DSH_HOME` 记忆化到进程内——面板每次轮询用的是
-  `describeInstallRoot()`（一次 stat，绝不枚举）。没有向上走查、没有向下递归、没有磁盘扫描。
+- **盘符是两层：选盘一次、找已有安装根一次，前者省不掉。** `src/env/install-root.ts` 的
+  `pickInstallDrive()` 只判盘根在不在（`D:` 在就直接用，不在才按 `C`、`E`…`Z` 找第一个存在的），
+  因为「`D:\` 不存在」和「`D:\DSH-Data\cocos` 不存在」在 `stat` 眼里是同一个 `ENOENT`——不探盘根就会
+  给出一条谁也创建不出来的修复指令。`resolveInstallRoot()` 再试选出来的那个盘，没命中才按 `C`、`E`…`Z`
+  试一遍 `<盘>:\DSH-Data\cocos`（跳过 `A:`/`B:` 软盘），命中即停；它**只在 CLI 与 Engine 都没解析出来时**
+  被调用一次，结果按 `DSH_DATA_ROOT` / `DSH_HOME` 记忆化到进程内。面板每次轮询用的是
+  `describeInstallRoot()`——只有选盘那一层加一次路径 `stat`，不搜索盘上的目录。
+  判「是不是换了盘」用 `drive !== 'D'` 而不是 `enumerated`（后者在「翻遍所有盘都没找到」时也是 `true`）。
+  没有向上走查、没有向下递归、没有磁盘扫描。
 - **本地覆盖只在 shadow 仍匹配时生效。** `<profile>/cocos-env.local.json` 不是第二个真相源，
   而是 patch 行的带指纹镜像：写入时记下当时 patch 行的 `cliPath`/`enginePath`，读取时先比。
   一致 → 用它；不一致 → 用户手改了 patch，镜像**立刻作废并被删除**，只留一条 warning。
@@ -2390,8 +2414,8 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；复制一份就会
   在信封格式或 loopback 判定上漂移。
 - **`/state` 里的 `installRoot` 用 `describeInstallRoot()`，绝不用 `resolveInstallRoot()`。**
-  面板每次轮询都会调 `statePayload()`，而解析版在首选盘没有根时会枚举 `C`…`Z`；
-  一次 stat 就能回答安装指南真正要问的那个问题。类型 `WorkbenchInstallRootView` 是在
+  面板每次轮询都会调 `statePayload()`，而解析版在首选盘没有根时会去搜索每一块盘的安装根；
+  选盘那一层加一次路径 `stat` 就能回答安装指南真正要问的那个问题。类型 `WorkbenchInstallRootView` 是在
   `src/workbench/types.ts` 里**重声明**的，不是从 `src/env/install-root.ts` import 的——
   workbench 层不依赖探测层的模块图，两边形状一旦漂移，`statePayload()` 里那次赋值就会编译报错。
 - **「让 agent 安装环境」按钮只在环境不完整时渲染，且永不替你发送。** 判定是

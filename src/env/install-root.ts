@@ -10,17 +10,23 @@
  *
  * Two rules keep the cost honest:
  *
- * - {@link installRootPath} does no drive enumeration. Every probe calls it on
+ * - {@link installRootPath} never looks inside a drive. Every probe calls it on
  *   every resolution, so the only disk access it may do is the handful of stats
  *   that interpret `DSH_DATA_ROOT` — and none at all when that variable is unset.
- * - {@link resolveInstallRoot} is the only thing that looks at drives other than
- *   the preferred one. It runs at most once per process, and the resolver calls
- *   it only after the CLI *and* the Engine SDK both failed to resolve — the point
- *   where the answer is the last thing left that could help.
+ *   On Windows it also tests the root of one drive, because a path under a drive
+ *   that does not exist can never be created: the preferred drive when its root
+ *   exists, otherwise the roots of the other drives in order, one `stat` each.
+ * - {@link resolveInstallRoot} is the only thing that looks for an install root
+ *   on a drive other than the one {@link pickInstallDrive} chose. It runs at most
+ *   once per process, and the resolver calls it only after the CLI *and* the
+ *   Engine SDK both failed to resolve — the point where the answer is the last
+ *   thing left that could help.
  *
  * No drive list is queried from the OS: `wmic` is gone from current Windows
- * builds and `Get-PSDrive` costs about a second, so a missing drive and a missing
- * directory are told apart by the same `stat`, which fails identically.
+ * builds and `Get-PSDrive` costs about a second. Drive roots are tested with the
+ * same `stat` the paths use, and a missing drive and a missing directory both
+ * answer `ENOENT` — which is why the root is tested on its own instead of being
+ * inferred from the path below it.
  *
  * @module dsh-cocos-workbench/env/install-root
  */
@@ -38,8 +44,12 @@ export const FIXED_CLI_DIR = 'cocos-cli-main'
 /** Engine SDK directory name under the install root. Written down, never probed. */
 export const FIXED_ENGINE_DIR = 'engine-src'
 
-/** Preferred drive. Another drive is only considered when this one has nothing. */
-const PREFERRED_DRIVE = 'D'
+/**
+ * Preferred drive. Another drive is only used when this one has no drive root.
+ *
+ * Exported so the rule and its tests can name it instead of repeating `'D'`.
+ */
+export const PREFERRED_DRIVE = 'D'
 
 /**
  * Drives tried after the preferred one, written out.
@@ -47,12 +57,50 @@ const PREFERRED_DRIVE = 'D'
  * `A` and `B` are floppy drives and are never worth a `stat`; `D` is the
  * preferred drive and was already tried, so it is absent rather than tested
  * twice. The list is spelled out because the probe order is a documented fact,
- * not a computation.
+ * not a computation. Exported for the same reason as {@link PREFERRED_DRIVE}.
  */
-const OTHER_DRIVES: readonly string[] = [
+export const OTHER_DRIVES: readonly string[] = [
   'C', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
   'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
 ]
+
+/**
+ * True when `<letter>:` names a drive root that exists on this machine.
+ *
+ * `stat('D:/')` and `stat('D:/DSH-Data/cocos')` fail with the same `ENOENT` when
+ * the drive is absent, so the root has to be tested on its own before a path
+ * under it can be promised to a caller. One `stat`, a few microseconds on a warm
+ * cache — measured, not guessed, on the reference machine this was written on.
+ */
+function driveRootExists(letter: string): boolean {
+  return isDirectory(`${letter}:/`)
+}
+
+/**
+ * Choose the drive to install under, given a way to test a drive root.
+ *
+ * The preferred drive wins whenever its root exists, so a machine that has `D:`
+ * behaves exactly as it did before this rule existed: one `stat` of `D:/` and no
+ * other drive touched. When that root is missing the first drive in
+ * {@link OTHER_DRIVES} whose root exists takes over, because a repair instruction
+ * may only name a path that can actually be created — a directory under a drive
+ * that does not exist cannot be created by anyone, agent or human.
+ *
+ * When no root exists at all the preferred drive is returned anyway: the path
+ * stays a fact about the product instead of a guess about a machine that looks
+ * broken in every direction. {@link resolveInstallRoot} still searches the other
+ * drives for an existing install root afterwards.
+ *
+ * The probe is a parameter so the rule can be exercised without a machine that is
+ * missing a drive; {@link preferredPath} passes the real `stat`.
+ */
+export function pickInstallDrive(hasDriveRoot: (letter: string) => boolean): string {
+  if (hasDriveRoot(PREFERRED_DRIVE)) return PREFERRED_DRIVE
+  for (const letter of OTHER_DRIVES) {
+    if (hasDriveRoot(letter)) return letter
+  }
+  return PREFERRED_DRIVE
+}
 
 /** Where the install root is expected, and how that path was chosen. */
 export interface InstallRoot {
@@ -65,8 +113,16 @@ export interface InstallRoot {
   /** Which rule produced the path. */
   scope: 'env' | 'drive' | 'home'
   /**
-   * True when deciding the path meant looking at drives other than the preferred
-   * one — including the case where every drive was checked and none had it.
+   * True when the answer involved drives other than the preferred one.
+   *
+   * Two things set it: the path itself came from another drive, because the root
+   * of the preferred drive does not exist and {@link pickInstallDrive} switched;
+   * or the caller searched the other drives for an existing install root —
+   * including the case where every drive was checked and none had it.
+   *
+   * The one case that stays false is a machine with no drive root at all: the
+   * preferred drive is kept, so the path did not move and nothing elsewhere was
+   * found to justify saying otherwise.
    */
   enumerated: boolean
 }
@@ -117,12 +173,25 @@ function envInstallRoot(): string | null {
   return documented
 }
 
-/** The preferred location plus the rule that chose it. */
-function preferredPath(): { path: string; scope: InstallRoot['scope'] } {
+/**
+ * The preferred location, the rule that chose it, and whether the drive moved.
+ *
+ * On Windows the drive comes from {@link pickInstallDrive}, so the path always
+ * sits on a drive whose root exists unless no drive root exists at all. The
+ * `env` and `home` scopes never test another drive and therefore never switch.
+ */
+function preferredPath(): { path: string; scope: InstallRoot['scope']; enumerated: boolean } {
   const override = envInstallRoot()
-  if (override !== null) return { path: override, scope: 'env' }
-  if (process.platform === 'win32') return { path: driveInstallRoot(PREFERRED_DRIVE), scope: 'drive' }
-  return { path: homeInstallRoots()[0] ?? join(homedir(), ...INSTALL_ROOT_SEGMENTS), scope: 'home' }
+  if (override !== null) return { path: override, scope: 'env', enumerated: false }
+  if (process.platform === 'win32') {
+    const drive = pickInstallDrive(driveRootExists)
+    return { path: driveInstallRoot(drive), scope: 'drive', enumerated: drive !== PREFERRED_DRIVE }
+  }
+  return {
+    path: homeInstallRoots()[0] ?? join(homedir(), ...INSTALL_ROOT_SEGMENTS),
+    scope: 'home',
+    enumerated: false,
+  }
 }
 
 /** Windows drive letter of an absolute path, or null. */
@@ -134,18 +203,27 @@ function driveOf(path: string): string | null {
 /**
  * Where the install root is expected, as a path only.
  *
- * Never enumerates drives, so a machine that configured `cliPath` and
- * `enginePath` pays nothing for this: the fixed-root candidate it feeds is one
- * `stat` on a directory that is simply absent.
+ * Never looks inside a drive, so a machine that configured `cliPath` and
+ * `enginePath` pays almost nothing for this: the fixed-root candidate it feeds is
+ * one `stat` on a directory that is simply absent. On Windows one `stat` decides
+ * the drive — the root of the preferred drive, or, when that root does not exist,
+ * the roots of {@link OTHER_DRIVES} in order. That extra `stat` is what keeps the
+ * returned path creatable on a machine without the preferred drive.
  */
 export function installRootPath(): string {
   return preferredPath().path
 }
 
-/** Describe the preferred install root, with one `stat` to fill in `exists`. */
+/**
+ * Describe the preferred install root, with one `stat` to fill in `exists`.
+ *
+ * `enumerated` is true exactly when the path came from a drive other than
+ * {@link PREFERRED_DRIVE} — that is, when the preferred drive root does not exist
+ * here and the answer had to be moved somewhere it can be created.
+ */
 export function describeInstallRoot(): InstallRoot {
-  const { path, scope } = preferredPath()
-  return { path, exists: isDirectory(path), drive: driveOf(path), scope, enumerated: false }
+  const { path, scope, enumerated } = preferredPath()
+  return { path, exists: isDirectory(path), drive: driveOf(path), scope, enumerated }
 }
 
 let cached: InstallRoot | undefined
@@ -175,16 +253,26 @@ export function resolveInstallRoot(): InstallRoot {
   const identity = cacheIdentity()
   if (cached !== undefined && cachedKey === identity) return cached
   cachedKey = identity
-  const { path, scope } = preferredPath()
+  const { path, scope, enumerated } = preferredPath()
   if (isDirectory(path)) {
-    cached = { path, exists: true, drive: driveOf(path), scope, enumerated: false }
+    // `enumerated` travels with the path: a switched drive already cost the root
+    // probes inside `preferredPath`, and reporting false here would hide that.
+    cached = { path, exists: true, drive: driveOf(path), scope, enumerated }
     return cached
   }
   if (scope === 'drive') {
+    // This loop answers a different question than the switch above: not "which
+    // drive can hold a new install", but "does an install root already exist on
+    // one of the other drives". The candidate chosen above was tested already;
+    // when the drive was switched it is tested twice at worst, which is cheaper
+    // than carrying the chosen letter down here.
     for (const letter of OTHER_DRIVES) {
       const candidate = driveInstallRoot(letter)
       if (isDirectory(candidate)) {
-        cached = { path: candidate, exists: true, drive: letter, scope, enumerated: true }
+        // `drive` is read back off the path that was found, not copied from the
+        // loop variable: it is the same letter either way, and deriving it from
+        // the path keeps this field defined the same way as every other exit.
+        cached = { path: candidate, exists: true, drive: driveOf(candidate), scope, enumerated: true }
         return cached
       }
     }
