@@ -1,6 +1,6 @@
 {
   "name": "dsh-cocos-workbench",
-  "version": "0.0.2-dev.2",
+  "version": "0.0.2-dev.3",
   "description": "DeepSeek Harness plugin that drives Cocos Creator 4 projects: project scaffold, build, preview and MCP scene tools.",
   "keywords": [
     "dsh",
@@ -19,6 +19,7 @@
       "default": "./lib/index.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
     "./client": "./lib/client.js"
   },
@@ -26,6 +27,7 @@
     "lib",
     "src",
     "cordis.patch.yml",
+    "locale",
     "README.md"
   ],
   "dsh": {
@@ -71,11 +73,12 @@
     "verify:daemon": "node scripts/verify-daemon.mjs",
     "verify:workbench": "node scripts/verify-workbench.mjs",
     "verify:blank-panel": "node scripts/verify-blank-panel.mjs",
+    "verify:locale": "node scripts/verify-locale.mjs",
     "verify:wb-run": "node scripts/verify-wb-run.mjs",
     "verify:wb-settings": "node scripts/verify-wb-settings.mjs",
     "verify:wb-assets": "node scripts/verify-wb-assets.mjs",
     "verify:project-picker": "node scripts/verify-project-picker.mjs",
-    "verify": "npm run build && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:workbench && npm run verify:blank-panel && npm run verify:project-picker && npm run verify:wb-settings && npm run verify:wb-assets && npm run verify:wb-run",
+    "verify": "npm run build && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:workbench && npm run verify:blank-panel && npm run verify:locale && npm run verify:project-picker && npm run verify:wb-settings && npm run verify:wb-assets && npm run verify:wb-run",
     "verify:all": "npm run build && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:daemon && npm run verify:build && npm run verify:preview && npm run verify:reclaim",
     "verify:build": "node scripts/verify-build.mjs",
     "verify:preview": "node scripts/verify-preview.mjs",

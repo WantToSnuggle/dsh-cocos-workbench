@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cocos 工作台",
+    "description": "在 DeepSeek Harness 里驱动 Cocos Creator 4 项目：项目脚手架、构建、预览与 MCP 场景工具。"
+  }
+}

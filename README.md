@@ -452,8 +452,11 @@ anti-goal 2）：每个候选要么由使用者显式指定（工具参数 / 插
 
 ```
 dsh-cocos-workbench/
-├── package.json          # type=module，main/types 指向 lib/，dsh.bundle.patch 声明为 bundle
+├── package.json          # type=module，main/types 指向 lib/，dsh.bundle.patch 声明为 bundle，files 含 locale
 ├── cordis.patch.yml      # 插件自己的 bundle patch：一行 insert，id=cocos4
+├── locale/               # 插件页显示名与描述（en.json / zh.json，被 exports 通配导出）
+│   ├── en.json           # { meta: { title, description } }
+│   └── zh.json           # 中文界面读这份；缺键回落 en
 ├── tsconfig.json         # tsc 从 src/ 编到 lib/（NodeNext + declaration）
 ├── src/index.ts          # 插件入口：name / inject / Config / apply(ctx)
 ├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（8 条失败模式）+ failureHint
@@ -541,6 +544,7 @@ dsh-cocos-workbench/
     ├── verify-acceptance.mjs # 验证 8：设计文档 §10 的七条端到端验收（真建项目 / 真构建 / 真预览 / 真 CDP / 残留进程）
     ├── verify-workbench.mjs  # 验证 9：工作台路由基座（信封 / loopback / 405 / statusFor 全量表 / 只注册一次）
     ├── verify-blank-panel.mjs # 验证 9b：环境被删时的空白面板回归（严格 selector stub + 真实 client.js + G 组负控）
+    ├── verify-locale.mjs    # 验证 9c：插件页显示名（真实 ESM resolver + readPluginMeta 等价链 + D 组负控）
     ├── verify-wb-settings.mjs # 验证 10：参数页宿主侧（备份 / 原子写 / 回滚 / 分辨率校验 / 深合并）
     ├── verify-wb-assets.mjs  # 验证 11：资源页（树结构 / uuid / 逃逸防护 / 大小上限）
     ├── verify-wb-run.mjs     # 验证 12：运行页编排（构建 → 预览 → 日志窗口 → 停止）
@@ -655,6 +659,7 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-reclaim.mjs` | 15 | 约 1 分钟 | **真起引擎再真杀掉**：`/cocos off` 不杀、`off --stop` 杀掉、下次调用重新拉起 |
 | `verify-workbench.mjs` | 93 | 秒 | 路由基座：统一信封、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
 | `verify-blank-panel.mjs` | 36 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 11 条钉住「环境被删时渲染空状态 + 安装引导」，B 组 7 条钉住健康态文案逐字不变且安装按钮**不存在**，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 5 条钉住只缺一半时按钮文案指向那一半，F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证） |
+| `verify-locale.mjs` | 31 | 毫秒 | 插件页显示名与描述：A 组 12 条钉住 `locale/` 两份字典（`zh` 必须真的含 CJK、中英 title 必须不同、两份都**不许**带 `meta.detail`），B 组 4 条钉住 `package.json` 的 `exports` 通配与 `files`（漏任一个都是**静默回落英文、不报错**），C 组 10 条走**真实 Node ESM resolver** 复现宿主 `readPluginMeta` 全链并验证 `resolveText` 在 zh / en / 未知语言三种界面下的取值，**D 组 5 条负控**证明前四组的判据不是恒真 |
 | `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
 | `verify-wb-settings.mjs` | 82 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
 | `verify-wb-assets.mjs` | 83 | 秒 | 资源页：树结构、uuid、路径逃逸防护、大小上限 |
@@ -665,7 +670,7 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
 | **`verify:all` 合计** | **627** | **约 7-9 分钟**（实测 344-429 s） | 上面十条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
-| **`verify` 合计** | **831** | 约 2-3 分钟 | `verify` 链（七条基础 + 六条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-blank-panel.mjs` 的 36 条后由 795 变为 831 |
+| **`verify` 合计** | **862** | 约 2-3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-blank-panel.mjs` 的 36 条后由 795 变为 831，再并入 `verify-locale.mjs` 的 31 条后为 862 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
 全部串行跑完（含验收、工作台与实时预览）= 627 + 69 + 522 + 233 = **约 1451 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
@@ -673,9 +678,9 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 
 > 注意 `verify:all` 与 `verify` 有 7 条重叠（load / prompt / gating / doctor / create / dsh），
 > 所以「全部跑一遍」不等于两个合计相加；上面 1451 是「`verify:all` 十条 + 验收 + 六条工作台」的去重总和。
-> 六条工作台脚本合计 93 + 36 + 145 + 82 + 83 + 83 = **522**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
+> 七条工作台脚本合计 93 + 36 + 31 + 145 + 82 + 83 + 83 = **553**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
 > （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1451 + 44 = 1495）。
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1482 + 44 = 1526）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -916,6 +921,48 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
 因为这条验收必须从零建项目）。产物落在 `.qa-artifacts/acceptance/`：`report.json`
 （每条断言 + 证据）、`run*.log`、`criterion4-preview.png`、`criterion5-preview.png`。
 它需要 Edge（`C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe`）做 CDP 探针。
+
+## 插件页的显示名与描述（`locale/`）
+
+DSH 插件管理器「插件」页里那一行标题与描述，不是从 `package.json` 直接读的，而是从插件包内的
+`locale/<语言>.json` 读的。宿主 `dsh-app-boot` 的 `readPluginMeta()` 会先解析
+`<包名>/locale/en.json`，成功后再 `readdirSync` 扫**同一个目录**下所有 `.json`，
+文件名就是语言 id（必须匹配 `/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/`）。
+所以加一门语言 = 往 `locale/` 里丢一个新 json，不用改代码。
+
+本插件带两份：
+
+```
+locale/en.json   { "meta": { "title": "Cocos Workbench", "description": "..." } }
+locale/zh.json   { "meta": { "title": "Cocos 工作台",     "description": "..." } }
+```
+
+宿主把每个字段合成一个多语言对象（`{ en: ..., zh: ... }`），客户端 `ctx.locale.resolveText()`
+按当前界面语言取键、取不到就沿 fallback 链回落到 `en`。中文界面显示「Cocos 工作台」+
+中文描述；英文界面显示 `Cocos Workbench` + 英文描述。
+
+两个前提缺一不可，**漏掉任何一个都是静默回落英文、不报错**：
+
+1. `package.json` 的 `exports` 必须有 `"./locale/*.json": "./locale/*.json"`——
+   宿主用真实 Node ESM resolver 解析这个子路径，`ERR_PACKAGE_PATH_NOT_EXPORTED` 被
+   `missingResource()` 当成「文件不存在」直接吞掉。
+2. `package.json` 的 `files` 必须含 `"locale"`，否则 npm 打包时目录不进 tarball。
+
+**不要**顺手加 `"detail"` 字段。`dsh-plugin-detail` 的 `readPackageDocument()` 先看
+`meta.detail`，**指向的文件不存在时抛 `DetailFailure("invalid", ...)`，而不是回落到 README**；
+没有 detail 才去找 README。本插件的 README 本来就是中文，详情页自然就是中文，加 detail 只会
+多一个会炸的路径。
+
+验证方式（不需要启动 DSH）：
+
+```bash
+npm run build                              # locale 只是 json，不进构建产物
+node -e "console.log(import.meta.resolve('dsh-cocos-workbench/locale/zh.json'))"
+npm publish --dry-run 2>&1 | grep locale   # 必须看到 locale/en.json 与 locale/zh.json
+```
+
+改完 `locale/` 后，插件管理器里那一行**要重装插件才刷新**（元数据在安装期算好并缓存），
+热重载不会重新读 locale。
 
 ## Web 工作台（对话右侧栏 `Cocos` tab）
 
