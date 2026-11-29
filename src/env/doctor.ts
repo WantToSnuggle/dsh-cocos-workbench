@@ -17,11 +17,55 @@
  *   A crash or an empty stdout therefore means something worse (wrong Node,
  *   broken checkout), and is surfaced as a distinct diagnostic.
  *
+ * One check here is static rather than delegated: whether the CLI `dist` still
+ * carries every platform package ({@link missingPlatformPackages}). The CLI's own
+ * doctor cannot see that — it loads the platform packages it finds and simply
+ * never registers the missing ones — so the plugin reads the directory itself.
+ *
  * @module dsh-cocos-workbench/env/doctor
  */
 
-import { asRecord } from './fs-util.js'
+import { join } from 'node:path'
+import { asRecord, isDirectory, isFile } from './fs-util.js'
 import { runProcess } from './process.js'
+
+/**
+ * The platform ids the CLI actually registers: the union of
+ * `share/platforms-options.ts:15-20` (`PLATFORMS` — the UI ordering, 9 ids) and
+ * `mcp/hooks/builder.hook.ts:6` (`KNOWN_BUILD_PLATFORMS` — adds `huawei-agc`,
+ * which `src/api/builder/schema.ts:313` also has a `z.literal` for).
+ *
+ * `native-common` / `web-common` / `types` are helper directories that
+ * legitimately have no `package.json`, so a blind readdir of
+ * `dist/core/builder/platforms/` would accuse a healthy checkout of missing
+ * platforms (verified: it reports `native-common` and `web-common` on a healthy
+ * 0.2.0-beta.3 build). Keep this list in sync if the CLI adds a platform.
+ */
+export const CLI_PLATFORMS = [
+  'android',
+  'google-play',
+  'ios',
+  'windows',
+  'mac',
+  'ohos',
+  'harmonyos-next',
+  'web-desktop',
+  'web-mobile',
+  'huawei-agc',
+] as const
+
+/**
+ * Platform ids whose package is absent from `<cliRoot>/dist/core/builder/platforms`.
+ *
+ * An empty array means healthy — and also covers "there is no `dist` at all",
+ * which is a different problem (a checkout that was never built, or one whose
+ * `dist/cli.js` the CLI probe already rejected) and is not reported here.
+ */
+export function missingPlatformPackages(cliRoot: string): string[] {
+  const root = join(cliRoot, 'dist', 'core', 'builder', 'platforms')
+  if (!isDirectory(root)) return []
+  return CLI_PLATFORMS.filter((id) => !isFile(join(root, id, 'package.json')))
+}
 
 /** Default budget: a cold doctor run takes ~2.3 s on this machine. */
 export const DEFAULT_DOCTOR_TIMEOUT_MS = 60_000

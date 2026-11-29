@@ -20,6 +20,14 @@ export interface McpServiceOptions extends Omit<DaemonOptions, 'projectPath'> {
   defaultProjectPath?: string
 }
 
+/** What {@link McpService.stopForEnvironmentChange} did, and what it refused to do. */
+export interface DaemonReclaim {
+  /** Projects whose daemon was stopped; the next call spawns a new process. */
+  stopped: string[]
+  /** Projects left running because a call is in flight (e.g. a build). */
+  kept: { projectPath: string; state: string; inflight: number }[]
+}
+
 /**
  * Project-scoped MCP access with per-project daemons.
  *
@@ -155,6 +163,42 @@ export class McpService {
   async stopAll(): Promise<void> {
     this.#assertAlive()
     await this.#registry.stopAll()
+  }
+
+  /**
+   * Drop the daemons that were spawned with the environment as it was **before**
+   * a path change, so the next tool call starts a server that sees the new one.
+   *
+   * Every daemon is launched with `start-mcp-server … --engine-path <engine>`
+   * (see {@link CocosDaemon}), and `ensureRunning` reuses a `ready` client
+   * without re-reading the environment. Reusing them after `cocos_configure_env`
+   * is how "I pointed it at the new checkout and it still fails" starts: the
+   * error comes from a checkout the user already replaced.
+   *
+   * A daemon that is serving a call right now is **left alone**: a build holds
+   * `busy` for its whole duration (the MCP call is awaited), and killing it would
+   * turn a legitimate five-minute build into a transport failure. Those entries
+   * come back in {@link DaemonReclaim.kept} so the caller can say so instead of
+   * silently doing nothing.
+   *
+   * Unlike {@link stopAll} this keeps the registry entries (they are stopped, not
+   * forgotten), so a later `statuses()` still shows the project as `idle`.
+   */
+  async stopForEnvironmentChange(): Promise<DaemonReclaim> {
+    this.#assertAlive()
+    const stopped: string[] = []
+    const kept: DaemonReclaim['kept'] = []
+    for (const entry of this.#registry.statuses()) {
+      if (entry.state === 'busy' || entry.state === 'starting' || entry.inflight > 0) {
+        kept.push({ projectPath: entry.projectPath, state: entry.state, inflight: entry.inflight })
+        continue
+      }
+      // `stop` goes through `registry.get()`, which returns the existing entry —
+      // no idle daemon is created for a project that never had one.
+      await this.stop(entry.projectPath)
+      stopped.push(entry.projectPath)
+    }
+    return { stopped, kept }
   }
 
   /** Force a restart of one project's server, resetting the restart budget. */

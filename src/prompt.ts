@@ -5,12 +5,13 @@
  * Design §8.7 asks for a *short* section: the pipeline order, the traps that
  * cost the most time, and a pointer to `cocos_mcp_list` for everything else. It
  * deliberately does not list the server's ~105 MCP tools — that catalog is
- * discoverable at runtime and would bury the five tools that cover the common
+ * discoverable at runtime and would bury the six tools that cover the common
  * path.
  *
- * Design §9 lists eight failure modes with their detection and their remedy.
- * They live here as {@link FAILURE_PLAYBOOK} so the prompt, the doctor copy and
- * the verifier all quote one source instead of three drifting copies.
+ * The failure modes below are the same ten rows as the failure-mode table in
+ * `README.md`. They live here as {@link FAILURE_PLAYBOOK} so the prompt, the
+ * doctor copy and the verifier all quote one source instead of three drifting
+ * copies.
  *
  * The section text is a *provider*, not a constant: `cocos_doctor` caches an
  * environment snapshot per process, and the prompt picks it up on the next
@@ -34,10 +35,10 @@ export const PROMPT_SECTION_NAME = 'dsh-cocos-workbench:cocos'
  */
 export const PROMPT_ORDER = 120
 
-/** Hard cap from design §8.7; the verifier fails once the section grows past it. */
+/** Line budget; the verifier fails once the section grows past it. */
 export const MAX_PROMPT_LINES = 30
 
-/** One row of the failure playbook (design §9). */
+/** One row of the failure playbook (mirrors the failure-mode table in README.md). */
 export interface FailureMode {
   /** Stable id, used by the verifier and by tool copy. */
   readonly id: string
@@ -56,14 +57,17 @@ export interface FailureMode {
    * the model to run the wrong repair command, which is worse than saying
    * nothing. `path-encoding` has no entry for exactly that reason — an ENOENT
    * cannot be told apart from a genuinely missing file.
+   *
+   * Never add the `g` flag: {@link explainFailure} runs `test()` once per line,
+   * and a stateful `lastIndex` would make the same pattern hit every other line.
    */
   readonly matches?: RegExp
 }
 
 
 /**
- * The eight failure modes from design §9, in the order a session meets them:
- * environment first, then the project, then the long-running processes.
+ * The failure modes, in the order a session meets them: environment first, then
+ * the project, then the long-running processes.
  */
 export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
   {
@@ -102,7 +106,10 @@ export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
     fix: 'call `cocos_scene_create { baseName: "Main" }` and build again — or scaffold with '
       + '`cocos_create`, which creates the scene for you',
     automatic: '`cocos_create` creates the start scene as part of scaffolding.',
-    matches: /startScene|validation failed for build parameters/i,
+    // Deliberately narrow: `startScene ("") validation failed` is ALSO the text of a
+    // benign `[WARN] … will use default value` fallback that Cocos emits on every
+    // successful build, so the loose `/startScene/` form accused good builds.
+    matches: /startScene\s*\(\s*["']{2}\s*\)\s*validation failed/i,
   },
   {
     id: 'port-conflict',
@@ -137,6 +144,31 @@ export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
     fix: 'pass paths as separate tool arguments, never as one shell string',
     automatic: 'Every spawn passes an argv array — no shell, no string concatenation.',
   },
+  {
+    id: 'platform-unregistered',
+    symptom: '`Unsupported platform <id> for build command!`',
+    cause: 'The CLI `dist` is a partial build: `dist/core/builder/platforms/<id>/package.json` is '
+      + 'missing, so the platform never registers. `npm run build` empties `dist` first, so an '
+      + 'interrupted CLI build leaves exactly this state.',
+    fix: 're-run `npm run build` in the cocos-cli checkout (or `npm run build:platform-views` to '
+      + 're-emit only the platform assets), then build again',
+    automatic: 'Nothing yet — `cocos_doctor` suggests `build:platform-views` when one of the '
+      + '`CLI_PLATFORMS` ids (PLATFORMS ∪ KNOWN_BUILD_PLATFORMS) has no `package.json` under '
+      + '`dist/core/builder/platforms/`.',
+    matches: /Unsupported platform \S+ for build command/i,
+  },
+  {
+    id: 'declaration-silent',
+    symptom: '`npm run build:declaration` prints an `Input file … not found.` error but exits 0, and '
+      + '`bin/.declarations/cc.d.ts` never appears',
+    cause: 'The declaration bundler catches its own failure and only logs it, so the npm script still '
+      + 'exits 0. The exit code cannot be trusted here — only the artefacts can.',
+    fix: 'check `bin/.declarations/cc.d.ts` and `cc.editor.d.ts` exist; if not, run '
+      + '`npm run build:declaration` in the engine checkout and read its stderr, then call `cocos_doctor`',
+    automatic: '`cocos_doctor` reports missing declarations from `requiredFiles`, so the gap surfaces '
+      + 'there even though npm exited 0.',
+    matches: /Input file .* not found\./i,
+  },
 ]
 
 /** The project the tools default to, as the prompt should name it. */
@@ -160,9 +192,9 @@ function describeEngine(snapshot: EnvironmentSnapshot | undefined): string {
 /**
  * Build the section text for the current process state.
  *
- * Kept under {@link MAX_PROMPT_LINES} lines by construction: the eight playbook
- * rows are one line each, so the shape of the text is fixed no matter how long
- * the individual sentences get.
+ * Kept under {@link MAX_PROMPT_LINES} lines by construction: the playbook rows
+ * are one line each, so the shape of the text is fixed no matter how long the
+ * individual sentences get.
  */
 export function buildCocosPromptText(): string {
   const snapshot = peekEnvironment()
@@ -173,12 +205,14 @@ export function buildCocosPromptText(): string {
     '',
     'Run these in order; each step needs the one before it:',
     '1. cocos_doctor — Node ABI, CLI, engine, toolchain. Run it first whenever anything fails.',
-    '2. cocos_create — scaffold a project; it also creates the start scene.',
-    '3. cocos_scene_create | cocos_scene_node | cocos_scene_query — build the scene graph.',
-    '4. cocos_build — asynchronous (web-mobile by default); returns a task id and pushes the result '
+    '2. cocos_configure_env — only when step 1 found no CLI or no engine: pass the two checkouts. A '
+      + 'fresh install lives under `DSH-Data\\cocos` (`cocos-cli-main` + `engine-src`); the CLI reads '
+      + '`enginePath` from its own `config.local.json`.',
+    '3. cocos_create — scaffold a project; it also creates the start scene.',
+    '4. cocos_scene_create | cocos_scene_node | cocos_scene_query — build the scene graph.',
+    '5. cocos_build — asynchronous (web-mobile by default); returns a task id and pushes the result '
       + 'back into the conversation.',
-    '5. cocos_preview — serve the build output at a local URL.',
-    '',
+    '6. cocos_preview — serve the build output at a local URL.',
     'Traps:',
     '- A scaffolded project has no scene, and the build then fails with '
       + '`Build parameter startScene("") validation failed` (exit 34). `cocos_create` creates one; if '
@@ -188,12 +222,11 @@ export function buildCocosPromptText(): string {
       + 'the system Node 25 reports ABI 141. Leave `nodePath` unset.',
     '- Paths may contain spaces and Chinese characters: pass them as tool arguments, never as a shell '
       + 'string.',
-    '',
     'When it breaks, the cause is almost always one of these — `cocos_doctor` prints the exact '
       + 'commands and their working directories:',
     ...FAILURE_PLAYBOOK.map((mode) => `- ${mode.symptom} → ${mode.fix}`),
     '',
-    'The MCP server exposes ~105 scene and asset tools that are NOT registered here. When the five '
+    'The MCP server exposes ~105 scene and asset tools that are NOT registered here. When the six '
       + 'steps above are not enough, call `cocos_mcp_list` with a keyword (particle, animation, '
       + 'physics, asset, configuration), then `cocos_mcp_call` with the exact tool name.',
   ]
@@ -243,8 +276,17 @@ export function registerSystemPrompt(
  * @param text — the failure text (message, log line, or reason).
  */
 export function explainFailure(text: string): FailureMode | undefined {
+  // Scan line by line instead of testing the whole blob: status output mixes a
+  // benign `[WARN] … will use default value` fallback with an unrelated real
+  // failure, and one `test()` over the blob lets either one speak for the other.
+  const lines = text
+    .split(/\r?\n/)
+    // Cocos reports parameter fallbacks as WARN + "will use default value" and then
+    // builds fine. Those lines are never a failure, whatever parameter they name.
+    .filter((line) => !/will use default value/i.test(line))
   for (const mode of FAILURE_PLAYBOOK) {
-    if (mode.matches?.test(text) === true) return mode
+    if (mode.matches === undefined) continue
+    if (lines.some((line) => mode.matches!.test(line))) return mode
   }
   return undefined
 }

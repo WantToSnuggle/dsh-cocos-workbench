@@ -238,10 +238,10 @@ check(
   `${assembly.sections.length} sections`,
 )
 check(
-  'the assembled prompt carries the five-step pipeline',
-  promptText.includes('cocos_doctor') && promptText.includes('cocos_create')
-  && promptText.includes('cocos_scene_create') && promptText.includes('cocos_build')
-  && promptText.includes('cocos_preview'),
+  'the assembled prompt carries the six-step pipeline',
+  promptText.includes('cocos_doctor') && promptText.includes('cocos_configure_env')
+  && promptText.includes('cocos_create') && promptText.includes('cocos_scene_create')
+  && promptText.includes('cocos_build') && promptText.includes('cocos_preview'),
 )
 check(
   'the assembled prompt does not enumerate the MCP catalogue',

@@ -33,6 +33,8 @@ import { readLocalOverrides, writeLocalOverrides } from '../env/env-config.js'
 import { readPatchRowPaths, restorePatchBackup, writePatchRowPaths } from '../env/patch-row.js'
 import { clearEnvironmentCache, resolveEnvironment } from '../env/resolver.js'
 import { COCOS_CONFIGURE_ENV } from '../gating/names.js'
+import { getMcpService, hasMcpService } from '../mcp.js'
+import type { DaemonReclaim } from '../mcp.js'
 
 /** How long the post-write re-probe may take. */
 const REPROBE_TIMEOUT_MS = 15_000
@@ -64,6 +66,32 @@ function validate(path: string | null, kind: 'cli' | 'engine'): ValidationView {
 function engineVersionSupported(snapshot: EnvironmentSnapshot): boolean {
   const version = snapshot.engine.version
   return version !== null && matchEngineVersion(version, snapshot.compatibility)
+}
+
+/**
+ * Stop the daemons that were spawned with the environment as it was before this
+ * call, so the next scene/build call talks to a server that sees the new paths.
+ *
+ * `ensureRunning` reuses a `ready` daemon without re-reading the environment
+ * (`src/daemon/manager.ts`), so without this the model points `cocos_configure_env`
+ * at the new checkout and keeps getting errors from the old one — the "I fixed the
+ * paths and it still fails" loop. A daemon that is serving a call right now (a
+ * build holds it `busy` for minutes) is left alone and reported instead.
+ *
+ * Never throws: a plugin that is not active, or a teardown failure, must not turn
+ * a successful configuration write into a failed tool call.
+ */
+async function reclaimDaemons(): Promise<{ stopped: string[]; kept: DaemonReclaim['kept']; note: string | null }> {
+  if (!hasMcpService()) {
+    return { stopped: [], kept: [], note: 'the MCP service is not active, so no daemon was restarted' }
+  }
+  try {
+    const reclaimed = await getMcpService().stopForEnvironmentChange()
+    return { stopped: reclaimed.stopped, kept: reclaimed.kept, note: null }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return { stopped: [], kept: [], note: `the running daemons could not be stopped (${reason}); call cocos_mcp_status with action "restart"` }
+  }
 }
 
 /** The tool definition. */
@@ -187,6 +215,37 @@ export const configureEnvTool = defineTool({
           },
         },
         cache: { type: 'string', description: 'fresh when the re-probe recomputed, cached when it reused a snapshot.' },
+        daemons: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            'What happened to the already-running Cocos MCP servers, which were started with the previous paths.',
+          properties: {
+            stopped: {
+              type: 'array',
+              description: 'Projects whose daemon was stopped; the next tool call spawns a server on the new paths.',
+              items: { type: 'string' },
+            },
+            kept: {
+              type: 'array',
+              description:
+                'Projects left running because a call was in flight (e.g. a build); restart them once it finishes.',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  projectPath: { type: 'string', description: 'The project that is still being served.' },
+                  state: { type: 'string', description: 'Daemon state, e.g. busy or starting.' },
+                  inflight: { type: 'number', description: 'How many calls were in flight.' },
+                },
+              },
+            },
+            note: {
+              oneOf: [{ type: 'string' }, { type: 'null' }],
+              description: 'Set when the daemons could not be reclaimed, with the reason.',
+            },
+          },
+        },
       },
     },
     render(_args, value) {
@@ -222,6 +281,7 @@ export const configureEnvTool = defineTool({
           warnings: [],
         },
         cache: 'cached',
+        daemons: { stopped: [], kept: [], note: null },
       }
     }
 
@@ -258,6 +318,7 @@ export const configureEnvTool = defineTool({
           warnings: [],
         },
         cache: 'cached',
+        daemons: { stopped: [], kept: [], note: null },
       }
     }
 
@@ -295,6 +356,15 @@ export const configureEnvTool = defineTool({
         + 'carries the new value until someone edits the row'
     const ok = localWrite.written && snapshot.cli !== null
 
+    // Step 5: the daemons are still running on the *old* paths. Stop them so the
+    // next scene/build call spawns a server that reads the new environment.
+    // Gated on the local override actually landing, not on the patch row: a
+    // read-only or absent cordis.patch.yml leaves the row unwritten while the
+    // local override — the file this process reads — is in force.
+    const reclaim = localWrite.written
+      ? await reclaimDaemons()
+      : { stopped: [], kept: [], note: null }
+
     const lines: string[] = []
     if (ok) {
       lines.push('Environment configured and re-probed in this session.')
@@ -309,6 +379,16 @@ export const configureEnvTool = defineTool({
     lines.push(`  patch row: ${patchState === 'yes' ? 'written' : `not written — ${patchWrite.reason ?? 'unknown reason'}`}`)
     lines.push(`  local override: ${localState === 'yes' ? `written to ${localWrite.path ?? '(unknown)'}` : `not written — ${localWrite.reason ?? 'unknown reason'}`}`)
     if (shadowedBy !== null) lines.push(`  note: ${shadowedBy}`)
+    if (reclaim.stopped.length > 0) {
+      lines.push(`  daemons: stopped ${reclaim.stopped.length} running server(s); the next call starts one on the new paths`)
+    } else if (reclaim.kept.length > 0) {
+      lines.push(`  daemons: kept ${reclaim.kept.length} server(s) that are serving a call right now — the new paths apply after they finish`)
+      for (const entry of reclaim.kept) {
+        lines.push(`    ${entry.projectPath} (${entry.state}, ${entry.inflight} call(s) in flight)`)
+      }
+      lines.push('  next step: once the running build finishes, call cocos_mcp_status with action "restart" to pick up the new paths')
+    }
+    if (reclaim.note !== null) lines.push(`  daemons: ${reclaim.note}`)
     for (const warning of snapshot.warnings) lines.push(`  warning: ${warning}`)
     for (const error of snapshot.errors) lines.push(`  error: ${error}`)
 
@@ -340,6 +420,7 @@ export const configureEnvTool = defineTool({
         warnings: snapshot.warnings,
       },
       cache: snapshot.cache,
+      daemons: { stopped: reclaim.stopped, kept: reclaim.kept, note: reclaim.note },
     }
   },
   presentCall(args) {

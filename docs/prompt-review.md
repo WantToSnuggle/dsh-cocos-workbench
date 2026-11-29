@@ -346,18 +346,26 @@ negative control (web-mobile package.json missing): ["web-mobile"]   ← 该报�
 
 **为什么不用 `gift.bundle` 做匹配串**：`gift.bundle` 是 `@cocos/tfig` 的**函数调用点**（`engine-src/node_modules/@cocos/ccbuild/modules/dts-bundler/lib/index.js:293`：`const giftResult = gift.bundle({`），不是错误文案——拿它做 `matches` 会命中正常 stack trace 里的调用帧。`@cocos/tfig` 真实抛出的错误串只有三类：`Input file ${inputs} not found.`（`build/gift.js:49`）/ `'entries' is not specified.`（`:89`）/ `Entry ${entryModuleName}: ${entryModuleId} is not found.`（`:136`）。其中只有第一类能唯一指向"声明构建失败"，所以 `matches` 只取 `Input file … not found.`。**不要**用 `@cocos/tfig` 或裸 `is not found.` 做匹配（前者会命中正常 stack trace，后者会命中 `Entry cc:3d: is not found.` 这类无关行）。上一轮会话里的字面串 `gift.bundle 找不到 d.ts` 是对话中的转述、源码里不存在该文案，无法复现，**不能进 `matches`**。
 
-#### 配套 doctor 文案：**不需要新增**
-`missing.declarations` 分支（`src/env/fixes.ts:435-441`）已经存在，且 note 已正确写明"Run it in the ENGINE checkout (cocos-creator), not in cocos-cli: the script exists only there"（实测 CLI 的 `package.json` 里确实没有 `build:declaration`）。只需在 problem 文案里补一句"exit code 0 不代表成功"：
+#### 配套 doctor 文案：补一句「exit code 0 不代表成功」【已落地】
+`missing.declarations` 分支（`src/env/fixes.ts:444-452`）已经存在，且 note 已正确写明"Run it in the ENGINE checkout (cocos-creator), not in cocos-cli: the script exists only there"（实测 CLI 的 `package.json` 里确实没有 `build:declaration`）。只需在 problem 文案里补一句"exit code 0 不代表成功"。
 
-old（`src/env/fixes.ts:435-441` 的 problem 部分）
+> **落地状态（0.0.3 已验证）**：`src/env/fixes.ts:445-447` 的 problem 现在是
+> `` `The engine at ${engineRoot} is missing TypeScript declarations: ${…}. The declaration bundler logs its own failures without failing the npm script, so exit code 0 proves nothing here.` ``
+> （注意实际措辞是 `missing TypeScript declarations`，不是本文早期稿的 `missing declaration output`）。
+> 由 `scripts/verify-doctor.mjs` 的 `half-engine: the missing declarations point at build:declaration and warn that exit 0 proves nothing` 钉住：断言 `runsIn(...)` **且** `/exit code 0 proves nothing/.test(fix.problem)`。
+> 负控实测：删掉该句 → 86/96 变 85/96 且只有这一条翻红；还原后回 86/96。
+
+old（`src/env/fixes.ts:444-452` 的 problem 部分，改前）
 ```ts
-      `The engine at ${engineRoot} is missing declaration output: ${…}.`,
+      `The engine at ${engineRoot} is missing TypeScript declarations: ${…}.`,
 ```
-new
+new（已落地）
 ```ts
-      `The engine at ${engineRoot} is missing declaration output: ${…}. The declaration bundler `
+      `The engine at ${engineRoot} is missing TypeScript declarations: ${…}. The declaration bundler `
       + 'logs its own failures without failing the npm script, so exit code 0 proves nothing here.',
 ```
+
+**为什么必须按产物判定**：`@cocos/ccbuild` 的 dts-bundler 在 `catch` 里只 `console.error` 不 `throw`，所以 `npm run build:declaration` 可以在**没有任何产物**的情况下以 exit 0 结束。exit code 在这一步是**反指标**。
 
 ---
 

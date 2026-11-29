@@ -6,3 +6,4 @@ lib/
 *.tgz
 .dsh-backup/
 .agent-teams/
+.verify-t*/

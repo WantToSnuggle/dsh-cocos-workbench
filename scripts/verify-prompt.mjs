@@ -12,9 +12,9 @@
  *   2. exactly one section is contributed, at an order inside the tool-guidance
  *      band (100-199), after the persona;
  *   3. the rendered text stays within the 30-line budget from design §8.7;
- *   4. the text carries the five pipeline steps, the three traps, and a pointer
+ *   4. the text carries the six pipeline steps, the three traps, and a pointer
  *      to `cocos_mcp_list` — and does NOT enumerate the 105 MCP tools;
- *   5. all eight failure modes from design §9 are present, each with a fix;
+ *   5. all ten failure modes from design §9 are present, each with a fix;
  *   6. the section follows the environment: once a snapshot exists, the engine
  *      version and path appear;
  *   7. unloading the plugin removes the section again.
@@ -108,12 +108,13 @@ check(
 
 for (const [step, tool] of [
   ['1.', 'cocos_doctor'],
-  ['2.', 'cocos_create'],
-  ['3.', 'cocos_scene_create'],
-  ['4.', 'cocos_build'],
-  ['5.', 'cocos_preview'],
+  ['2.', 'cocos_configure_env'],
+  ['3.', 'cocos_create'],
+  ['4.', 'cocos_scene_create'],
+  ['5.', 'cocos_build'],
+  ['6.', 'cocos_preview'],
 ]) {
-  check(`the pipeline names step ${step} ${tool}`, text.includes(tool), tool)
+  check(`the pipeline names step ${step} ${tool}`, text.includes(`${step} ${tool}`), tool)
 }
 
 check(
@@ -139,7 +140,7 @@ check(
 )
 
 // 5. The failure playbook (design §9).
-check('the playbook has all eight modes', FAILURE_PLAYBOOK.length === 8, `${FAILURE_PLAYBOOK.length} modes`)
+check('the playbook has all ten modes', FAILURE_PLAYBOOK.length === 10, `${FAILURE_PLAYBOOK.length} modes`)
 const EXPECTED_IDS = [
   'system-node',
   'engine-uncompiled',
@@ -149,6 +150,8 @@ const EXPECTED_IDS = [
   'daemon-crash',
   'build-timeout',
   'path-encoding',
+  'platform-unregistered',
+  'declaration-silent',
 ]
 for (const id of EXPECTED_IDS) {
   const mode = FAILURE_PLAYBOOK.find((entry) => entry.id === id)

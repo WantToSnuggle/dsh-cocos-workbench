@@ -127,7 +127,9 @@ const statusTool = defineTool({
         for (const line of (daemon.logTail ?? []).slice(-5)) lines.push(`  | ${line}`)
       }
       // A daemon that died for a recognisable reason gets its repair command.
-      const hint = failureHint(lines.join(' '))
+      // Newline, not space: explainFailure scans line by line, and a single-line blob
+      // would make one logTail entry's WARN accuse a successful status.
+      const hint = failureHint(lines.join('\n'))
       if (hint !== '') lines.push(hint)
       return [{ type: 'text', text: lines.join('\n') }]
     },
@@ -416,7 +418,10 @@ const callTool = defineTool({
         const head = `${value.name} failed${value.code === undefined ? '' : ` (code ${value.code})`}: ${reason}`
         // A recognised failure mode carries its repair command, so the model
         // does not have to re-read the system prompt to know what to do next.
-        const hint = failureHint(`${value.reason ?? ''} ${value.text}`)
+        // Same reason as the status render above: keep the boundary between the
+        // transport reason and the payload text, so the line filter cannot discard
+        // a real error just because it shared a line with a benign WARN.
+        const hint = failureHint([value.reason ?? '', value.text].filter((s) => s !== '').join('\n'))
         return [{ type: 'text', text: hint === '' ? head : `${head}\n${hint}` }]
       }
       const payload = value.data === undefined ? value.text : JSON.stringify(value.data, null, 2)

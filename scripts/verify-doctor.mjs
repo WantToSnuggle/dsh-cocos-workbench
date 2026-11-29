@@ -27,8 +27,9 @@
  *   4. half-installed engine — an engine tree that was never compiled must
  *      produce the `compiler:engine` and `build:declaration` commands, each with
  *      its own working directory;
- *   5. half-installed CLI — a checkout without `config.local.json` and without
- *      `static/tools` must produce `setup:cli` and `download-tools`;
+ *   5. half-installed CLI — a checkout without `config.local.json` gets
+ *      guidance for that file (no `setup:cli` runs it: the script only reads
+ *      it), and a checkout without `static/tools` gets `download-tools`;
  *   6. missing project — the CLI's ENOENT is merged into `errors`, and the tool
  *      still returns a complete report instead of throwing;
  *   9. no CLI anywhere — the repair step must be *configuration guidance*
@@ -245,6 +246,25 @@ function runsIn(value, directory, command) {
   )
 }
 
+/**
+ * Find the fix that tells the agent to *write* something under `directory`.
+ *
+ * A fix that merely mentions a command name is not enough: guidance text often
+ * says which command does **not** perform the step ("`setup:cli` only reads
+ * this file"), so matching on a substring alone would pass on a sentence that
+ * states the opposite. Guidance is identified structurally instead — no
+ * `agentAction`, hence nothing the runtime can execute — and the needle has to
+ * appear in the instructions the agent is meant to follow.
+ */
+function guidanceIn(value, directory, needle) {
+  return (value?.fixes ?? []).find(
+    (fix) =>
+      fix.agentAction === undefined
+      && fix.command.includes(needle)
+      && samePath(fix.cwd, directory),
+  )
+}
+
 try {
   const healthy = await runDoctor({ projectPath: PROJECT })
   check('healthy: the tool does not fail', healthy.result.isError === false, healthy.text.split('\n')[0])
@@ -418,8 +438,14 @@ try {
     commandsOf(halfEngine.value).find((command) => command.includes('compiler:engine')),
   )
   check(
-    'half-engine: the missing declarations point at build:declaration in the ENGINE checkout',
-    runsIn(halfEngine.value, fakeEngine, 'build:declaration'),
+    'half-engine: the missing declarations point at build:declaration and warn that exit 0 proves nothing',
+    runsIn(halfEngine.value, fakeEngine, 'build:declaration')
+    // The bundler logs its failures without failing the npm script, so a green
+    // exit code is the trap this文案 has to name. Pinned here because nothing
+    // else in the suite reads the problem text.
+    && (halfEngine.value?.fixes ?? []).some(
+      (fix) => fix.command.includes('build:declaration') && /exit code 0 proves nothing/.test(fix.problem),
+    ),
     commandsOf(halfEngine.value).find((command) => command.includes('build:declaration')),
   )
   check(
@@ -442,10 +468,16 @@ try {
     bareCli.value?.cliPath === fakeCli,
     bareCli.value?.cliPath,
   )
+  // `config.local.json` cannot be created by any npm script — `setup:cli` only
+  // reads it — so the report must hand the agent the file's contents and its
+  // location as guidance, not an executable `setup:cli` step.
+  const configGuidance = guidanceIn(bareCli.value, fakeCli, 'config.local.json')
   check(
-    'half-cli: a missing config.local.json suggests setup:cli in the CLI checkout',
-    runsIn(bareCli.value, fakeCli, 'setup:cli'),
-    commandsOf(bareCli.value).find((command) => command.includes('setup:cli')),
+    'half-cli: a missing config.local.json is hand-create guidance, not a setup:cli run',
+    configGuidance !== undefined && configGuidance.agentAction === undefined,
+    configGuidance === undefined
+      ? 'no fix in the CLI checkout mentions config.local.json'
+      : `agentAction=${String(configGuidance.agentAction)} :: ${configGuidance.command.split('\n')[0]}`,
   )
   check(
     'half-cli: a missing static/tools suggests download-tools in the CLI checkout',

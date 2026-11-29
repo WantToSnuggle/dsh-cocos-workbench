@@ -4,7 +4,7 @@
 
 > 项目名 `dsh-cocos-workbench`。npm 包名、插件 `name` 导出、profile patch 的 `name` 字段、
 > HTTP 路由前缀 `/plugins/dsh-cocos-workbench` 全部与项目名一致。
-> 本地开发装的是 `0.0.2-dev.N` 这类预发布版本号，与 npm 上的正式版本分开；发布时去掉 `-dev.N`。
+> 本地开发装的是 `0.0.3-dev.N` 这类预发布版本号，与 npm 上的正式版本分开；发布时去掉 `-dev.N`。
 
 DeepSeek Harness 插件：把 Cocos Creator 项目的创建、构建、预览与 MCP 场景工具接进 DSH，
 目标是「一句话到可运行产物」。
@@ -13,7 +13,7 @@ DeepSeek Harness 插件：把 Cocos Creator 项目的创建、构建、预览与
 已注册 **13 个工具**：`cocos_doctor`（第零层环境检查）、`cocos_find_env`（校验用户给的候选目录）、
 `cocos_configure_env`（把路径写进配置并立刻复探）、`cocos_create`（从零建一个**可构建**的项目）、
 3 个场景工具、`cocos_build`（异步构建）、`cocos_preview`（本地静态预览）、3 个 MCP 桥工具与
-`cocos_ping`，并向系统提示注入一段 27 行的 Cocos 使用说明（见「[系统提示](#系统提示模型引导)」）。
+`cocos_ping`，并向系统提示注入一段 28 行的 Cocos 使用说明（见「[系统提示](#系统提示模型引导)」）。
 工具与这段提示都可以**按会话**关掉——`/cocos off` 只影响当前会话，
 见「[会话级开关](#会话级开关cocos)」。
 
@@ -177,16 +177,16 @@ cocos_create  →  cocos_build  →  cocos_preview
 | --- | --- |
 | section name | `dsh-cocos-workbench:cocos` |
 | order | `120`（dsh-system-prompt 的 tool-guidance 区间 100-199，排在 persona `0` 与 harness identity `-100` 之后） |
-| 行数 | 27 行（`MAX_PROMPT_LINES = 30`，`verify:prompt` 会断言不超） |
+| 行数 | 28 行（`MAX_PROMPT_LINES = 30`，`verify:prompt` 会断言不超） |
 
 内容只有四块，**不含任何 MCP 工具清单**：
 
 1. **当前项目与引擎** —— `Project: <path or "not probed yet — call cocos_doctor">`、
    `Engine: v<version> (sdk <revision>) at <path>`。
-2. **五步流水线** —— `cocos_doctor` → `cocos_create` → 三个场景工具 → `cocos_build` → `cocos_preview`。
+2. **六步流水线** —— `cocos_doctor` → `cocos_configure_env`（仅当第 1 步没找到 CLI/引擎）→ `cocos_create` → 三个场景工具 → `cocos_build` → `cocos_preview`。
 3. **三条陷阱** —— 空项目构建报 `startScene("")`（exit 34）；系统 Node 的 ABI 141 与 Cocos 原生模块的
    ABI 137 冲突（**不要**设 `nodePath`、不要用全局 `cocos`）；中文与空格路径只走工具参数。
-4. **失败模式摘要** —— 见下节 8 条，每条一行 `症状 → 修复`。
+4. **失败模式摘要** —— 见下节 10 条，每条一行 `症状 → 修复`。
 5. 末尾一句指向 `cocos_mcp_list` / `cocos_mcp_call`，并明确「~105 tools NOT registered here」。
 
 `text` 用的是**函数而不是字符串**：`section()` 的 provider 在每次 assembly 时求值，
@@ -200,7 +200,7 @@ cocos_create  →  cocos_build  →  cocos_preview
 
 ### 失败模式与修复（`FAILURE_PLAYBOOK`）
 
-`src/prompt.ts` 的 `FAILURE_PLAYBOOK` 把设计文档 §9 的八种失败模式写成结构化数据
+`src/prompt.ts` 的 `FAILURE_PLAYBOOK` 把设计文档 §9 的十种失败模式写成结构化数据
 （`id` / `symptom` / `cause` / `fix` / `automatic`），一处定义、三处使用：
 
 - 渲染进系统提示（每条一行 `症状 → 修复`）；
@@ -213,20 +213,22 @@ cocos_create  →  cocos_build  →  cocos_preview
 | --- | --- | --- |
 | `system-node` | `NODE_MODULE_VERSION 137 vs 141` | 探测层直接拒绝 ABI 不匹配的 Node，`cocos_doctor` 报错并要求移除 `nodePath` |
 | `engine-uncompiled` | `requiredFiles` 缺 `bin/*.js` 或 `.declarations/` | `cocos_doctor` 同时给出两条命令：CLI 根 `npm run compiler:engine`、引擎根 `npm run build:declaration` |
-| `toolchain-missing` | `static/tools` 不完整 / 构建末期找不到可执行文件 | `cocos_doctor` 点名缺失工具并建议 `npm run setup:cli`（它内含 `download-tools`） |
+| `toolchain-missing` | `static/tools` 不完整 / 构建末期找不到可执行文件 | `cocos_doctor` 点名缺失工具，给出的是 `npm run download-tools`（cwd = CLI 根；`setup:cli` 末尾也会跑到它，但 doctor 给的是这一条）；已存在的条目不重下，要重下得先删 `static/tools` 下对应目录——它没有 `--force` |
 | `empty-project` | `Build parameter startScene("") validation failed`（exit 34） | `cocos_create` 建骨架时顺手建启动场景；`cocos_build` 的失败文案会提示补 `cocos_scene_create` |
 | `port-conflict` | `EADDRINUSE` 或握手超时 | 拉起前先挑空闲端口（9527 → 随机 10000-60000），`cocos_mcp_status` 回报实际端口 |
 | `daemon-crash` | `cocos_mcp_call` 传输错误 / 握手超时 | 每个失败预算自动重启 1 次；用尽后构建降级到冷路径，`cocos_mcp_status { restart: true }` 可手动重置 |
 | `build-timeout` | 任务以 `build.timeout` 结束 | 10 分钟上限，到点杀进程树并**保留 `logPath`**，提示读日志再重试 |
 | `path-encoding` | 明明存在的路径报 `ENOENT` / `spawn EINVAL` | 所有 spawn 一律 argv 数组、不经 shell；这条**故意没有自动匹配**——`ENOENT` 无法与真的缺文件区分 |
+| `platform-unregistered` | `Unsupported platform <id> for build command!` | `cocos_doctor` 按 `CLI_PLATFORMS` 逐个查 `dist/core/builder/platforms/<id>/package.json`，缺了就建议 `npm run build:platform-views`（只重发平台资产）或整跑 `npm run build` |
+| `declaration-silent` | `build:declaration` 打出 `Input file … not found.` 却 exit 0、`cc.d.ts` 不出现 | `cocos_doctor` 的 `requiredFiles` 会点名缺哪两个声明文件——**退出码在这里不可信**，只能按产物是否存在判定 |
 
-`verify:prompt` 断言这 8 条 id 齐全、四字段非空、8 条 `fix` 都出现在渲染文本里，
+`verify:prompt` 断言这 10 条 id 齐全、四字段非空、10 条 `fix` 都出现在渲染文本里，
 并且三条有代表性的错误串（ABI、`startScene`、`EADDRINUSE`）能被 `explainFailure` 命中，
 而无关错误串必须返回 `undefined`（不硬套最像的那条）。
 
 ### 会话级开关（`/cocos`）
 
-13 个工具的 schema 约 9–10 KB/步（`cocos_doctor` 一个就约 900 字符），27 行系统提示也只在
+13 个工具的 schema 约 9–10 KB/步（`cocos_doctor` 一个就约 900 字符），28 行系统提示也只在
 真做 Cocos 任务的会话里有意义。所以插件提供一个**按会话**的开关：不需要时不注册、不改
 profile、不换 agent preset——只在**那个会话的 scope** 上叠一层 restriction。
 
@@ -275,7 +277,7 @@ still running.` 等构建结束再敲一次即可。
 和杀进程（贵、要等）被分成两个动作，`off` 默认只做前者。
 
 **隐藏的是什么。** 两样一起走：13 个 `cocos_*` 工具的 schema 从工具表里消失，
-`dsh-cocos-workbench:cocos` 那段 27 行系统提示同时变成空串（`registerSystemPrompt` 的 `text`
+`dsh-cocos-workbench:cocos` 那段 28 行系统提示同时变成空串（`registerSystemPrompt` 的 `text`
 是 provider，按 `assembleCtx.scope` 决定返回正文还是空串——section 本身无条件注册）。
 **从下一步生效**：当前这一步模型看到的工具表，是进入这一步时就算好的。
 
@@ -471,7 +473,7 @@ dsh-cocos-workbench/
 │   └── zh.json           # 中文界面读这份；缺键回落 en
 ├── tsconfig.json         # tsc 从 src/ 编到 lib/（NodeNext + declaration）
 ├── src/index.ts          # 插件入口：name / inject / Config / apply(ctx)
-├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（8 条失败模式）+ failureHint
+├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（10 条失败模式）+ failureHint
 ├── src/gating/           # 会话级开关（/cocos 命令 + 每个 agent 一层 deny mask）
 │   ├── names.ts          # 13 个工具名的单一真相来源（9 个注册点都从此导入）
 │   ├── types.ts          # GateMode / GateSource / GateDecision / AppliedGate
@@ -545,7 +547,7 @@ dsh-cocos-workbench/
 ├── lib/                  # 构建产物（tsc 输出，已 gitignore）
 └── scripts/
     ├── verify-load.mjs   # 验证 1：手搭 Cordis 上下文，验证 apply + 注册 + 派发 + 卸载
-    ├── verify-prompt.mjs # 验证 1b：系统提示 section（行数 / 内容 / 8 条失败模式 / 卸载）
+    ├── verify-prompt.mjs # 验证 1b：系统提示 section（行数 / 内容 / 10 条失败模式 / 卸载）
     ├── verify-gating.mjs # 验证 1c：会话级开关（restrict 遮挡 / 命令 / 父子继承 / 提示同步 / 卸载）
     ├── verify-install-root.mjs # 验证 1d：安装根选盘（纯函数穷举 / 真实主机 / 虚拟盘树 / D 组负控）
     ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 21 组场景（健康 / 半装 / 修复建议 / 固定安装根 / 两个环境工具）
@@ -661,8 +663,8 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 
 | 脚本 | 断言数 | 耗时量级 | 说明 |
 | --- | --- | --- | --- |
-| `verify-load.mjs` | 39 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
-| `verify-prompt.mjs` | 38 | 秒 | 系统提示 section 与 8 条失败模式 |
+| `verify-load.mjs` | 40 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
+| `verify-prompt.mjs` | 41 | 秒 | 系统提示 section 与 10 条失败模式 |
 | `verify-gating.mjs` | 71 | 秒 | 会话级开关：restrict 遮挡、`/cocos` 命令、父子继承、提示同步、`off --stop` 参数解析 |
 | `verify-doctor.mjs` | 96 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
 | `verify-install-root.mjs` | 33 | 毫秒 | 安装根选盘的全部规则：A 组 10 条用注入探针穷举 `pickInstallDrive()`（首选盘在 / 只有 C / C+E / 只有 E / 全缺→退回首选 / 短路顺序与调用次数），B 组 8 条钉住真实主机上的描述式接口（路径、`exists` 是真 stat 而非常量、`drive` 从最终路径反推、`DSH_DATA_ROOT` 作用域一个盘根都不碰），C 组 10 条在**虚拟盘树**上钉住换盘结果、既有安装根仍能被找到、`drive` 与 `path` 永远一致、以及记忆化返回同一对象，**D 组 5 条负控**证明同一条断言在假盘上会真的变红（把 `preferredPath` 短路回 `PREFERRED_DRIVE` 立刻 29/33 exit 1） |
@@ -684,19 +686,19 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
-| **`verify:all` 合计** | **673** | **约 7-9 分钟**（实测 344-429 s） | 上面十一条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
-| **`verify` 合计** | **923** | 约 3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-install-root.mjs` 的 33 条、`verify-blank-panel.mjs` 的 15 条 H 组、`verify-doctor.mjs` 的换盘场景（+13）后由 862 变为 923 |
+| **`verify:all` 合计** | **677** | **约 7-9 分钟**（实测 344-429 s） | 上面十一条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s） |
+| **`verify` 合计** | **927** | 约 3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-install-root.mjs` 的 33 条、`verify-blank-panel.mjs` 的 15 条 H 组、`verify-doctor.mjs` 的换盘场景（+13）后由 862 变为 923，再因 `verify-prompt.mjs` 从 38 条增到 41 条（十条失败模式 + 六步流水线逐条钉编号）而变为 926，0.0.3 又因 `verify-load.mjs` 增加「构建通知的 source kind 是 producer-owned 的冻结常量」一条而变为 927 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 673 + 69 + 568 + 233 = **约 1543 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收、工作台与实时预览）= 677 + 69 + 568 + 233 = **约 1547 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
 > 注意 `verify:all` 与 `verify` 有 8 条重叠（`build` / load / prompt / gating / install-root / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1543 是「`verify:all` 十一条 + 验收 + 七条工作台 +
+> 所以「全部跑一遍」不等于两个合计相加；上面 1547 是「`verify:all` 十一条 + 验收 + 七条工作台 +
 > 实时预览五条」的去重总和（七条工作台与实时预览五条都不在 `verify:all` 里，所以直接相加不会重复）。
 > 七条工作台脚本合计 93 + 51 + 31 + 145 + 82 + 83 + 83 = **568**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
 > （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1543 + 44 = 1587）。
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1547 + 44 = 1591）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -712,10 +714,10 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
 - `verify-load.mjs` 直接 `new Context()`，手工 `await ctx.plugin(SystemPrompt)` /
   `await ctx.plugin(ToolRuntime)`，再 `await ctx.plugin(plugin)`。它证明 `apply` 会执行、
   工具进得了注册表、`execute` 能派发、`dispose` 能干净注销。
-- `verify-prompt.mjs` 走真实的 `ctx.systemPrompt.assemble()` + `renderPrompt()`，38 条断言覆盖：
-  section 名字与 order 落在 100-199、**排在 persona 之后**、渲染文本 ≤30 行（实测 27 行）、
-  五步流水线各自的工具名都在、三条陷阱的关键词都在、**不含**任何 MCP 目录工具名
-  （`scene-create-node-by-type` / `scene-add-component` 必须不出现）、8 条失败模式 id 齐全
+- `verify-prompt.mjs` 走真实的 `ctx.systemPrompt.assemble()` + `renderPrompt()`，41 条断言覆盖：
+  section 名字与 order 落在 100-199、**排在 persona 之后**、渲染文本 ≤30 行（实测 28 行）、
+  六步流水线各自的工具名都在、三条陷阱的关键词都在、**不含**任何 MCP 目录工具名
+  （`scene-create-node-by-type` / `scene-add-component` 必须不出现）、10 条失败模式 id 齐全
   且 `fix` 都进了文本、`explainFailure` 对 ABI / `startScene` / `EADDRINUSE` 三种错误串
   命中且对无关串返回 `undefined`、探测前写 `not probed yet` 而 `resolveEnvironment()`
   之后自动出现引擎版本与路径、`dispose` 后 section 消失但 persona 仍在。
@@ -743,7 +745,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
      必须同时给出 `compiler:engine`（cwd = CLI 根）和 `build:declaration`（cwd = 引擎根）
      **两条不同 cwd 的命令**——它们分属两个仓库，混着写等于让人白跑；
   5. **half-cli** —— 假 `dist/cli.js` 直接 `exit 1`，必须降级为 warning 而不是崩，
-     并给出 `setup:cli` / `download-tools`；
+     并给出 `config.local.json` 的手建 guidance（含 `enginePath` 模板）与 `download-tools`；
   6. **missing-project** —— 不存在的项目路径，错误里必须回显 `ENOENT`；
   7. **cache** —— 同一上下文连调三次，依次 `fresh` → `cached` → `refresh` 后 `fresh`；
   8. **no-dsh-env** —— 删掉全部 `DSH_*` 变量后，`nodePath` 落在运行时布局里仍能定出 ABI 基准；
@@ -816,7 +818,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
   派发出去选中的是内置 Node 24（`nodeAbi === '137'`），而 `cocos_create` 能被真实注册表
   派发（用一次本地校验的调用，不落盘）。
   它还断言**系统提示真的进了真实装配结果**：`ctx.systemPrompt.assemble()` 里能找到
-  `dsh-cocos-workbench:cocos`（实测 16 个 section）、渲染文本含五步流水线、**不含** MCP 目录工具名，
+  `dsh-cocos-workbench:cocos`（实测 16 个 section）、渲染文本含六步流水线、**不含** MCP 目录工具名，
   且真实 `cocos_doctor` 跑过之后引擎行已经从 `not probed yet` 变成
   `Engine: v4.0.0-beta.2 at E:\A08_AIGC\game\OpenCocos\engine-src`。
   这一条是 `verify:prompt` 给不了的：后者用的是手工搭的上下文。
@@ -1328,7 +1330,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 `body.ok` / `body.code` / `body.message` / `body.hint`，`startsWith` 之类一次都没用。
 所以新增 `run.*` 码时，服务端改 `statusFor`，客户端不用动。
 
-### 工作台的八条失败模式（与 `FAILURE_PLAYBOOK` 一致）
+### 工作台的十条失败模式（与 `FAILURE_PLAYBOOK` 一致）
 
 工作台出问题时，症状与工具层是同一套（引擎、ABI、工具链、端口、路径编码）。
 下表与 `src/prompt.ts` 的 `FAILURE_PLAYBOOK` 逐条对应，`id` 就是模型侧看到的键：
@@ -1343,6 +1345,8 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 | `daemon-crash` | `cocos_mcp_call` 报 transport error 或握手超时 | `start-mcp-server` 子进程死了（引擎初始化失败 / OOM / 被杀） | 先修根因，再 `cocos_mcp_status { restart: true }` |
 | `build-timeout` | 构建任务以 `build.timeout` 结束 | 单次构建超过 10 分钟（冷启动 / 超大资源 / 卡住的工具） | 读失败任务的 `logPath`，修它指出的那一步，再重新构建 |
 | `path-encoding` | 路径明明存在却 `ENOENT`，或 `spawn EINVAL` | 路径里的中文/空格被拼成 shell 字符串 | 路径作为独立参数传，绝不拼成一个 shell 字符串 |
+| `platform-unregistered` | `Unsupported platform <id> for build command!` | CLI 的 `dist` 是残缺构建：`dist/core/builder/platforms/<id>/package.json` 缺失，平台因此没注册上；`npm run build` 会先清空 `dist`，所以一次被中断的 CLI 构建正好留下这个状态 | 在 cocos-cli 里重跑 `npm run build`（或只重发平台资产的 `npm run build:platform-views`），然后重新构建 |
+| `declaration-silent` | `npm run build:declaration` 打出 `Input file … not found.` 却以 exit 0 结束，`bin/.declarations/cc.d.ts` 始终不出现 | 声明打包器只 `console.error` 不抛错，npm 脚本因此仍以 0 退出——**退出码在这里不可信，只能按产物是否存在判定** | 检查 `bin/.declarations/cc.d.ts` 与 `cc.editor.d.ts` 是否存在；不在就在引擎 checkout 里重跑 `npm run build:declaration` 并读它的 stderr，然后调 `cocos_doctor` |
 
 工作台侧的自动兜底：ABI 不匹配**硬失败**而不是静默降级；端口被占自动换到
 10000–60000 的随机端口；daemon 挂了一次自动重启，额度用完则降级到冷 `cocos build` CLI 路径；
@@ -1687,7 +1691,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（`latest` 是 0.0.2，含 13 个工具与环境安装通道；本地开发请用下面的 `file:` 装法，源码里的版本号是 `0.0.2-dev.N`）：
+从 npm（`latest` 是 0.0.3，含 13 个工具与环境安装通道；本地开发请用下面的 `file:` 装法，源码里的版本号是 `0.0.3-dev.N`）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
@@ -2090,7 +2094,7 @@ dsh --profile web --dump-config | grep -A3 cocos4
 | 插件活着 | `cocos_ping` | `dsh-cocos-workbench 0.1.0 loaded (node v24.21.0, pid 34224)` |
 | 环境探测可用 | `cocos_doctor {project: ".../HelloCocos"}` | `Environment OK.` + node v24.21.0 (ABI 137) / cocos-cli 0.2.0-beta.2 / engine 4.0.0-beta.2 / required files PASS / toolchain complete |
 | 工具进了模型可见的工具表 | `cordis_inspect_query` → `host/Tool.listTools` | 158 个工具里含全部 **13 个 `cocos_*`**，description 与源码一致 |
-| 系统提示段也热挂上了 | 同一会话的系统提示里直接读 | 出现 `## Cocos Creator 4 (dsh-cocos-workbench)` 段（27 行），`Project:` 与 `Engine:` 已填上真实路径与 `v4.0.0-beta.2` |
+| 系统提示段也热挂上了 | 同一会话的系统提示里直接读 | 出现 `## Cocos Creator 4 (dsh-cocos-workbench)` 段（28 行），`Project:` 与 `Engine:` 已填上真实路径与 `v4.0.0-beta.2` |
 | 配置层没被污染 | `diff cordis.patch.yml.before cordis.patch.yml` | 逐字节相同（3557 行） |
 
 13 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_find_env`、
@@ -2178,7 +2182,7 @@ diff -u "$BASELINE/cordis.patch.yml.before" cordis.patch.yml   # 应该没有差
   常驻上下文的每一个 token 都要为每一轮付费，而 105 个工具的 schema 是 ~496 KB。
   用 `cocos_mcp_list` 按需发现。
 - **行数是硬约束。** `MAX_PROMPT_LINES = 30`，`verify:prompt` 与 `verify:dsh` 都断言。
-  8 条失败模式每条压成一行，就是为了让形状不随文案变长而漂移。
+  10 条失败模式每条压成一行，就是为了让形状不随文案变长而漂移。
 - **`text` 用 provider，不用字符串。** 提示要在第一次 `cocos_doctor` 之后自动带上引擎版本
   与路径；写成常量字符串就只能等插件重装。provider 读的是 `peekEnvironment()` 缓存快照，
   **不会**因为装配提示而触发一次探测。

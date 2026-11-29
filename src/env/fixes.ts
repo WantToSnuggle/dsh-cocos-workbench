@@ -17,7 +17,8 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
+import { missingPlatformPackages } from './doctor.js'
 import { profilePatchPath } from './profile.js'
 import type { EnvironmentSnapshot, FixSuggestion, RequiredFileCheck } from './types.js'
 
@@ -320,14 +321,22 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
   }
 
   if (!snapshot.cli!.configLocal.present) {
-    fixes.push(fix(
-      'The CLI has no config.local.json, so it has no local engine pointer and will only look in '
-      + 'packages/engine (which a source checkout does not have).',
-      cliRoot,
-      'setup:cli',
-      `${NPM_NOTE} This writes config.local.json from the interactive setup defaults; `
-      + 'alternatively create it by hand as {"enginePath": "<relative path to the engine>"}.',
-    ))
+    // `setup:cli` does NOT write this file (workflow/setup-dev.js only reads it), and it
+    // throws when the engine it points at is missing — so suggesting it here is both
+    // wrong and self-defeating. The file is one line of JSON; say so and stop.
+    fixes.push({
+      problem: 'The CLI has no config.local.json, so it has no local engine pointer and will only '
+        + 'look in packages/engine (which a source checkout does not have).',
+      cwd: cliRoot,
+      command: [
+        `Create ${join(cliRoot, 'config.local.json')} with:`,
+        '',
+        '  { "enginePath": "<path to the engine checkout, relative to the CLI root>" }',
+        '',
+        'The path is resolved against the CLI root, not the process cwd. No npm script writes this '
+        + 'file: `setup:cli` only reads it.',
+      ].join('\n'),
+    })
   }
 
   // ── Engine ──────────────────────────────────────────────────────────────
@@ -434,7 +443,9 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
   }
   if (missing.declarations.length > 0) {
     fixes.push(fix(
-      `The engine at ${engineRoot} is missing TypeScript declarations: ${missing.declarations.join(', ')}.`,
+      `The engine at ${engineRoot} is missing TypeScript declarations: ${missing.declarations.join(', ')}. `
+      + 'The declaration bundler logs its own failures without failing the npm script, so exit code 0 '
+      + 'proves nothing here.',
       engineRoot,
       'build:declaration',
       `${NPM_NOTE} Run it in the ENGINE checkout (cocos-creator), not in cocos-cli: `
@@ -462,6 +473,23 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
     ))
   }
 
+  // ── CLI platform assets ─────────────────────────────────────────────────
+  // `npm run build` empties dist before it rebuilds it, so an interrupted build
+  // leaves a dist that still has dist/cli.js (acceptCliCheckout accepts it) but no
+  // platform packages — and every build then dies with "Unsupported platform".
+  const missingPlatforms = missingPlatformPackages(cliRoot)
+  if (missingPlatforms.length > 0) {
+    fixes.push(fix(
+      `The CLI dist at ${cliRoot} has no platform package for ${missingPlatforms.join(', ')}. `
+      + '`npm run build` empties dist before rebuilding it, so an interrupted CLI build leaves this '
+      + 'exact state, and every build then fails with "Unsupported platform <id> for build command!".',
+      cliRoot,
+      'build:platform-views',
+      `${NPM_NOTE} This re-emits only the platform assets; run the full \`npm run build\` if other `
+      + 'dist output is missing too. Re-running is safe: the build clears dist first.',
+    ))
+  }
+
   // ── Toolchain ───────────────────────────────────────────────────────────
   const toolchain = snapshot.toolchain
   if (toolchain !== null && !toolchain.complete) {
@@ -473,7 +501,9 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
       + 'bake lightmaps will fail late with a missing-executable error.',
       cliRoot,
       'download-tools',
-      `${NPM_NOTE} Downloads roughly 500 MB on a cold cache; add -- --force to re-download intact entries.`,
+      `${NPM_NOTE} Downloads roughly 500 MB on a cold cache. Entries that already exist are skipped: `
+      + 'delete the offending directory under `static/tools` (or its `manifest.json` entry) to force a '
+      + 're-download — `download-tools` does not accept a --force flag.',
     ))
   }
 
