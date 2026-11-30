@@ -25,7 +25,11 @@
 - 条件编译同名定义需结合编译配置判断有效分支；`USBPDProtocol` 的真实现（`pd_protocol.c:179`）和 `#else` 空实现（`pd_protocol.c:1360`）同分返回，且 `pd_protocol.c:1453` 的调用被关联到 1360 的空实现。
 - `codegraph node` 的依赖文件计数只作粗略参考，具体文件清单可用于导航；`sys_cfg.h` 报“used by 30 files”，但 `usb.c` 里 include 了两次，实际唯一文件是 29。
 - `codegraph init` 同步返回后，用 `codegraph status "<仓库路径>" --json` 确认 `state=complete`；文件变更后执行 `codegraph sync "<仓库路径>"` 增量更新。
-- 本仓库当前索引：99 文件（35 JS、63 TS、1 YAML）、4,487 节点、12,279 关系，`state=complete`。
+- 本仓库当前索引：108 文件（35 JS、72 TS、1 YAML）、4,708 节点、12,857 关系，`state=complete`。
+- `src/build/` 是源码目录（构建管理器与传输层），不是构建产物。CodeGraph 默认按目录名跳过
+  `build/`，靠 `.gitignore` 里的 `!src/build/` 取反拉回索引——这是 CodeGraph 文档指定的
+  opt-in，`codegraph.json` 的 `include` 救不回内置跳过项。这一条对 git 是空操作，但不要删，
+  删了 `src/build/` 的 9 个文件就从索引里消失。
 - MCP 启动命令：`codegraph serve --mcp --path "<仓库根>"`。
 - 索引产物 `.codegraph/`（约 13 MiB）应被 `.gitignore` 忽略，不要提交。
 
