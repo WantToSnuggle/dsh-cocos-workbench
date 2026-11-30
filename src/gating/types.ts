@@ -1,39 +1,41 @@
 /**
- * Shapes shared by the gate, the ledger and the `/cocos` command.
+ * Shapes shared by the gate, the workspace store and the workbench route that
+ * writes the switch.
  *
- * Kept separate from the implementations so `command.ts` can describe a state
+ * Kept separate from the implementations so a route can describe a state
  * without importing the code that installs restrictions (which would drag the
- * tool runtime into a pure string formatter).
+ * tool runtime into a pure wire projection).
  *
  * @module dsh-cocos-workbench/gating/types
  */
 
 /**
- * The switch position for one session.
+ * 一个工作区的开关位置。
  *
- * `default` is not a synonym for `visible`: it means "no per-session decision
- * was recorded, so the config decides". Keeping it distinct is what lets
- * `/cocos reset` return to the configured default instead of pinning the
- * current position.
+ * 这是「最终位置」：文件里记录的是它，`config.hidden` 给出的缺省也是它。未记录的工作区没有
+ * 自己的值，而是跟随配置——两者要分开表达，否则「跟随配置」和「恰好等于配置」没法区分。
  */
 export type GateMode = 'visible' | 'hidden'
 
-/** Where the effective decision came from; quoted by `/cocos status`. */
-export type GateSource = 'config' | 'session'
+/** 决策从哪来。面板的来源说明与 `verify-gating.mjs` 都按它分支。 */
+export type GateSource = 'workspace' | 'config'
 
 /**
- * What the gate decided for one agent, and why.
+ * gate 对一个 agent 的决定，以及为什么。
  *
- * Returned by the gate so the command can print the reason without re-deriving
- * it, and so the tests can assert on the decision instead of on the side effect.
+ * 由 `decisionFor()` 返回：面板据此解释「为什么现在是这个状态」，测试据此断言决策本身
+ * 而不是断言副作用。
  */
 export interface GateDecision {
-  /** `true` when the eleven tools must be masked for this agent. */
+  /** `true` 时这 14 个工具必须对该 agent 遮挡。 */
   readonly hidden: boolean
-  /** `config` when the config default applies, `session` when the agent overrode it. */
+  /**
+   * `workspace`：记录文件里有这个工作区的显式记录。
+   * `config`：没有记录，或者无法确定工作区——两种情况都跟随 `config.hidden`。
+   */
   readonly source: GateSource
-  /** `true` when the agent is a subagent and therefore inherits instead of deciding. */
-  readonly inherited: boolean
+  /** 规范化后的工作区键（见 `store.ts` 的 `workspaceKey`）；`null` 表示无法确定工作区。 */
+  readonly workspace: string | null
 }
 
 /**

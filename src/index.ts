@@ -17,7 +17,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { setBuildLogger, resetBuildLogger } from './build/logger.js'
 import { disposeBuildManager, installBuildManager } from './build/manager.js'
 import { configureEnvironmentDefaults } from './env/resolver.js'
-import { registerCocosCommand } from './gating/command.js'
 import { installGate } from './gating/gate.js'
 import { COCOS_PING } from './gating/names.js'
 import { disposeMcpService, installMcpService } from './mcp.js'
@@ -27,6 +26,7 @@ import { registerBuildTools } from './tools/build-tools.js'
 import { registerCreateTools } from './tools/create-tools.js'
 import { registerConfigureEnvTools } from './tools/configure-env-tools.js'
 import { registerDoctorTools } from './tools/doctor-tools.js'
+import { registerFetchTools } from './tools/fetch-tools.js'
 import { registerFindEnvTools } from './tools/find-env-tools.js'
 import { registerMcpTools } from './tools/mcp-tools.js'
 import { registerPreviewTools } from './tools/preview-tools.js'
@@ -56,13 +56,13 @@ export interface Config {
   /** Set `false` to load the plugin without registering any tool. */
   enabled?: boolean
   /**
-   * Default position of the per-session tool switch.
+   * 没有在「Cocos 工作台」里开过开关的工作区，工具默认可见还是隐藏。
    *
-   * `true` keeps the thirteen tools out of every session's tool list until that
-   * session runs `/cocos on`; `false` (the default) registers them for everyone,
-   * which is what a session that never touches the switch has always got. This
-   * is independent of {@link Config.enabled}: `enabled: false` registers nothing
-   * at all, while `hidden: true` registers everything and masks it per session.
+   * 缺省 `true`：14 个工具和 Cocos 提示段对每个工作区都是关的，直到在工作台里打开一次。
+   * 那个选择记在 `<profile>/cocos-switch.json` 里，按工作区区分，跨重启保留。
+   * 写 `false` 则全局可见、不看开关——给没有工作台可点的宿主（没有 `webServer`）留的出口。
+   * 与 {@link Config.enabled} 无关：`enabled: false` 一个工具都不注册；`hidden` 全部注册、
+   * 按工作区遮挡。
    */
   hidden?: boolean
   /** Absolute path to the Cocos project used when a tool call omits one. */
@@ -164,18 +164,16 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const logger = ctx.logger('dsh-cocos-workbench')
 
-  // The session switch. Built before the prompt section and before the tools:
+  // The workspace switch. Built before the prompt section and before the tools:
   // the section asks it whether to stay quiet, and the gate has to exist before
   // the first agent can be created. It stays inert (`ready` is false) until
   // every tool name below is registered, because `tools.restrict()` rejects a
   // name that is not in the registry yet.
   const gate = installGate(ctx, {
-    hidden: config.hidden === true,
+    hidden: config.hidden !== false,
     warn: (message) => logger.warn(message),
   })
   ctx.effect(() => () => gate.dispose(), 'dsh-cocos-workbench.gate')
-  const disposeCommand = registerCocosCommand(ctx, gate)
-  ctx.effect(() => () => disposeCommand(), 'dsh-cocos-workbench.command')
 
   // The Env Resolver is the single source of truth for "which Node / CLI /
   // engine". Install the config overrides before anything else can probe, so the
@@ -226,7 +224,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }, 'dsh-cocos-workbench.daemon')
 
   // The prompt section comes before the tools: it tells the model the pipeline
-  // order and the traps, which is what makes thirteen tools enough instead of
+  // order and the traps, which is what makes fourteen tools enough instead of
   // registering the server's ~105 MCP tools individually.
   registerSystemPrompt(ctx, (scope) => gate.isHidden(scope))
 
@@ -259,18 +257,20 @@ export function apply(ctx: Context, config: Config = {}): void {
   // come last because they are the answer to the failure `cocos_doctor` reports.
   registerFindEnvTools(ctx)
   registerConfigureEnvTools(ctx)
+  // 环境安装时的下载：直连 GitHub 慢且不稳，它挑镜像并校验（见 docs/cocos-install-session-review-plan.md）。
+  registerFetchTools(ctx)
 
   // Every name the gate denies is registered now, so a mask computed from a
   // half-built registry can be replaced by the real one. Doing this last is the
   // whole point of the switch being a restriction rather than a registration
-  // decision: the thirteen tools are always registered, and a hidden session only
+  // decision: the fourteen tools are always registered, and a hidden session only
   // stops seeing them.
   gate.markReady()
 
   // The workbench routes are a *soft* dependency: `webServer` is a host service
   // that the desktop profile may not provide at all. Reaching it through
   // `ctx.inject` instead of the plugin's own `inject` list means a host without
-  // it leaves this child fiber pending and the thirteen tools above unaffected —
+  // it leaves this child fiber pending and the fourteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
   // `connection` 放在同一个 inject 里：每条路由都先过宿主的 DSH 访问校验，宿主给不出
@@ -283,7 +283,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         logger.warn('workbench unavailable: the host connection service has no requestRejection (DSH too old)')
         return
       }
-      installWorkbenchRoutes(scoped as WebServerContext)
+      installWorkbenchRoutes(scoped as WebServerContext, gate)
       logger.info('workbench routes registered under /plugins/dsh-cocos-workbench')
     })
   } catch (error) {
@@ -294,7 +294,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   logger.info(
     'dsh-cocos-workbench %s loaded; cocos_ping, cocos_doctor, cocos_create, cocos_scene_create, cocos_scene_node, '
     + 'cocos_scene_query, cocos_build, cocos_preview, cocos_mcp_status, cocos_mcp_list, '
-    + 'cocos_mcp_call, cocos_find_env, cocos_configure_env registered',
+    + 'cocos_mcp_call, cocos_find_env, cocos_configure_env, cocos_fetch registered',
     version,
   )
 }

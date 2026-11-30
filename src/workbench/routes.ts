@@ -39,13 +39,15 @@ import type { BuildTask } from '../build/types.js'
 import { describeInstallRoot } from '../env/install-root.js'
 import { peekEnvironment, resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
+import type { Gate } from '../gating/gate.js'
 import { getPreviewManager, previewRootOf } from '../preview/manager.js'
 import type { PreviewStatus } from '../preview/types.js'
 import { resolveProjectPath } from '../tools/project.js'
 import { registerAssetsRoutes } from './routes-assets.js'
-import { registerProjectRoutes } from './routes-project.js'
+import { registerProjectRoutes, sidFromQuery } from './routes-project.js'
 import { registerRunRoutes } from './routes-run.js'
 import { registerSettingsRoutes } from './routes-settings.js'
+import { registerToolsRoutes, toolsViewFor } from './routes-tools.js'
 import {
   WB_CODES,
   WORKBENCH_PLATFORMS,
@@ -316,6 +318,8 @@ const STATUS_BY_CODE: Record<WorkbenchCode, number> = {
   [WB_CODES.previewNoIndex]: 409,
   // There is nothing to scan: the workspace root could not be resolved.
   [WB_CODES.projectsUnavailable]: 409,
+  // 没有会话能解析出工作区，开关无处落笔。
+  [WB_CODES.toolsNoWorkspace]: 409,
   // The request itself was malformed.
   [WB_CODES.bodyInvalid]: 400,
   [WB_CODES.settingsInvalid]: 400,
@@ -574,12 +578,16 @@ async function environmentFor(): Promise<EnvironmentSnapshot | null> {
 /**
  * Build the whole status payload in one pass.
  *
- * Exported for `routes-project.ts`: after `POST /project` moves the active
- * project it answers with this exact payload, so the client gets the new state
- * in the same round trip instead of a write followed by a `GET /state`. Sharing
- * one builder is what keeps the two answers from drifting.
+ * Exported for `routes-project.ts` and `routes-tools.ts`: after `POST /project`
+ * moves the active project, or `POST /tools` flips the switch, each answers with
+ * this exact payload, so the client gets the new state in the same round trip
+ * instead of a write followed by a `GET /state`. Sharing one builder is what
+ * keeps the answers from drifting.
+ *
+ * @param gate - 工具开关的句柄，`tools` 那一位由它算。
+ * @param sid - 会话 id。带了才解析得出工作区；没带时 `tools` 为 `null`。
  */
-export async function statePayload(): Promise<WorkbenchState> {
+export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: string): Promise<WorkbenchState> {
   const project = resolveProjectPath(undefined) ?? null
   const session = getSessionState()
   const snapshot = await environmentFor()
@@ -616,15 +624,16 @@ export async function statePayload(): Promise<WorkbenchState> {
     lastBuild: lastBuild === null ? null : toBuildView(lastBuild),
     preview: preview === null ? null : toPreviewView(preview),
     buildOutput: readBuildOutput(project, session.platform),
+    tools: toolsViewFor(ctx, gate, sid),
   }
 }
 
 /** `GET /state` — everything the status card and the panel chrome need. */
-function registerStateRoutes(ctx: WebServerContext): () => void {
+function registerStateRoutes(ctx: WebServerContext, gate: Gate): () => void {
   return defineRoute<WorkbenchState>(ctx, {
     method: 'GET',
     path: '/state',
-    run: () => statePayload().then(data => ({ ok: true as const, data })),
+    run: (req) => statePayload(ctx, gate, sidFromQuery(req)).then(data => ({ ok: true as const, data })),
   })
 }
 
@@ -657,8 +666,9 @@ function registerStateRoutes(ctx: WebServerContext): () => void {
  * only on success, and the effect registered unconditionally afterwards.
  *
  * @param ctx — the scoped context that carries `webServer` and `connection`.
+ * @param gate — `apply()` 里建好的工具开关；`/state` 读它，`POST /tools` 写它。
  */
-export function installWorkbenchRoutes(ctx: WebServerContext): void {
+export function installWorkbenchRoutes(ctx: WebServerContext, gate: Gate): void {
   const logger = ctx.logger('dsh-cocos-workbench')
 
   /**
@@ -667,18 +677,19 @@ export function installWorkbenchRoutes(ctx: WebServerContext): void {
    * The name is what the warning names: "route group \"run\" failed" is
    * actionable, "a route failed" is not.
    */
-  const groups: ReadonlyArray<readonly [name: string, register: (ctx: WebServerContext) => () => void]> = [
+  const groups: ReadonlyArray<readonly [name: string, register: (ctx: WebServerContext, gate: Gate) => () => void]> = [
     ['state', registerStateRoutes],
     ['project', registerProjectRoutes],
     ['run', registerRunRoutes],
     ['settings', registerSettingsRoutes],
     ['assets', registerAssetsRoutes],
+    ['tools', registerToolsRoutes],
   ]
 
   const disposers: Array<() => void> = []
   for (const [name, register] of groups) {
     try {
-      disposers.push(register(ctx))
+      disposers.push(register(ctx, gate))
     } catch (error) {
       // The host's message is passed through verbatim: it names the colliding
       // path, which is the one detail that identifies the fix.

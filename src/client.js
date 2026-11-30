@@ -58,15 +58,33 @@ window.__ModuleLoader__.load({
 
     /** Tab and guide copy. Literals keep first paint dictionary-free. */
     const TAB_TITLE = 'Cocos 工作台'
-    const GUIDE_DESC = '构建并实时预览当前 Cocos 项目：参数、资源、运行状态都在右侧栏里。'
+    const GUIDE_DESC = '构建并实时预览当前 Cocos 项目：参数、资源、运行状态都在右侧栏里。需先在这里开启 Cocos AI 工具。'
     const COPY = {
       tabTitle: TAB_TITLE,
       guideTitle: TAB_TITLE,
       guideDesc: GUIDE_DESC,
+      // Cocos AI 工具开关（工作区级）。它是整个工作台的总闸：关闭时面板只剩环境和安装入口。
+      toolsTitle: 'Cocos AI 工具',
+      toolsOff: '未开启。打开右侧的开关，就能在这里选择项目、构建和预览；本工作区的会话也能调用 14 个 cocos_* 工具。',
+      toolsOn: '已开启，对本工作区的所有会话生效；正在进行的会话从下一步起就能看到工具。',
+      toolsNoWorkspace: '无法确定本会话所属的工作区，暂不能开启。',
+      toolsNotPersisted: '这个选择只在本次运行中有效，重启 DSH 后需要重新开启。',
+      toolsTurnOn: '开启 Cocos AI 工具',
+      toolsTurnOff: '关闭 Cocos AI 工具',
+      more: '更多操作',
+      stopEngine: '停止引擎',
+      stopping: '停止中…',
+      stopEngineTitle: '停掉后台的 Cocos 引擎进程（MCP daemon 与预览服务器）；下一次需要引擎的操作要重新冷启动。',
     }
 
     /** Poll cadence while a build is in flight (design §8.6). */
     const POLL_MS = 2000
+
+    /**
+     * 没选项目时对账的节奏。「创建项目」只是把提示词放进输入框，项目是 agent 在对话里
+     * 建出来的，面板收不到推送，只能定时问 Host 一次。
+     */
+    const NO_PROJECT_POLL_MS = 5000
 
     /** Extensions the resource page renders as a thumbnail. */
     const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
@@ -98,7 +116,15 @@ window.__ModuleLoader__.load({
       // is host-controlled, so the container query below adapts to a narrow pane
       // instead of relying on a viewport media query.
       '.cw-root { display: flex; flex-direction: column; min-height: 0; height: 100%; font-size: 13px; color: inherit; container-type: inline-size; }',
-      '.cw-topbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; }',
+      // 标题行与它下面的动作行共用一条底边：标题行自己不画线。
+      '.cw-topbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; flex: 0 0 auto; }',
+      '.cw-actions { display: flex; align-items: center; gap: 8px; padding: 6px 14px 10px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; }',
+      '.cw-runline { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; font-size: 12px; }',
+      '.cw-runstate { font-size: 12px; white-space: nowrap; }',
+      // 原生折叠块（「详情」「手动指定」「环境」明细）：不引入任何主题变量，跟随正文字色。
+      '.cw-details { font-size: 12px; }',
+      '.cw-details > summary { cursor: pointer; opacity: .75; }',
+      '.cw-details[open] > summary { margin-bottom: 6px; }',
       '.cw-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
       '.cw-title-dim { font-weight: 400; opacity: .6; }',
       '.cw-spacer { flex: 1 1 auto; min-width: 8px; }',
@@ -126,7 +152,8 @@ window.__ModuleLoader__.load({
       '.cw-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12px; }',
       '.cw-kv-k { opacity: .6; }',
       '.cw-kv-v { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }',
-      '.cw-status { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid rgba(128,128,128,.25); font-size: 12px; opacity: .85; flex: 0 0 auto; flex-wrap: wrap; }',
+      // 状态条永远贴底：上面没有撑满高度的正文时（关闭态）也如此。
+      '.cw-status { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid rgba(128,128,128,.25); font-size: 12px; opacity: .85; flex: 0 0 auto; flex-wrap: wrap; margin-top: auto; }',
       '.cw-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: rgba(128,128,128,.6); }',
       '.cw-dot-building { background: #d99a2b; }',
       '.cw-dot-ready { background: #3aa76d; }',
@@ -168,12 +195,40 @@ window.__ModuleLoader__.load({
       '.cw-pick-name { font-weight: 600; white-space: nowrap; }',
       '.cw-pick-ver { opacity: .6; font-size: 11px; white-space: nowrap; }',
       '.cw-pick-path { flex: 1 1 auto; opacity: .5; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      // Cocos AI 工具开关：面板最上面一条常驻 bar，是整个工作台的总闸。关闭态是一张
+      // 淡琥珀色的卡片——默认关闭时，用户得先知道「工具去哪了」；开启态没有底色，收成
+      // 一行，不跟正文抢注意力。颜色沿用面板已有的做法：中性半透明灰 + `currentColor`
+      // 作为底，外加关闭态这一层淡琥珀提示色；明暗两套主题都可读。
+      '.cw-tools { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; }',
+      '.cw-tools-off { background: rgba(217,154,43,.08); }',
+      // 「更多」展开后的那一行。做成原地展开而不是浮层：浮层要不透明底色，而面板
+      // 并不知道宿主主题的变量，半透明底色会压住下面的正文。
+      '.cw-tools-more { flex: 1 1 100%; }',
+      // 环境缺件时的环境卡：与关闭态的开关卡片同一种提示色。
+      '.cw-env-missing { background: rgba(217,154,43,.08); }',
+      // 环境卡的外框：关闭态它是唯一的正文，但不撑满——剩下的高度留给状态条下面。
+      '.cw-envbody { flex: 0 0 auto; }',
+      // 构建日志折在进度行下面时占满一行。
+      '.cw-runline-log { flex: 1 1 100%; }',
+      '.cw-tools-text { flex: 1 1 200px; min-width: 0; font-size: 12px; line-height: 1.5; }',
+      '.cw-tools-title { font-weight: 600; font-size: 13px; }',
+      '.cw-tools-sub { opacity: .75; word-break: break-all; }',
+      '.cw-tools-path { opacity: .5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }',
+      // 开关本体是一个带 role="switch" 的按钮；`aria-checked` 承载状态，读屏软件
+      // 不必去解析文案。
+      '.cw-switch { position: relative; display: inline-flex; align-items: center; height: 20px; width: 36px; border-radius: 10px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; cursor: pointer; padding: 0; flex: 0 0 auto; }',
+      '.cw-switch[aria-checked="true"] { background: rgba(58,167,109,.45); border-color: transparent; }',
+      '.cw-switch:disabled { opacity: .45; cursor: default; }',
+      '.cw-switch-knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: currentColor; opacity: .85; transition: left .15s ease; }',
+      '.cw-switch[aria-checked="true"] .cw-switch-knob { left: 18px; }',
+      '.cw-tools .cw-err { flex: 1 1 100%; margin-bottom: 0; }',
+      '.cw-tools-note { flex: 1 1 100%; }',
       // Narrow side pane: stack the resource tree above its preview, give form
       // inputs room to shrink, and reclaim horizontal padding. `.cw-body-flush`
       // and `.cw-frame` are intentionally untouched: they form the flex chain
       // that keeps the live iframe/canvas at full height (see the note above).
       '@container (max-width: 560px) {'
-        + '.cw-topbar, .cw-tabs, .cw-status { padding-left: 8px; padding-right: 8px; }'
+        + '.cw-topbar, .cw-tabs, .cw-status, .cw-actions, .cw-runline, .cw-tools { padding-left: 8px; padding-right: 8px; }'
         + '.cw-status { gap: 6px; }'
         + '.cw-split { flex-direction: column; }'
         + '.cw-split-tree, .cw-split-preview { flex: 0 0 auto; width: 100%; max-height: 50%; border-left: 0; }'
@@ -464,9 +519,36 @@ window.__ModuleLoader__.load({
     // The page.
     // -----------------------------------------------------------------------
 
-    /** Run-flow state machine: idle → building → ready | failed. */
+    /**
+     * Run-flow state machine: idle → building → ready | built | failed.
+     *
+     * `mode` 记着在途任务是「运行」（构建完接着起预览）还是「构建」（只构建），轮询到
+     * 成功时才知道该走哪条路。
+     */
     function idleRun() {
-      return { phase: 'idle', taskId: null, platform: null, startedAt: 0, url: null, port: null, exitCode: null, errorLine: null, logPath: null }
+      return { phase: 'idle', mode: null, taskId: null, platform: null, startedAt: 0, url: null, port: null, exitCode: null, errorLine: null, logPath: null, durationMs: null, sizeBytes: null }
+    }
+
+    /** 一个在途任务的初始状态；除了任务本身的四个字段，其余都是空位。 */
+    function buildingRun(mode, taskId, platform, startedAt) {
+      return Object.assign(idleRun(), { phase: 'building', mode, taskId, platform, startedAt })
+    }
+
+    /** Host 报的在途构建：`/state.lastBuild` 在有任务跑着时就是它。 */
+    function buildingRunOf(task) {
+      return buildingRun('build', task.taskId, task.platform, task.startedAt)
+    }
+
+    /** 轮询到失败：把 Host 的任务视图抄成面板的失败卡要的几个字段。 */
+    function failedRun(task) {
+      return Object.assign(idleRun(), {
+        phase: 'failed',
+        taskId: task.taskId,
+        platform: task.platform,
+        exitCode: task.exitCode,
+        errorLine: task.errorLine,
+        logPath: task.logPath,
+      })
     }
 
     /**
@@ -510,11 +592,24 @@ window.__ModuleLoader__.load({
       // default: with a project selected the candidates are a one-off choice,
       // not standing chrome.
       const [switching, setSwitching] = useState(false)
+      // 刚被取消的构建 id：Host 那边要过一会儿才把任务标成结束，这期间对账不能再把
+      // 它当成在途构建捡回来。
+      const [cancelledId, setCancelledId] = useState(null)
+      const [platformSaving, setPlatformSaving] = useState(false)
+
+      // 开关是工作台的总闸：没开时下面只画环境，项目、动作、tab 一概不画。
+      // 旧版 Host 的 /state 没有 `tools` 字段，那时按关闭处理，开关本身也不画。
+      const tools = state !== null && state.tools !== undefined ? state.tools : null
+      const toolsOn = tools !== null && tools.enabled === true
+      const toolsBlocked = tools !== null && tools.workspace === null
+      const toolsReason = tools !== null && typeof tools.reason === 'string' ? tools.reason : ''
 
       // -- /state: the chrome, and the fallback source of truth for preview --
+      // 带 `sid`：工具开关是工作区级的，而它属于哪个工作区只有 Host 能从会话头上
+      // 解析出来。tab 跨会话保活，换了会话往往就是换了工作区，所以 `sid` 一变就要重拉。
       const loadState = useCallback(async () => {
         try {
-          const data = await api('/state')
+          const data = await api('/state' + (sid === null ? '' : '?sid=' + encodeURIComponent(sid)))
           setState(data)
           setStateError(null)
           return data
@@ -522,11 +617,32 @@ window.__ModuleLoader__.load({
           setStateError(error)
           return null
         }
-      }, [])
+      }, [sid])
 
       useEffect(() => {
         installStyles()
         loadState()
+      }, [loadState])
+
+      // -- 回到这个窗口时对一次账 --------------------------------------------
+      // 同一工作区的另一个窗口翻过开关后，这里收不到推送（浏览器半与 Host 之间只有
+      // HTTP）。开关是低频操作，不值得为此轮询；窗口重新获得焦点、或页面重新可见时
+      // 刷新一次就够了。工具表本身由 Host 同步到位，这里的滞后只是显示问题。
+      useEffect(() => {
+        const refresh = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          void loadState()
+        }
+        // 逐个能力探测而不是假定宿主环境完整：没有 `window`（极简测试宿主）时这条
+        // 刷新路径整个不存在，而 `/state` 的初次加载不受影响。
+        const windowTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : null
+        const documentTarget = typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null
+        if (windowTarget !== null) windowTarget.addEventListener('focus', refresh)
+        if (documentTarget !== null) documentTarget.addEventListener('visibilitychange', refresh)
+        return () => {
+          if (windowTarget !== null) windowTarget.removeEventListener('focus', refresh)
+          if (documentTarget !== null) documentTarget.removeEventListener('visibilitychange', refresh)
+        }
       }, [loadState])
 
       // -- GET /projects: what this session's workspace offers --------------
@@ -546,11 +662,28 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // -- POST /preview/stop ----------------------------------------------
+      // 定义在 chooseProject 之前：换了项目也要用它把旧项目的预览收掉。
+      const stopPreview = useCallback(async () => {
+        setRunError(null)
+        try {
+          await api('/preview/stop', { method: 'POST', body: {} })
+          setRun(idleRun())
+          setView('panel')
+          loadState()
+        } catch (error) {
+          setRunError(error)
+        }
+      }, [loadState])
+
       // -- POST /project: the one write both entry points share -------------
       // The Host decides what counts as a Cocos project and records the choice
       // in session memory; the client only reports what it got back. Refresh
       // /state afterwards so the top bar, the pages and the environment all
       // read the same answer.
+      //
+      // 换了项目时正在跑的预览属于旧项目：标题换了而预览没换就成了张冠李戴，所以先收掉，
+      // 面板回到空闲；在途的构建不取消，让它跑完。
       const chooseProject = useCallback(async (path, session) => {
         if (!path) return null
         setPicking(true)
@@ -562,6 +695,7 @@ window.__ModuleLoader__.load({
           // Collapse the 切换 strip: the choice is made, so the candidates go
           // away and the panel shows the pages for the new project.
           setSwitching(false)
+          if (run.phase !== 'idle') void stopPreview()
           loadState()
           if (session) loadProjects(session)
           return data
@@ -571,7 +705,7 @@ window.__ModuleLoader__.load({
         } finally {
           setPicking(false)
         }
-      }, [loadProjects, loadState])
+      }, [loadProjects, loadState, run.phase, stopPreview])
 
       // -- the Host-native folder picker, then the same POST /project -------
       // `pickDirectory()` resolves to null when the user cancels — that is a
@@ -625,8 +759,15 @@ window.__ModuleLoader__.load({
         loadState()
       }, [loadState])
 
-      // -- POST /run: decide, start or serve; never blocks ------------------
-      const startRun = useCallback(async () => {
+      // -- POST /run | /build: start a task; neither route ever blocks --------
+      /**
+       * 起一次任务。`'run'` 走 `POST /run`：产物新鲜就直接起预览，否则先构建，构建完再
+       * 起预览；`'build'` 走 `POST /build`：无条件构建，不起预览。两条路由都只回一个
+       * taskId，进度由下面的轮询跟进。
+       *
+       * @param force - 仅 `'run'` 用：产物再新鲜也重新构建。「重新运行」带它，名字才对得上。
+       */
+      const startTask = useCallback(async (kind, force) => {
         setRunError(null)
         // The routes are profile-level, but the entry is a conversation tab:
         // without a session there is nothing for the tab to belong to.
@@ -635,51 +776,41 @@ window.__ModuleLoader__.load({
           return
         }
         setRun(idleRun())
+        setCancelledId(null)
         setView('panel')
         try {
-          const data = await api('/run', { method: 'POST', body: {} })
+          if (kind === 'build') {
+            const started = await api('/build', { method: 'POST', body: {} })
+            setRun(buildingRun('build', started.taskId, started.platform, Date.now()))
+            loadState()
+            return
+          }
+          const data = await api('/run', { method: 'POST', body: force === true ? { force: true } : {} })
           if (data.phase === 'ready') {
-            setRun({
+            setRun(Object.assign(idleRun(), {
               phase: 'ready',
-              taskId: null,
+              mode: 'run',
               platform: data.platform,
               startedAt: Date.now(),
               url: data.url,
               port: data.port,
-              exitCode: null,
-              errorLine: null,
-              logPath: null,
-            })
+            }))
             setView('preview')
             loadState()
             return
           }
           if (data.phase === 'building') {
-            setRun({
-              phase: 'building',
-              taskId: data.taskId,
-              platform: data.platform,
-              startedAt: Date.now(),
-              url: null,
-              port: null,
-              exitCode: null,
-              errorLine: null,
-              logPath: null,
-            })
+            setRun(buildingRun('run', data.taskId, data.platform, Date.now()))
             loadState()
             return
           }
-          setRun({
-            phase: 'failed',
+          setRun(failedRun({
             taskId: data.taskId,
             platform: null,
-            startedAt: Date.now(),
-            url: null,
-            port: null,
             exitCode: data.exitCode,
             errorLine: data.errorLine,
             logPath: data.logPath,
-          })
+          }))
           loadState()
         } catch (error) {
           setRun(idleRun())
@@ -687,23 +818,76 @@ window.__ModuleLoader__.load({
         }
       }, [loadState, sid])
 
-      // -- POST /preview/stop ----------------------------------------------
-      const stopPreview = useCallback(async () => {
+      // -- POST /build/cancel ------------------------------------------------
+      // 取消后面板立刻回到空闲，不等 Host 把任务标成结束；记下这个 id，对账时跳过它。
+      const cancelBuild = useCallback(async () => {
+        const taskId = run.taskId
+        if (taskId === null) return
+        setRunError(null)
+        setCancelledId(taskId)
+        setRun(idleRun())
+        try {
+          await api('/build/cancel', { method: 'POST', body: { taskId } })
+        } catch (error) {
+          // 任务已经结束（刚好建完，或者被别处取消）不算错：用户要的结果已经成立。
+          if (error === null || error === undefined || error.code !== 'assets.not-found') setRunError(error)
+        }
+        loadState()
+      }, [run.taskId, loadState])
+
+      // -- 「停止引擎」之后：预览服务器已被 Host 关掉 ------------------------
+      // 正在显示的预览 iframe 指向一个已经不存在的服务，所以状态要回到 idle，
+      // 与 `stopPreview` 收尾时做的三件事完全一样。
+      const afterEngineStop = useCallback(() => {
+        setRun(idleRun())
+        setView('panel')
+        loadState()
+      }, [loadState])
+
+      // -- 开关从开到关之后 ---------------------------------------------------
+      // 关闭态不再画预览，所以正在跑的预览要收掉，否则它成了一个面板看不见的孤儿进程；
+      // 构建产物还在，重新开启后点「运行」是秒开。构建不跟着取消，让它跑完，重新开启
+      // 时由下面的对账把它接回来。
+      const afterTurnedOff = useCallback(() => {
+        if (run.phase === 'ready') {
+          void stopPreview()
+          return
+        }
+        setRun(idleRun())
+        setView('panel')
+      }, [run.phase, stopPreview])
+
+      // -- 关闭态的「开启并让 agent 安装环境」：先为本工作区开启 ------------------
+      // 安装提示词要用 cocos_doctor / cocos_fetch / cocos_configure_env，它们都在开关
+      // 后面，所以这个按钮先翻开关。响应就是新的 /state，面板据此直接画成开启态。
+      const enableTools = useCallback(async () => {
+        const next = await api('/tools', { method: 'POST', body: { sid, enabled: true } })
+        setState(next)
+        setStateError(null)
+      }, [sid])
+
+      // -- 平台选择 -----------------------------------------------------------
+      // 平台是会话级设置（不写进项目文件），所以它和构建、运行放在同一行，选了即生效。
+      // 正在跑的预览属于旧平台：先收掉，由用户重新点「运行」。
+      const changePlatform = useCallback(async platform => {
+        setPlatformSaving(true)
         setRunError(null)
         try {
-          await api('/preview/stop', { method: 'POST', body: {} })
-          setRun(idleRun())
-          setView('panel')
-          loadState()
+          await api('/settings', { method: 'POST', body: { platform } })
+          if (run.phase === 'ready') await stopPreview()
+          else await loadState()
         } catch (error) {
           setRunError(error)
+        } finally {
+          setPlatformSaving(false)
         }
-      }, [loadState])
+      }, [run.phase, stopPreview, loadState])
 
       // -- polling: GET /build/status until the task settles ----------------
       useEffect(() => {
         if (run.phase !== 'building' || run.taskId === null) return undefined
         const taskId = run.taskId
+        const mode = run.mode
         let stopped = false
         let timer = null
 
@@ -729,6 +913,18 @@ window.__ModuleLoader__.load({
 
           if (timer !== null) clearInterval(timer)
           if (task.phase === 'success') {
+            // 「构建」到此为止：只报结果，不起预览。
+            if (mode === 'build') {
+              setRun(previous => Object.assign({}, previous, {
+                phase: 'built',
+                durationMs: task.durationMs,
+                sizeBytes: task.sizeBytes,
+                exitCode: task.exitCode,
+                logPath: task.logPath,
+              }))
+              loadState()
+              return
+            }
             try {
               await openPreview(task.platform)
             } catch (error) {
@@ -738,14 +934,7 @@ window.__ModuleLoader__.load({
             }
             return
           }
-          setRun(previous => Object.assign({}, previous, {
-            phase: 'failed',
-            taskId: task.taskId,
-            platform: task.platform,
-            exitCode: task.exitCode,
-            errorLine: task.errorLine,
-            logPath: task.logPath,
-          }))
+          setRun(failedRun(task))
           loadState()
         }
 
@@ -755,7 +944,7 @@ window.__ModuleLoader__.load({
           stopped = true
           if (timer !== null) clearInterval(timer)
         }
-      }, [run.phase, run.taskId, openPreview, loadState])
+      }, [run.phase, run.taskId, run.mode, openPreview, loadState])
 
       // -- keep the badge honest while the preview is live ------------------
       // An asset edit starts a build inside the preview server, which the panel
@@ -774,24 +963,61 @@ window.__ModuleLoader__.load({
         }
       }, [view, run.phase, loadState])
 
+      // -- 没选项目时对账 ------------------------------------------------------
+      // 「创建项目」只是把提示词放进输入框，项目是 agent 在对话里建出来的，面板收不到
+      // 推送（浏览器半与 Host 之间只有 HTTP）。低频问一次 /state，建好后面板自己跟上。
+      useEffect(() => {
+        if (!toolsOn || state === null || state.project !== null) return undefined
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          void loadState()
+        }, NO_PROJECT_POLL_MS)
+        // 测试宿主里 setInterval 返回的是 Node 的 Timeout：不 unref 会拖住进程退出。
+        if (timer !== null && typeof timer.unref === 'function') timer.unref()
+        return () => clearInterval(timer)
+      }, [toolsOn, state === null ? null : state.project, loadState])
+
+      // -- 把 Host 报的在途构建接回来 -----------------------------------------
+      // 面板不是唯一的入口：agent 可以直接调 cocos_build；开关关掉再打开，面板也会
+      // 丢掉自己记的那份进度。`/state.lastBuild` 在有任务跑着时就是它，所以每次拿到
+      // 新的 /state 都对一次账。刚取消的那个 id 要跳过：Host 要过一会儿才把它标成结束。
+      useEffect(() => {
+        if (!toolsOn || state === null) return
+        if (run.phase === 'building' || run.phase === 'ready') return
+        const last = state.lastBuild
+        if (last === null || (last.phase !== 'running' && last.phase !== 'queued')) return
+        if (last.taskId === cancelledId) return
+        setRun(buildingRunOf(last))
+      }, [toolsOn, state, run.phase, cancelledId])
+
       // -- derived chrome ---------------------------------------------------
       // The panel must never subscribe to the preview server's SSE: the panel is
       // served by the DSH host on its own port while the preview listens on
       // another, so an EventSource would be a cross-origin request that the
       // preview's own guards do not allow. Polling the host's `/state` keeps the
       // badge truthful without that dependency.
-      const projectName = state !== null && state.projectName ? state.projectName : null
       const engineVersion = state !== null && state.engine ? state.engine.version : null
+      const cliVersion = state !== null && state.cli ? state.cli.version : null
+      const enginePath = state !== null && state.engine ? state.engine.path : null
+      const cliPath = state !== null && state.cli ? state.cli.path : null
       const outputSize = state !== null && state.buildOutput ? state.buildOutput.sizeBytes : null
       const lastBuild = state !== null ? state.lastBuild : null
       const dotClass = run.phase === 'building'
         ? 'cw-dot cw-dot-building'
-        : run.phase === 'ready'
+        : run.phase === 'ready' || run.phase === 'built'
           ? 'cw-dot cw-dot-ready'
           : run.phase === 'failed'
             ? 'cw-dot cw-dot-failed'
             : 'cw-dot'
-      const busy = run.phase === 'building'
+      const phaseLabel = run.phase === 'building'
+        ? '构建中'
+        : run.phase === 'ready'
+          ? '运行中'
+          : run.phase === 'built'
+            ? '已构建'
+            : run.phase === 'failed'
+              ? '失败'
+              : '空闲'
 
       // One prop bundle for both picker mounts (top-bar strip and empty state).
       // Rebuilt every render on purpose: the callbacks close over the current
@@ -811,69 +1037,108 @@ window.__ModuleLoader__.load({
         ? Math.max(0, Math.round((now - run.startedAt) / 1000))
         : 0
 
+      // 提示词按钮（安装环境、创建项目）共用的几项标准 props，原样透传：tab body 是从
+      // 插槽拿到它们的，不在插件自己的 inject 清单里。
+      const promptProps = {
+        inputActions: props.inputActions,
+        useInput: props.useInput,
+        useConversation: props.useConversation,
+        sessionId: props.sessionId === undefined ? sid : props.sessionId,
+      }
+
+      // 开关开启且已选项目：只有这时才有动作区和 tab。
+      const hasProject = toolsOn && state !== null && state.project !== null
+      const showPreview = view === 'preview' && run.phase === 'ready' && run.url ? true : false
+
       return h(
         'div',
         { className: 'cw-root' },
 
-        // Empty sid is an edge case: the header button only exists in a session.
+        // 下面每个孩子固定占一个位置，没有内容时放 null。这不是为了好看：环境卡要在
+        // 开关翻过来时保住自己的状态——「开启并让 agent 安装环境」点了以后，面板从
+        // 关闭态变成开启态，安装按钮那句「已填入输入框」得留到那之后。
+        //
+        // 槽位 0：没有会话。header 按钮只在会话里有，所以这是个边角情况。
         sid === null
           ? h('div', { className: 'cw-empty' }, '请打开一个会话后再使用 Cocos 工作台。')
           : null,
 
-        // Top bar ---------------------------------------------------------
-        h('div', { className: 'cw-topbar' },
-          h('span', { className: 'cw-title' }, projectName === null ? '未选择项目' : projectName),
-          // No project: the picker strip below carries the call to action, so
-          // the top bar stays one line. With a project: a small 切换 that opens
-          // the very same picker, so both routes share one implementation.
-          projectName !== null
-            ? h('button', {
-              className: 'cw-btn cw-btn-sm',
-              type: 'button',
-              disabled: picking || sid === null,
-              'aria-expanded': switching ? 'true' : 'false',
-              onClick: () => setSwitching(open => !open),
-              title: '切换到工作区里的另一个 Cocos 项目',
-            }, switching ? '收起' : '切换')
-            : null,
-          h('span', { className: 'cw-spacer' }),
-          run.phase === 'ready' && run.url
-            ? h('a', { className: 'cw-link', href: previewUrlOf(run.url, live), target: '_blank', rel: 'noreferrer' }, '打开预览 ↗')
-            : null,
-          h('button', {
-            className: 'cw-btn cw-btn-primary',
-            type: 'button',
-            disabled: busy || state === null,
-            onClick: startRun,
-            title: '构建（如产物过期）并启动预览服务器',
-          }, busy ? '构建中…' : (run.phase === 'ready' ? '重新运行' : '▶ 运行')),
-          run.phase === 'ready'
-            ? h('button', { className: 'cw-btn', type: 'button', onClick: stopPreview, title: '关闭预览服务器' }, '■ 停止')
-            : null,
-        ),
-
-        // Picker strip: always visible while nothing is selected, and on demand
-        // behind 切换 once something is. Both mount the same component, so the
-        // two entry points cannot drift apart.
-        projectName === null || switching
-          ? h('div', { className: 'cw-pick-strip' }, h(ProjectPicker, pickerProps))
+        // 槽位 1：① 开关区。面板最上面，任何状态之下都在：它是工作区级的设置，不属于
+        // 「参数」也不属于「资源」。旧版 Host 的 /state 没有 `tools` 字段，那种情况下
+        // 什么都不画。
+        state !== null && tools !== null
+          ? h(ToolsBar, {
+            tools: tools,
+            sid: sid,
+            t: props.t,
+            onState: setState,
+            onTurnedOff: afterTurnedOff,
+            onStopped: afterEngineStop,
+          })
           : null,
 
-        // Tabs / preview toggle -------------------------------------------
-        view === 'preview'
-          ? h('div', { className: 'cw-tabs' },
-            h('button', { className: 'cw-tab cw-tab-on', type: 'button', onClick: () => setView('panel') }, '← 返回'),
-            h('button', {
-              className: 'cw-toggle',
-              type: 'button',
-              'aria-pressed': live ? 'true' : 'false',
-              onClick: () => setLive(on => !on),
-              title: '实时：改资源自动重建，并显示虚拟按键的手机壳',
-            }, live ? '实时 开' : '实时 关'),
-            h('span', { className: 'cw-spacer' }),
-            run.url ? h('span', { className: 'cw-hint' }, previewUrlOf(run.url, live)) : null,
+        // 槽位 2：加载态，以及面板视图之外的错误条（预览视图是整块 iframe，没地方放）。
+        // 用不撑满高度的外框：预览视图里出了错误条，也不能和 iframe 平分高度。
+        state === null || ((stateError !== null || runError !== null) && !(hasProject && !showPreview))
+          ? h('div', { className: 'cw-envbody' },
+            h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
+            h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
+            state === null && stateError !== null
+              ? h('div', { className: 'cw-empty' }, '工作台数据加载失败，上面的错误说明了原因。')
+              : null,
+            state === null && stateError === null
+              ? h('div', { className: 'cw-empty' }, '加载中…')
+              : null,
           )
-          : h('div', { className: 'cw-tabs' },
+          : null,
+
+        // 槽位 3：开启但没选项目。选择器只在这里画一次。
+        toolsOn && state !== null && state.project === null
+          ? h(NoProject, { state: state, picker: pickerProps, prompt: promptProps })
+          : null,
+
+        // 槽位 4：环境卡。关闭态它是正文里唯一的东西；开启后只在缺件时出现，有项目
+        // 时排在动作区上面——环境坏了，「运行」点了也是失败，得先把安装入口摆出来。
+        // 工作区解析不出来时开关开不了（禁用），安装按钮也跟着禁用并说明同一个原因：
+        // 它要做的第一件事就是开开关。
+        state !== null
+          ? h(EnvCard, {
+            state: state,
+            expanded: !toolsOn,
+            prompt: promptProps,
+            onEnable: toolsOn || toolsBlocked ? null : enableTools,
+            blocked: toolsBlocked ? (toolsReason === '' ? '无法确定本会话所属的工作区，暂不能开启。' : toolsReason) : null,
+          })
+          : null,
+
+        // 槽位 5：② 动作区。切换条夹在标题行和动作行之间，由 ProjectBar 自己画。
+        hasProject
+          ? h(ProjectBar, {
+            state: state,
+            run: run,
+            view: view,
+            live: live,
+            elapsed: elapsed,
+            switching: switching,
+            picking: picking,
+            sid: sid,
+            platformSaving: platformSaving,
+            picker: h(ProjectPicker, pickerProps),
+            onToggleSwitching: () => setSwitching(open => !open),
+            onRun: () => startTask('run'),
+            onBuild: () => startTask('build'),
+            onCancel: cancelBuild,
+            onRerun: () => startTask('run', true),
+            onStop: stopPreview,
+            onBack: () => setView(view === 'preview' ? 'panel' : 'preview'),
+            onLive: () => setLive(on => !on),
+            onPlatform: changePlatform,
+          })
+          : null,
+
+        // 槽位 6：③ tab。只在面板视图里：预览要整块高度，不与 tab 行分。
+        hasProject && !showPreview
+          ? h('div', { className: 'cw-tabs' },
             h('button', {
               className: tab === 'params' ? 'cw-tab cw-tab-on' : 'cw-tab',
               type: 'button',
@@ -884,10 +1149,11 @@ window.__ModuleLoader__.load({
               type: 'button',
               onClick: () => setTab('assets'),
             }, '资源'),
-          ),
+          )
+          : null,
 
-        // Body ------------------------------------------------------------
-        view === 'preview' && run.url
+        // 槽位 7：正文。预览视图给 iframe 整块高度；面板视图是参数、资源和失败卡。
+        hasProject && showPreview
           ? h('div', { className: 'cw-body cw-body-flush' },
             h('iframe', {
               className: 'cw-frame',
@@ -903,64 +1169,179 @@ window.__ModuleLoader__.load({
               sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals',
             }),
           )
-          : h('div', { className: 'cw-body' },
-            h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
-            h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
-            stateError !== null && state === null
-              ? h('div', { className: 'cw-empty' }, '工作台数据加载失败，上面的错误说明了原因。')
-              : null,
-            state === null && stateError === null
-              ? h('div', { className: 'cw-empty' }, '加载中…')
-              : null,
-            state !== null && state.project === null
-              ? h(NoProject, {
-                state: state,
-                picker: pickerProps,
-                // Slot standard props, forwarded unchanged: the install guide
-                // needs the composer's action face and its two hooks, and the
-                // tab body receives them from the slot, not from the plugin's
-                // inject list.
-                inputActions: props.inputActions,
-                useInput: props.useInput,
-                useConversation: props.useConversation,
-                sessionId: props.sessionId === undefined ? sid : props.sessionId,
-              })
-              : null,
-            state !== null && state.project !== null && tab === 'params'
-              ? h(ParamsPage, { state, onChanged: loadState })
-              : null,
-            state !== null && state.project !== null && tab === 'assets'
-              ? h(AssetsPage, { state })
-              : null,
-            run.phase === 'building'
-              ? h('div', { className: 'cw-hint' }, '构建中… 已 ' + elapsed + 's（构建通常需要 18 秒到数分钟）')
-              : null,
-            run.phase === 'failed'
-              ? h(RunFailure, { run })
-              : null,
-          ),
+          : hasProject
+            ? h('div', { className: 'cw-body' },
+              h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
+              h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
+              tab === 'params'
+                ? h(ParamsPage, { state, onChanged: loadState })
+                : null,
+              tab === 'assets'
+                ? h(AssetsPage, { state })
+                : null,
+              run.phase === 'failed'
+                ? h(RunFailure, { run })
+                : null,
+            )
+            : null,
 
-        // Status bar ------------------------------------------------------
+        // 槽位 8：④ 状态条。
         h('div', { className: 'cw-status' },
-          sid !== null ? h('span', { className: 'cw-meta' }, '会话 ' + sid) : null,
-          h('span', { className: dotClass, 'aria-hidden': 'true' }),
-          h('span', null, run.phase === 'building'
-            ? 'building'
-            : run.phase === 'ready'
-              ? 'ready'
-              : run.phase === 'failed'
-                ? 'failed'
-                : 'idle'),
-          h('span', null, '引擎 ' + (engineVersion === null ? '未知' : engineVersion)),
-          h('span', null, '产物 ' + formatBytes(outputSize)),
-          h('span', null, '上次构建 ' + (lastBuild === null ? '—' : formatDuration(lastBuild.durationMs))),
-          lastBuild !== null && lastBuild.exitCode !== null
-            ? h('span', null, 'exit ' + lastBuild.exitCode)
+          // 会话 id 放进悬浮提示：它是诊断信息，却是这一行里最长的一段。
+          h('span', { className: dotClass, 'aria-hidden': 'true', title: sid !== null ? '会话 ' + sid : null }),
+          h('span', null, phaseLabel),
+          // 版本在状态条里，路径放进悬浮提示：开启且环境完整时环境卡不画，路径得有处可查。
+          h('span', { title: enginePath === null ? null : enginePath }, '引擎 ' + (engineVersion === null ? '未知' : engineVersion)),
+          h('span', { title: cliPath === null ? null : cliPath }, 'CLI ' + (cliVersion === null ? '未知' : cliVersion)),
+          h('span', null, '上次构建 ' + (lastBuild === null
+            ? '—'
+            : formatDuration(lastBuild.durationMs)
+              + (lastBuild.exitCode !== null && lastBuild.exitCode !== 0 ? ' · exit ' + lastBuild.exitCode : ''))),
+          outputSize !== null
+            ? h('span', null, '产物 ' + formatBytes(outputSize))
             : null,
           run.phase === 'ready' && run.port !== null
             ? h('span', null, '端口 ' + run.port)
             : null,
         ),
+      )
+    }
+
+    /**
+     * Cocos AI 工具开关：工作区级的「要不要把 14 个 cocos_* 工具交给模型」。
+     *
+     * 它是整个工作台的总闸，所以住在面板最上面：关着的时候页面只画环境卡（见
+     * `WorkbenchPage`），开了才有项目、动作区和 tab。
+     *
+     * 它只画 Host 算好的 `state.tools`，自己不推导任何一位——`enabled` 是「模型现在
+     * 看不看得到」的最终答案，客户端重新推一遍迟早会与 Host 不一致。写入只有两条路：
+     * `POST /tools` 翻开关，`POST /engine/stop` 停引擎。两者是分开的两个动作：关掉开关
+     * 只是遮挡工具，便宜、随时切；停掉引擎要付 20–30 秒冷启动，所以它不与开关并排，
+     * 收在开启态的「更多」里——关掉开关并不会杀掉已经在跑的进程，而关闭态按约定只留
+     * 环境和安装入口，要停引擎得先再开一次。
+     *
+     * 工作区解析不出来时（`tools.workspace === null`）开关禁用，并原样显示 Host 的原因：
+     * 这时开不了；猜一个目录开过去更糟。
+     *
+     * @param props.tools - `/state` 的 `tools` 字段。
+     * @param props.sid - 当前会话 id，Host 靠它解析工作区。
+     * @param props.t - locale 查找；缺席时退回内置文案。
+     * @param props.onState - 收到新的 `/state` 时调用（`POST /tools` 的响应就是它）。
+     * @param props.onTurnedOff - 开关从开到关之后调用：页面据此收掉不再显示的预览。
+     * @param props.onStopped - 引擎停掉之后调用，让预览状态回到 idle。
+     */
+    function ToolsBar(props) {
+      const tools = props.tools
+      const t = typeof props.t === 'function' ? props.t : key => COPY[key] || key
+      // 'switch' | 'stop' | null：同一时刻只允许一个在途请求。
+      const [busy, setBusy] = useState(null)
+      const [error, setError] = useState(null)
+      const [note, setNote] = useState(null)
+      const [moreOpen, setMoreOpen] = useState(false)
+
+      const flip = useCallback(async () => {
+        setBusy('switch')
+        setError(null)
+        setNote(null)
+        setMoreOpen(false)
+        const turningOff = tools.enabled === true
+        try {
+          // 响应就是新的 /state，直接拿它画，不必再拉一次。
+          const next = await api('/tools', {
+            method: 'POST',
+            body: { sid: props.sid, enabled: !turningOff },
+          })
+          props.onState(next)
+          if (turningOff && typeof props.onTurnedOff === 'function') props.onTurnedOff()
+        } catch (failure) {
+          setError(failure)
+        } finally {
+          setBusy(null)
+        }
+      }, [props.onState, props.onTurnedOff, props.sid, tools])
+
+      const stopEngine = useCallback(async () => {
+        setBusy('stop')
+        setError(null)
+        setNote(null)
+        try {
+          const data = await api('/engine/stop', { method: 'POST', body: {} })
+          setNote(data && typeof data.text === 'string' ? data.text : null)
+          props.onStopped()
+        } catch (failure) {
+          setError(failure)
+        } finally {
+          setBusy(null)
+          setMoreOpen(false)
+        }
+      }, [props.onStopped])
+
+      // 没有会话就没有工作区可解析：Host 把 `tools` 报成 null，这里什么都不画。
+      if (tools === null || tools === undefined) return null
+      const on = tools.enabled === true
+      const blocked = tools.workspace === null
+      const reason = typeof tools.reason === 'string' ? tools.reason : ''
+      const hasCwd = typeof tools.cwd === 'string' && tools.cwd !== ''
+      return h('div', {
+        className: on ? 'cw-tools' : 'cw-tools cw-tools-off',
+        'data-cw-tools': on ? 'on' : 'off',
+        role: 'group',
+        'aria-label': t('toolsTitle'),
+      },
+        h('div', {
+          className: 'cw-tools-text',
+          // 开启态收成一行，工作区路径不在正文里重复：它说的是「给哪个工作区开的」，
+          // 放进悬浮提示。关闭态它是开之前要看的信息，照常显示。
+          title: on && hasCwd ? tools.cwd : null,
+        },
+          h('div', { className: 'cw-tools-title' }, t('toolsTitle')),
+          h('div', { className: 'cw-tools-sub' },
+            blocked
+              ? t('toolsNoWorkspace') + (reason === '' ? '' : ' ' + reason)
+              : on ? t('toolsOn') : t('toolsOff')),
+          !on && hasCwd
+            ? h('div', { className: 'cw-tools-sub cw-tools-path' }, tools.cwd)
+            : null,
+          tools.persisted === false
+            ? h('div', { className: 'cw-tools-sub' }, t('toolsNotPersisted'))
+            : null,
+        ),
+        h('button', {
+          className: 'cw-switch',
+          type: 'button',
+          role: 'switch',
+          'aria-checked': on ? 'true' : 'false',
+          'aria-label': t('toolsTitle'),
+          disabled: busy !== null || blocked,
+          onClick: flip,
+          title: blocked ? reason : (on ? t('toolsTurnOff') : t('toolsTurnOn')),
+        }, h('span', { className: 'cw-switch-knob', 'aria-hidden': 'true' })),
+        // 「更多」只在开启态出现：里面只有「停止引擎」，对一个还没开过工作台的人
+        // 它没有意义。
+        on
+          ? h('button', {
+            className: 'cw-btn cw-btn-sm',
+            type: 'button',
+            'aria-haspopup': 'true',
+            'aria-expanded': moreOpen ? 'true' : 'false',
+            'aria-label': t('more'),
+            disabled: busy !== null,
+            onClick: () => setMoreOpen(open => !open),
+            title: t('more'),
+          }, '⋯')
+          : null,
+        on && moreOpen
+          ? h('div', { className: 'cw-tools-more' },
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              disabled: busy !== null,
+              onClick: stopEngine,
+              title: t('stopEngineTitle'),
+            }, busy === 'stop' ? t('stopping') : t('stopEngine')))
+          : null,
+        h(ErrorBar, { error: error, onDismiss: () => setError(null) }),
+        note !== null && note !== '' ? h('div', { className: 'cw-hint cw-tools-note' }, note) : null,
       )
     }
 
@@ -985,6 +1366,9 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'cw-pick' },
         h('div', { className: 'cw-pick-actions' },
+          // `leading` 是排在「选择文件夹…」前面的那一个按钮：无项目时的「创建项目」。
+          // 放在这里而不是外面，是为了让两个入口共用同一行。
+          props.leading === undefined ? null : props.leading,
           h('button', {
             className: 'cw-btn cw-btn-primary',
             type: 'button',
@@ -1000,9 +1384,6 @@ window.__ModuleLoader__.load({
                 : '工作区里找到 ' + count + ' 个 Cocos 项目'),
         ),
         h(ErrorBar, { error: props.projectsError, onDismiss: props.onDismiss }),
-        // A Host that lists nothing still explains why (no workspace to scan);
-        // repeating that inside the hint line above would read as a failure.
-        reason === null ? null : h('div', { className: 'cw-hint' }, reason),
         count === 0 ? null : h('div', { className: 'cw-picks' },
           candidates.map(candidate => h('button', {
             key: candidate.path,
@@ -1018,22 +1399,30 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cw-pick-path' }, candidate.path),
           )),
         ),
-        rootSource === null ? null : h('div', { className: 'cw-hint' },
-          // Three provenance cases, three sentences. `none` used to fall into
-          // the "宿主默认目录" branch, which told the user the candidates came
-          // from a directory that the host had just said it could not name —
-          // and the list is empty in that case, so the line was pure noise on
-          // top of an empty pane. Say what is actually wrong instead.
-          //
-          // The parentheses around the chain are load-bearing: `+` binds
-          // tighter than `?:`, so without them the truncation note would only
-          // ever reach the last branch.
-          (rootSource === 'session'
-            ? '候选来自本会话的工作目录'
-            : rootSource === 'default'
-              ? '候选来自宿主默认目录'
-              : '无法确定本会话的工作区目录，请用「选择文件夹…」指定')
-          + (listing.truncated === true ? '，列表已截断' : '')),
+        // Host 的诊断串和候选的出处是技术细节，默认折叠：结论已经在上面那一行里用
+        // 中文说过了，英文原文留给要查问题的人。
+        reason === null && rootSource === null
+          ? null
+          : h('details', { className: 'cw-details' },
+            h('summary', null, '详情'),
+            // A Host that lists nothing still explains why (no workspace to scan).
+            reason === null ? null : h('div', { className: 'cw-hint' }, reason),
+            rootSource === null ? null : h('div', { className: 'cw-hint' },
+              // Three provenance cases, three sentences. `none` used to fall into
+              // the "宿主默认目录" branch, which told the user the candidates came
+              // from a directory that the host had just said it could not name —
+              // and the list is empty in that case, so the line was pure noise on
+              // top of an empty pane. Say what is actually wrong instead.
+              //
+              // The parentheses around the chain are load-bearing: `+` binds
+              // tighter than `?:`, so without them the truncation note would only
+              // ever reach the last branch.
+              (rootSource === 'session'
+                ? '候选来自本会话的工作目录'
+                : rootSource === 'default'
+                  ? '候选来自宿主默认目录'
+                  : '无法确定本会话的工作区目录，请用「选择文件夹…」指定')
+              + (listing.truncated === true ? '，列表已截断' : ''))),
       )
     }
 
@@ -1113,11 +1502,17 @@ window.__ModuleLoader__.load({
       return missing
     }
 
-    /** The button label says what is missing, so one click is never a surprise. */
-    function installButtonLabel(missing) {
-      if (missing.length === 1 && missing[0] === 'cli') return '让 agent 补装 cocos-cli'
-      if (missing.length === 1 && missing[0] === 'engine') return '让 agent 补装 Engine SDK'
-      return '让 agent 安装环境'
+    /**
+     * The button label says what is missing, so one click is never a surprise.
+     *
+     * `enableFirst` 是关闭态：安装要用的工具都在开关后面，所以点按钮会先为本工作区开启，
+     * 文案如实说出这个副作用。
+     */
+    function installButtonLabel(missing, enableFirst) {
+      const verb = enableFirst === true ? '开启并让 agent' : '让 agent'
+      if (missing.length === 1 && missing[0] === 'cli') return verb + ' 补装 cocos-cli'
+      if (missing.length === 1 && missing[0] === 'engine') return verb + ' 补装 Engine SDK'
+      return verb + ' 安装环境'
     }
 
     /** One half, named the way the prompt's report section names it. */
@@ -1221,22 +1616,38 @@ window.__ModuleLoader__.load({
         '- 引擎： ' + root + '/engine-src',
         '',
         '## 开始之前',
-        '1. 如果你看不到 cocos_doctor 工具，说明插件工具当前被隐藏了。请让用户先发送 /cocos on，然后继续。不要因此改用其它办法。',
-        '2. 先调一次 cocos_doctor 看清现状（缺 CLI 还是缺引擎，或两者都缺）：' + missingLine,
-        '3. 磁盘：两个 checkout 合计约 5.2 GB，装完依赖与构建产物约 15 GB。开始前确认目标盘剩余空间不少于 15 GB。',
+        '1. 如果你看不到 cocos_doctor 工具，说明本工作区的 Cocos AI 工具没有开启。请让用户打开对话右侧栏的「Cocos 工作台」，把最上面的「Cocos AI 工具」开关打开，然后继续。不要因此改用其它办法。',
+        '2. 安装根在工作区之外，每一步写盘都要审批：先请用户把会话权限切到自动批准，再开始。',
+        '3. 先调一次 cocos_doctor 看清现状（缺 CLI 还是缺引擎，或两者都缺）：' + missingLine,
+        '4. 磁盘：装完实测约 2.2 GB。确认目标盘剩余空间不少于 15 GB。',
+        '',
+        '## 本机环境的几个坑',
+        '- 临时文件、日志、备份都放 ' + root + '/.staging/，不要用 /tmp（会被解析到工作区所在盘的根目录，并不存在）。',
+        '- 传给 node.exe 的路径写 D:/... 不写 /d/...（后者会被当成字面路径）。',
+        '- bash 里直接敲 npm 会 exit 126：用 DSH 自带的 node.exe 执行系统 Node 的 npm-cli.js，即 "$NODE" "$NPMCLI" <参数>；',
+        '  构建时把 DSH 自带 node 所在目录放到 PATH 最前面，否则 npm 脚本里的 node 会解析到系统 Node 25。',
+        '- 改第三方源码之前先把原文件 cp 到 .staging/。',
+        '- 每条命令往返有约 4 秒固定开销，相关的检查合并成一条。',
         '',
         '## 硬约束',
-        '- 不要 git clone。用 codeload 下载 zip：更快，不依赖 git 凭据和 SSL 后端。只有 zip 也失败时才退回 git clone，并在最终报告里说明原因。',
-        '- 归档格式不限：codeload 的 zip 与 api.github.com 的 tarball 都可以，解压命令不同、结果一样。本机历史上用的是 tar.gz，两种都要会。',
+        '- 不要 git clone。下载归档（zip 或 tar.gz 均可）：不依赖 git 凭据和 SSL 后端。只有归档也失败时才退回 git clone，并在报告里说明。',
         '- 不要装到 ' + root + ' 之外的任何位置。装完不要在别处留第二份。',
         '- 不要修改用户已有的其它 checkout；不要动安装根里已存在的目录，除非它明显是上次失败留下的半成品（缺 package.json 或缺 dist/cli.js）——那种情况先备份再覆盖。',
         '- 不要用全局 npm 包或 PATH 上的 cocos 启动器代替 checkout。',
         '',
+        '## 下载规则',
+        '- 直连 GitHub 很慢且不稳定（实测 50–60 KB/s，raw.githubusercontent.com 经常拒绝连接）。',
+        '- 有 cocos_fetch 工具就一律用它：传地址和目标路径，它自己挑镜像、校验大小、失败换下一个。',
+        '- 没有就先直连；低于 200 KB/s 或连不上时，在地址前加镜像前缀重试，依次换',
+        '  https://gh-proxy.com/  https://ghproxy.monkeyray.net/  https://git.tangbai.cc/  https://ghfast.top/',
+        '  镜像只认 https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.zip 这种地址，不认 codeload.github.com。',
+        '- HTTP 200 不代表完整（镜像可能返回提示页，直连会截断）：zip 要以 PK 开头，单个文件要和 GitHub API 的 size 一致。',
+        '',
         '## 步骤 1：准备目录',
-        '创建 ' + root + '（如果不存在）。',
+        '创建 ' + root + '（如果不存在）和 ' + root + '/.staging/。',
         '',
         '## 步骤 2：下载 cocos-cli（先落暂存目录，再改名，最后移动）',
-        '优先 main 分支：https://codeload.github.com/cocos/cocos-cli/zip/refs/heads/main',
+        '优先 main 分支：https://codeload.github.com/cocos/cocos-cli/zip/refs/heads/main（按「下载规则」）',
         '2a. 解压到暂存目录 ' + root + '/.staging/ —— 不要直接解压到目标位置。',
         '2b. 看解压出来的顶层目录叫什么，把它改名成 cocos-cli-main（不带版本号、不带 ref 后缀）：',
         '      cocos-cli-main/          （分支 main 的归档，通常已经是这个名字）',
@@ -1245,15 +1656,15 @@ window.__ModuleLoader__.load({
         '校验：' + root + '/cocos-cli-main/package.json 存在，且 name 为 "cocos-cli"。',
         '',
         '## 步骤 3：决定引擎版本（以 CLI 的声明为准，不要自己猜）',
-        '读 ' + root + '/cocos-cli-main/engine-compatibility.json：',
-        '- 存在且含版本策略：按它的策略挑引擎 tag。',
-        '- 不存在：用内置策略，稳定版 ~4.0.0；预发布接受 core 4.0.0 且 tag 含 beta。',
-        '无论哪种，都从 https://api.github.com/repos/cocos/cocos4/tags 取实际 tag 列表来挑。',
-        '注意 cocos4 的 tag 不带 v 前缀（形如 4.0.0-beta.3，不是 v4.0.0-beta.3）。',
+        '先读 ' + root + '/cocos-cli-main/repo.json：engine.tag 就是这支 CLI 对应的引擎版本，external.tag 是步骤 5b 要用的。',
+        '没有 repo.json，再读 ' + root + '/cocos-cli-main/engine-compatibility.json，按它的策略挑 tag；也没有就用内置策略',
+        '（稳定版 ~4.0.0；预发布接受 core 4.0.0 且 tag 含 beta）。需要列 tag 时从 https://api.github.com/repos/cocos/cocos4/tags 取。',
+        'cocos4 的 tag 不带 v 前缀（4.0.0-beta.3，不是 v4.0.0-beta.3）。',
         '把选中的 tag 与理由写进最终报告。',
         '',
         '## 步骤 4：下载引擎（这一步改名是必须的，别省）',
         'https://codeload.github.com/cocos/cocos4/zip/refs/tags/<选中的 tag>',
+        '（90 多 MB，按「下载规则」。慢就放后台，同时做步骤 5a。）',
         '4a. 解压到暂存目录 ' + root + '/.staging/。',
         '4b. 归档的顶层目录叫 cocos4-<tag>（实测 4.0.0-beta.2 的 tarball 顶层就是 cocos4-4.0.0-beta.2/），',
         '    不是 engine-src。把它改名成 engine-src。',
@@ -1261,40 +1672,57 @@ window.__ModuleLoader__.load({
         '校验：' + root + '/engine-src/package.json 存在，name 为 "cocos-creator"，version 是字符串。',
         '如果最终路径是 ' + root + '/cocos4-<tag>，说明漏了 4b——插件只认 engine-src 这个名字。',
         '',
-        '## 步骤 5：装依赖并构建（两个目录都要）',
-        'cocos-cli-main：npm install，然后 npm run build，产出必须是 dist/cli.js（文件）。',
-        'engine-src：npm install，然后 npm run build。',
-        '  engine 的 npm install 会跑 postinstall（含 build:declaration），可能很久；',
-        '  构建耗内存，必要时加 NODE_OPTIONS=--max-old-space-size=8192。',
-        '  产出必须是这五个文件：',
+        '## 步骤 5：装依赖并构建（顺序不能换：引擎 → cc-module → CLI）',
+        '构建耗内存，必要时加 NODE_OPTIONS=--max-old-space-size=8192。',
+        '',
+        '5a. CLI 装依赖（引擎下载期间就能先做）：在 cocos-cli-main 跑 npm install --ignore-scripts。',
+        '    postinstall 会强制编译引擎，引擎没就位时必然失败，所以跳过它。',
+        '',
+        '5b. 给引擎补 native/external/emscripten（必需，不是可选项）。归档不含 submodule，这个目录整个不存在，',
+        '    而引擎的 tsconfig 与打包脚本都引用它：缺了，npm run build:declaration 会静默失败，npm run build 会报',
+        '    Could not load external:emscripten/webgpu/glslang.js。只需要 emscripten/ 子目录（37 个文件，约 14.5 MB），',
+        '    不要下整个 cocos-engine-external 仓库，也不要用 npm run update:native-external（会拿 tags/undefined 去 git rev-parse）。',
+        '    有 cocos_fetch 工具就一步完成，它按清单里的 size 逐个校验：',
+        '    cocos_fetch { tree: { repo: "cocos/cocos-engine-external", ref: <external.tag>, prefix: "emscripten", destDir: "' + root + '/engine-src/native/external" } }',
+        '    没有这个工具再手工做：清单 https://api.github.com/repos/cocos/cocos-engine-external/git/trees/<external.tag>?recursive=1',
+        '      取 path 以 emscripten/ 开头、type 为 blob 的条目；文件在',
+        '      https://raw.githubusercontent.com/cocos/cocos-engine-external/<external.tag>/<path>，存到 engine-src/native/external/<path>，',
+        '      每个文件比对清单里的 size，不一致就重下（按「下载规则」走镜像）。',
+        '',
+        '5c. 把引擎挂进 CLI（junction，不需要管理员权限）：',
+        '    "$NODE" -e "require(\'fs\').symlinkSync(\'' + root + '/engine-src\', \'' + root + '/cocos-cli-main/packages/engine\', \'junction\')"',
+        '    cocos-cli 的构建脚本按上游约定从 packages/engine 找引擎。不挂联接，npm run build 必然失败',
+        '    （tsc 报 Debug Failure、生成声明报 Missing referenced declaration 或 ENOENT），只能靠改 4 个构建脚本绕过去。',
+        '    挂上后零改动即可构建，也不需要降级 TypeScript。',
+        '',
+        '5d. 引擎装依赖并构建：在 engine-src 依次跑 npm install（postinstall 含 build:declaration，可能很久）、',
+        '    npm run build（实测约 9 分钟，超时给够）。产出必须是这五个文件：',
         '    bin/.cache/dev-cli/editor/loader.js',
         '    bin/.editor/web-adapter.js',
         '    bin/.editor/engine-adapter.js',
         '    bin/.declarations/cc.d.ts',
         '    bin/.declarations/cc.editor.d.ts',
-        '如果构建后仍缺文件，先试插件给的两条修复命令：',
-        '  - 在 cocos-cli-main 里跑 npm run compiler:engine',
-        '  - 在 engine-src 里跑 npm run build:declaration',
+        '    缺 bin/.editor/* 与 bin/.cache/dev-cli/* 时，在 cocos-cli-main 跑 npm run compiler:engine（两遍 Quick Compile，各 1–2 分钟）。',
+        '    缺 bin/.declarations/* 时，在 engine-src 跑 npm run build:declaration 并看 stderr。',
         '',
-        '### 步骤 5.1：三个容易静默失败的检查（都按产物判定，不看退出码）',
+        '5e. 在 cocos-cli-main 跑 npm run build:cc-module。packages/cc-module/index.js 在归档里是 0 字节占位，',
+        '    不先生成，CLI 构建会报几百个 TS2306: .../cc-module/index.js is not a module。它依赖引擎的声明，必须排在 5d 之后。',
+        '',
+        '5f. 在 cocos-cli-main 跑 npm run build，产出必须是 dist/cli.js（文件）。',
+        '',
+        '### 步骤 5.1：按产物判定，不看退出码',
         '',
         '1. 平台资产：' + root + '/cocos-cli-main/dist/core/builder/platforms/web-mobile/package.json 必须存在。',
         '   缺失 → 在 cocos-cli-main 跑 npm run build:platform-views（npm run build 会先清空 dist，',
         '   中途失败就留下这个状态，之后所有构建报 "Unsupported platform web-mobile for build command!"）。',
-        '2. 声明产物：' + root + '/engine-src/bin/.declarations/cc.d.ts 与 cc.editor.d.ts 必须存在。',
-        '   缺失但 npm 退出码是 0 → 说明声明打包器吞了错（它只 console.error），重跑',
-        '   npm run build:declaration 并看 stderr。',
-        '3. native/external：只有要编原生时才需要。codeload zip 不含 submodule，',
-        '   ' + root + '/engine-src/native/external/ 会只剩 emscripten 一项。',
-        '   不要用 npm run update:native-external：native/external-config.json 只有 from.checkout',
-        '   没有 version，脚本会拿 tags/undefined 去 git rev-parse，且仓库地址是 SSH 的',
-        '   git@github.com:cocos-creator/cocos2d-x-lite-external.git。正确做法是从',
-        '   cocos-engine-external 的 v4.0.0-10 tag 手动解压到 native/external/。',
-        '   web-mobile 不需要它，不要为它阻塞安装。',
+        '2. 声明产物：' + root + '/engine-src/bin/.declarations/cc.d.ts 与 cc.editor.d.ts 必须存在。缺失但退出码是 0，',
+        '   重跑 npm run build:declaration 看 stderr。那行 Input file [...] not found. 的最后一项永远是 virtual-cc.d.ts，',
+        '   那是误导：在数组里搜 native/external/，搜到的就是缺的文件，回到 5b。',
+        '3. npm run build 每次都先清空 dist，中途失败就什么都不剩；修好原因后整条重跑（实测 2–3 分钟）。',
         '',
-        '## 步骤 6：告诉 CLI 引擎在哪',
-        '写 ' + root + '/cocos-cli-main/config.local.json，内容：{ "enginePath": "../engine-src" }',
-        '（相对 cocos-cli-main 解析，不要写绝对路径。）',
+        '## 步骤 6：不要写 config.local.json',
+        '挂了联接之后 ' + root + '/cocos-cli-main/config.local.json 不能存在：它一旦写了 enginePath，构建脚本和 CLI 运行时都会改走那个路径。',
+        '插件找引擎用的是固定安装根下的 engine-src，不需要这个文件。',
         '',
         '## 步骤 7：把两个路径告诉插件',
         '插件按这个顺序找路径，先命中的赢：',
@@ -1315,17 +1743,24 @@ window.__ModuleLoader__.load({
         '调 cocos_doctor，确认这四项：ok = true、cliSource / engineSource 不为 null、requiredFilesPass = true、compatibilityPassed = true。',
         '只有 warning 里出现 engine-sdk.json 缺失是正常的（引擎 checkout 不带这个文件）。',
         '',
+        '## 端到端验证（建议做）',
+        '用 cocos_create 在 ' + root + '/smoke-test 建临时项目，再 cocos_build web-mobile（首次约 2 分钟）。',
+        '全新安装后 daemon 第一次启动要 1–2 分钟，cocos_create 可能返回 daemon.start-failed：先调 cocos_mcp_status { action: "start" } 再重试。',
+        '验证完删除临时项目要用显式路径；工作区之外的 rm -rf <目录> 会被安全网拦下，删不掉就保留并说明。',
+        '',
         '## 失败时',
         '- 只汇报事实，不要反复重试同一件事超过两次。',
         '- 报告里必须给出：卡在哪一步、原始错误输出的关键行、已经完成了哪些步骤、目标路径上现在有什么。',
         '- 不要为了让它跑起来而改插件源码，或改 profile 里的其它配置。',
+        '- 改了 cocos-cli 或引擎的源码时，在报告里逐个列出文件、改动内容和原因。',
         '',
         '## 完成后请报告',
         '1. 引擎 tag 与选择理由；CLI 用的是 main 还是某个 tag。',
         '2. 两个目录的最终绝对路径与各自 package.json 的 version。',
         '3. 构建是否成功、五个产物文件是否都在。',
         '4. cocos_doctor 的 ok / cliSource / engineSource / requiredFilesPass / compatibilityPassed / warnings。',
-        '5. 总耗时与占用空间。',
+        '5. 各步骤耗时与总耗时；下载走的是直连还是哪个镜像。',
+        '6. 占用空间只统计一次（du 很慢）。',
       ]
       return lines.join('\n')
     }
@@ -1422,14 +1857,51 @@ window.__ModuleLoader__.load({
     function selectConversation(snapshot) { return snapshot }
 
     /**
-     * "Let an agent install it": the button, its state machine and the prompt.
+     * 「创建项目」的提示词：交给 agent 去调 cocos_create。
      *
-     * Rendered only while /state reports a missing half, and only inside the
-     * environment fieldset. It owns no route — the prompt is built here, so the
-     * panel works against a Host that has no install endpoint at all.
+     * 它和安装提示词一样要能独立成文。项目是 agent 建的，建在哪里由它的工作目录决定，
+     * 所以这里只说清三件事：建在当前工作区里、不要覆盖已有目录、建好后工作台会自己跟上。
      */
-    function InstallPrompt(props) {
-      const state = props.state
+    function buildCreatePrompt(options) {
+      const where = typeof options.cwd === 'string' && options.cwd !== ''
+        ? options.cwd
+        : '当前会话的工作目录'
+      return [
+        '请帮我在 ' + where + ' 下新建一个 Cocos Creator 项目，并用 dsh-cocos-workbench 插件把它设为当前项目。',
+        '',
+        '## 开始之前',
+        '1. 先调一次 cocos_doctor，确认引擎和 cocos-cli 都可用。缺什么先告诉我，不要自己改用别的办法。',
+        '2. 项目名和类型（2d 还是 3d）以我在本条消息里写的为准；我没写就先问我一句，不要替我决定。',
+        '',
+        '## 步骤',
+        '1. 目标目录已经存在时换一个名字，不要覆盖任何已有目录。',
+        '2. 调 cocos_create 创建项目，`project` 传 ' + where + ' 下的绝对路径。',
+        '3. 创建成功后它会自动成为右侧「Cocos 工作台」的当前项目，不用再手动选择。',
+        '',
+        '## 完成后请报告',
+        '- 项目的绝对路径、类型，以及首个场景是否创建并打开成功。',
+        '- 不要修改插件源码或 profile 配置。',
+      ].join('\n')
+    }
+
+    /**
+     * 「让 agent 去做」的按钮：生成一段提示词放进输入框，不自动发送。
+     *
+     * 安装环境和创建项目共用这一套状态机，提示词正文由 `props.build` 给。它不拥有任何
+     * 路由：提示词在这里拼出来，所以对一个没有安装端点的 Host 也能工作。
+     *
+     * `props.onEnable` 存在时（关闭态的安装按钮），点下去先把它做完——那是「先为本工作区
+     * 开启工具」；它抛错就停在那里，提示词不生成。
+     *
+     * @param props.label - 空闲时的按钮文案。
+     * @param props.build - 返回提示词正文的函数。
+     * @param props.marker - 给按钮打的数据属性，验证脚本靠它找到按钮。
+     * @param props.code - 错误码前缀（`install` / `create`）。
+     * @param props.note - 按钮上方的一句说明。
+     * @param props.appliedMessage - 提示词放进输入框之后的那句确认；缺省是「可以编辑后发送。」。
+     * @param props.compact - 不要上边距：按钮要与别的按钮排在同一行时用。
+     */
+    function PromptButton(props) {
       const inputActions = props.inputActions === undefined ? null : props.inputActions
       const readInput = props.useInput
       const readConversation = props.useConversation
@@ -1445,10 +1917,6 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [prompt, setPrompt] = useState(null)
 
-      const missing = missingHalves(state)
-      const root = installRootOf(state)
-      const missingKey = missing.join(',')
-
       // ready is a confirmation, not a mode: fall back to idle so the button can
       // be used again without a reload.
       useEffect(() => {
@@ -1457,18 +1925,14 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [status])
 
-      const onInstall = useCallback(async () => {
+      const code = typeof props.code === 'string' ? props.code : 'prompt'
+      const run = useCallback(async () => {
         setStatus('loading')
         setError(null)
         setMessage(null)
         try {
-          const text = buildInstallPrompt({
-            installRoot: root.path,
-            drive: root.drive,
-            exists: root.exists,
-            enumerated: root.enumerated,
-            missing: missingKey === '' ? [] : missingKey.split(','),
-          })
+          if (typeof props.onEnable === 'function') await props.onEnable()
+          const text = props.build()
           setPrompt(text)
           const result = await deliverInstallPrompt({
             text: text,
@@ -1480,7 +1944,7 @@ window.__ModuleLoader__.load({
           })
           if (result.outcome === 'applied') {
             setStatus('ready')
-            setMessage('可以编辑后发送。')
+            setMessage(props.appliedMessage !== undefined ? props.appliedMessage : '可以编辑后发送。')
           } else if (result.outcome === 'copied') {
             setStatus('copied')
             setMessage(result.reason === 'draft-exists'
@@ -1490,7 +1954,7 @@ window.__ModuleLoader__.load({
             setStatus('error')
             setMessage('提示词已生成，见下方。')
             setError(apiError(
-              'install.copy-failed',
+              code + '.copy-failed',
               '提示词已经生成，但没能写进输入框，也没能复制到剪贴板。',
               '可以点「复制提示词」重试，或手动选中下面的文字复制。',
               0,
@@ -1498,44 +1962,39 @@ window.__ModuleLoader__.load({
           }
         } catch (failure) {
           setStatus('error')
-          setError(apiError(
-            'install.prompt-failed',
-            '生成安装提示词时出错：' + (failure && failure.message ? failure.message : String(failure)),
-            '可以重试一次；如果一直失败，把这条错误告诉插件的维护者。',
-            0,
-          ))
+          // Host 的拒绝带着稳定的 code 和下一步，原样显示；别的错误才包一层。
+          setError(failure !== null && failure !== undefined && typeof failure.code === 'string'
+            ? failure
+            : apiError(
+              code + '.prompt-failed',
+              '生成提示词时出错：' + (failure && failure.message ? failure.message : String(failure)),
+              '可以重试一次；如果一直失败，把这条错误告诉插件的维护者。',
+              0,
+            ))
         }
-      }, [conversation, draft, inputActions, missingKey, phase, root.drive, root.exists, root.path, sessionId])
+      }, [conversation, draft, inputActions, phase, props, sessionId])
 
       const label = status === 'loading'
         ? '正在生成…'
         : status === 'ready'
           ? '已填入输入框'
-          : installButtonLabel(missing)
+          : props.label
+      const marker = props.marker !== null && props.marker !== undefined && typeof props.marker === 'object'
+        ? props.marker
+        : {}
 
-      // `reported` is the difference between "the panel knows where the resolver
-      // will look" and "the panel is quoting the product default because /state
-      // did not carry a root". Only the first one is a location the agent may
-      // install into without a second thought, so the two read differently.
-      const rootSentence = root.reported
-        ? '可以让 agent 帮你装到 ' + root.path + '：'
-        : '可以让 agent 帮你装到 ' + root.path + '（面板没拿到 /state 的安装根，这里显示的是产品默认值）：'
-
-      return h('div', { style: { marginTop: '12px' } },
-        h('div', { className: 'cw-hint', style: { marginBottom: '6px' } },
-          (missing.length === 2
-            ? '没有探测到 Engine SDK 和 cocos-cli。'
-            : '没有探测到 ' + halfName(missing[0]) + '。')
-          + rootSentence),
+      return h('div', { style: props.compact === true ? null : { marginTop: '12px' } },
+        typeof props.note === 'string'
+          ? h('div', { className: 'cw-hint', style: { marginBottom: '6px' } }, props.note)
+          : null,
         h('div', { className: 'cw-row', style: { marginBottom: '0' } },
-          h('button', {
+          h('button', Object.assign({
             className: 'cw-btn cw-btn-primary',
             type: 'button',
-            disabled: status === 'loading' || status === 'ready',
-            onClick: onInstall,
-            'data-install-prompt': 'true',
-            title: '生成安装步骤填进输入框，不会自动发送',
-          }, label),
+            disabled: status === 'loading' || status === 'ready' || props.disabled === true,
+            onClick: run,
+            title: props.title,
+          }, marker), label),
           status === 'error' && prompt !== null
             ? h('button', {
               className: 'cw-btn cw-btn-sm',
@@ -1552,51 +2011,153 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function NoProject(props) {
+    /**
+     * "Let an agent install it": the install button, built on {@link PromptButton}.
+     *
+     * Rendered only while /state reports a missing half, and only inside the
+     * environment card. 没有东西可装时它不出现，那一步由 `EnvCard` 把关。
+     *
+     * @param props.onEnable - 关闭态传进来：点按钮先为本工作区开启工具。安装提示词要用
+     *   cocos_doctor / cocos_fetch / cocos_configure_env，它们都在开关后面。
+     * @param props.blocked - 工作区解析不出来时 Host 给的原因：开关开不了，按钮也禁用。
+     */
+    function InstallPrompt(props) {
       const state = props.state
-      // Computed once and reused: the guide sentence, the legend and whether the
-      // install offer appears all key off the same answer, and reading it three
-      // times risks the three disagreeing.
       const missing = missingHalves(state)
       const root = installRootOf(state)
+      const enableFirst = typeof props.onEnable === 'function'
+      const blocked = typeof props.blocked === 'string' && props.blocked !== '' ? props.blocked : null
+
+      // `reported` is the difference between "the panel knows where the resolver
+      // will look" and "the panel is quoting the product default because /state
+      // did not carry a root". Only the first one is a location the agent may
+      // install into without a second thought, so the two read differently.
+      const rootSentence = root.reported
+        ? '可以让 agent 帮你装到 ' + root.path + '：'
+        : '可以让 agent 帮你装到 ' + root.path + '（面板没拿到 /state 的安装根，这里显示的是产品默认值）：'
+
+      return h(PromptButton, {
+        label: installButtonLabel(missing, enableFirst),
+        // 开不了开关时悬浮提示就是原因本身，不再是「先开启」的那句话。
+        title: blocked !== null
+          ? blocked
+          : enableFirst
+            ? '先为本工作区开启 Cocos AI 工具，再生成安装步骤填进输入框，不会自动发送'
+            : '生成安装步骤填进输入框，不会自动发送',
+        disabled: blocked !== null,
+        marker: { 'data-install-prompt': 'true' },
+        code: 'install',
+        onEnable: enableFirst ? props.onEnable : null,
+        note: (missing.length === 2
+          ? '没有探测到 Engine SDK 和 cocos-cli。'
+          : '没有探测到 ' + halfName(missing[0]) + '。')
+          + rootSentence,
+        build: () => buildInstallPrompt({
+          installRoot: root.path,
+          drive: root.drive,
+          exists: root.exists,
+          enumerated: root.enumerated,
+          missing: missing,
+        }),
+        inputActions: props.inputActions,
+        useInput: props.useInput,
+        useConversation: props.useConversation,
+        sessionId: props.sessionId,
+      })
+    }
+
+    /**
+     * 开启但没选项目时的那张卡：标题、一句现状、两个入口（创建项目 / 选择文件夹）、
+     * 候选列表，以及折叠起来的手动指定。
+     *
+     * 这是选择器在无项目时唯一的挂载点——顶部不再另画一条，那会把同一份文字画两遍。
+     * 环境的状态不在这里重复：环境卡紧跟在后面，缺件时它自己会展开。
+     */
+    function NoProject(props) {
+      const state = props.state
+      // Computed once and reused: the guide sentence and whether 创建项目 is
+      // clickable both key off the same answer.
+      const missing = missingHalves(state)
       const environmentHint = missing.length === 0
-        // Both halves resolved: the original sentence, unchanged.
-        ? '引擎和 CLI 已经探测到了（见下方只读信息），项目还差一步：'
-        // Nothing detected at all: this is the deleted/never-installed
-        // environment. Saying "already detected" here would be a lie, and the
-        // install root is the one fact the user needs to act on.
-        : missing.length === 2
-          ? '未检测到 Cocos 环境：Engine SDK 和 cocos-cli 都没有探测到，安装根是 ' + root.path + '。让 agent 装好之后，项目还差一步：'
-          : '未检测到 ' + halfName(missing[0]) + '，安装根是 ' + root.path + '。让 agent 装好之后，项目还差一步：'
-      return h('div', null,
-        h('div', { className: 'cw-empty', style: { paddingBottom: '4px' } },
-          '这个 DSH profile 还没有选定 Cocos 项目，所以工作台没有东西可显示。'),
-        // The picker first: it is the one action that needs no typing and no
-        // model round-trip, so it belongs above the three manual routes.
+        ? '引擎和 CLI 已经探测到了，项目还差一步：'
+        // 缺什么、装在哪里，紧跟在下面的环境卡里已经说了一遍（还带着安装按钮）；
+        // 这里只交代先后顺序，不重复那两句。
+        : '环境还没装好：先在下面的环境卡里让 agent 安装，装好之后项目还差一步：'
+      const toolsView = state.tools
+      const cwd = toolsView !== null && toolsView !== undefined && typeof toolsView.cwd === 'string'
+        ? toolsView.cwd
+        : null
+      return h('div', { className: 'cw-body' },
+        h('div', { className: 'cw-title' }, '未选择项目'),
+        h('div', { className: 'cw-hint', style: { margin: '4px 0 12px' } }, environmentHint),
+        // 「创建项目」排在「选择文件夹…」前面：新工作区里多半还没有项目，建一个新的
+        // 是比翻目录更常见的下一步。环境缺件时它不可点——建项目要用到引擎。
         props.picker === undefined
           ? null
-          : h('div', { style: { margin: '0 0 14px' } }, h(ProjectPicker, props.picker)),
-        h('div', { className: 'cw-hint', style: { marginBottom: '12px' } }, environmentHint),
-        h('ol', { className: 'cw-hint', style: { margin: '0 0 12px 18px', lineHeight: '1.9' } },
-          h('li', null, '让模型调用 ',
-            h('code', null, 'cocos_create'),
-            ' 新建一个项目——它会成为本会话的默认项目；'),
-          h('li', null, '或者在这个 profile 的 ',
-            h('code', null, 'cordis.patch.yml'),
-            ' 里给 ',
-            h('code', null, 'id: cocos4'),
-            ' 加上 ',
-            h('code', null, 'projectPath: <项目绝对路径>'),
-            '；'),
-          h('li', null, '或者直接告诉我项目路径，我会带着 ',
-            h('code', null, 'project'),
-            ' 参数调用各个工具。'),
+          : h(ProjectPicker, Object.assign({}, props.picker, {
+            leading: h(PromptButton, {
+              label: '＋ 创建项目',
+              title: missing.length === 0
+                ? '生成一段创建项目的提示词填进输入框，不会自动发送'
+                : '先让 agent 安装环境，再创建项目',
+              disabled: missing.length > 0,
+              compact: true,
+              marker: { 'data-create-prompt': 'true' },
+              code: 'create',
+              // 面板在没选项目时每 5 秒对一次账，项目建好后自己会切过去；说一声，免得用户干等。
+              appliedMessage: '可以编辑后发送。项目建好之后，这里会自动切到新项目。',
+              build: () => buildCreatePrompt({ cwd }),
+              inputActions: props.prompt.inputActions,
+              useInput: props.prompt.useInput,
+              useConversation: props.prompt.useConversation,
+              sessionId: props.prompt.sessionId,
+            }),
+          })),
+        // 两条手动路径是给知道自己在做什么的人的：默认折叠，不占首屏。
+        h('details', { className: 'cw-details', style: { marginTop: '12px' } },
+          h('summary', null, '手动指定（高级）'),
+          h('ol', { className: 'cw-hint', style: { margin: '8px 0 0 18px', lineHeight: '1.9' } },
+            h('li', null, '在这个 profile 的 ',
+              h('code', null, 'cordis.patch.yml'),
+              ' 里给 ',
+              h('code', null, 'id: cocos4'),
+              ' 加上 ',
+              h('code', null, 'projectPath: <项目绝对路径>'),
+              '；'),
+            h('li', null, '或者直接在对话里告诉我项目路径，我会带着 ',
+              h('code', null, 'project'),
+              ' 参数调用各个工具。'),
+          ),
         ),
-        h('fieldset', { className: 'cw-fieldset' },
-          // "已探测到的环境" is only true once something was detected; with a
-          // half missing this block also carries the "not found" rows.
-          h('legend', { className: 'cw-legend' },
-            missing.length === 0 ? '已探测到的环境' : '环境探测结果'),
+      )
+    }
+
+    /**
+     * 环境卡：引擎与 CLI 的探测结果，缺件时带「让 agent 安装环境」。
+     *
+     * 它只在一个位置上由页面挂载（见 `WorkbenchPage` 的槽位说明），所以开关翻过来的
+     * 时候它保得住自己的状态：
+     *
+     * - 关闭态：它是正文里唯一的东西；安装按钮会先为本工作区开启工具。
+     * - 开启、缺件：同样整张展开。没有项目时排在无项目卡后面；有项目时排在动作区
+     *   前面——环境坏了，「运行」点了也是失败，得先把安装入口摆出来。
+     * - 开启、环境完整：什么都不画。引擎和 CLI 的版本在状态条里已经有了一份。
+     */
+    function EnvCard(props) {
+      const state = props.state
+      if (state === null) return null
+      const missing = missingHalves(state)
+      const prompt = props.prompt === undefined ? {} : props.prompt
+      if (props.expanded !== true && missing.length === 0) return null
+      // 图例如实说：探测到了就是「环境」，没探测到就说缺了什么。
+      const legend = missing.length === 0
+        ? '环境'
+        : missing.length === 2
+          ? '未检测到 Cocos 环境'
+          : '未检测到 ' + halfName(missing[0])
+      return h('div', { className: 'cw-body cw-envbody' },
+        h('fieldset', { className: missing.length === 0 ? 'cw-fieldset' : 'cw-fieldset cw-env-missing' },
+          h('legend', { className: 'cw-legend' }, legend),
           h('div', { className: 'cw-kv' },
             h('span', { className: 'cw-kv-k' }, '引擎'),
             h('span', { className: 'cw-kv-v' },
@@ -1606,21 +2167,177 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cw-kv-v' },
               halfField(null, state.cli, 'version', '未知') + ' · '
               + halfField(null, state.cli, 'path', '—')),
-            h('span', { className: 'cw-kv-k' }, '默认平台'),
-            h('span', { className: 'cw-kv-v' }, state.platform),
           ),
-          // The install guide appears only while a half is missing: with both
-          // resolved there is nothing to install and the offer would be noise.
+          // 安装入口只在缺件时出现：环境完整时没有东西可装，这个按钮要么是死的，
+          // 要么误导。
           missing.length === 0
             ? null
             : h(InstallPrompt, {
               state: state,
-              inputActions: props.inputActions,
-              useInput: props.useInput,
-              useConversation: props.useConversation,
-              sessionId: props.sessionId,
+              onEnable: typeof props.onEnable === 'function' ? props.onEnable : null,
+              blocked: typeof props.blocked === 'string' ? props.blocked : null,
+              inputActions: prompt.inputActions,
+              useInput: prompt.useInput,
+              useConversation: prompt.useConversation,
+              sessionId: prompt.sessionId,
             }),
         ),
+      )
+    }
+
+    /**
+     * 构建进行中的那一行：状态点、已用秒数、看日志、取消。
+     */
+    function BuildProgress(props) {
+      const run = props.run
+      const [log, setLog] = useState(null)
+      const [logError, setLogError] = useState(null)
+      const [open, setOpen] = useState(false)
+
+      const loadLog = useCallback(async () => {
+        if (run.taskId === null) return
+        setLogError(null)
+        try {
+          const data = await api('/build/log?taskId=' + encodeURIComponent(run.taskId) + '&tail=200')
+          setLog(data)
+          setOpen(true)
+        } catch (error) {
+          setLogError(error)
+          setOpen(true)
+        }
+      }, [run.taskId])
+
+      return h('div', { className: 'cw-runline' },
+        h('span', { className: 'cw-dot cw-dot-building', 'aria-hidden': 'true' }),
+        h('span', { className: 'cw-runstate' }, '构建中… 已 ' + props.elapsed + 's'),
+        h('span', { className: 'cw-hint' }, '构建通常需要 18 秒到数分钟'),
+        h('span', { className: 'cw-spacer' }),
+        h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: loadLog }, open ? '刷新日志' : '查看日志'),
+        h('button', {
+          className: 'cw-btn cw-btn-sm',
+          type: 'button',
+          onClick: props.onCancel,
+          title: '中止这次构建',
+        }, '取消'),
+        h(ErrorBar, { error: logError }),
+        open && log !== null
+          ? h('pre', { className: 'cw-mono cw-runline-log' }, log.lines.length === 0 ? '（日志为空）' : log.lines.join('\n'))
+          : null,
+      )
+    }
+
+    /**
+     * ② 动作区：项目名一行，加上随运行状态变化的第二行。
+     *
+     * 只在「开关开启且已选项目」时由页面挂载。第二行有三种样子：
+     *
+     * - 没在跑：平台选择 +「构建」+「运行」。平台是会话级设置，和这两个按钮直接相关，
+     *   所以放在同一行，而不是藏在一个要点「保存」的表单里。
+     * - 构建中：进度 + 看日志 + 取消。
+     * - 预览中：运行状态 +「参数」「实时」「重新运行」「停止」。
+     *
+     * 「切换」展开的候选条夹在两行之间，与无项目时用的是同一个 ProjectPicker。
+     */
+    function ProjectBar(props) {
+      const state = props.state
+      const run = props.run
+      const building = run.phase === 'building'
+      const ready = run.phase === 'ready' && run.url ? true : false
+      const inPreview = props.view === 'preview'
+      const switching = props.switching === true
+      // 环境缺件时构建必然失败：按钮先禁用，安装入口已经排在动作区上面了。
+      const envMissing = missingHalves(state).length > 0
+
+      // 平台清单以 Host 的为准；/state 报的当前平台不在清单里（CLI 认的自定义 id）时
+      // 补一项，受控 select 才不会显示成一个空选项。
+      const platforms = state !== null && Array.isArray(state.platforms) ? state.platforms.slice() : []
+      const current = state !== null && typeof state.platform === 'string' ? state.platform : ''
+      if (current !== '' && platforms.indexOf(current) === -1) platforms.unshift(current)
+
+      let second = null
+      if (building) {
+        // 进度行自己就是那一行（根元素带 cw-runline），外面不再包一层。
+        second = h(BuildProgress, { run: run, elapsed: props.elapsed, onCancel: props.onCancel })
+      } else if (ready) {
+        second = h('div', { className: 'cw-actions' },
+          // 「返回」回到面板视图（上次停在哪个 tab 就回哪个）；「回到预览」是在面板
+          // 内嵌的 iframe 里看，与旁边「打开预览 ↗」（新标签页）不是一回事。
+          inPreview
+            ? h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: props.onBack }, '‹ 返回')
+            : h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: props.onBack }, '回到预览'),
+          h('span', { className: 'cw-dot cw-dot-ready', 'aria-hidden': 'true' }),
+          h('span', { className: 'cw-runstate' }, '运行中' + (run.port !== null ? ' :' + run.port : '')),
+          h('a', {
+            className: 'cw-link',
+            href: previewUrlOf(run.url, props.live),
+            target: '_blank',
+            rel: 'noreferrer',
+          }, '打开预览 ↗'),
+          h('span', { className: 'cw-spacer' }),
+          h('button', {
+            className: 'cw-toggle',
+            type: 'button',
+            'aria-pressed': props.live ? 'true' : 'false',
+            onClick: props.onLive,
+            title: '实时：改资源自动重建，并显示虚拟按键的手机壳',
+          }, props.live ? '实时 开' : '实时 关'),
+          // 「重新运行」带着 force：产物再新鲜也重新构建。不带的话它只是重启预览，
+          // 和按钮的名字对不上。
+          h('button', { className: 'cw-btn', type: 'button', onClick: props.onRerun, title: '重新构建并启动预览' }, '↻ 重新运行'),
+          h('button', { className: 'cw-btn', type: 'button', onClick: props.onStop, title: '关闭预览服务器' }, '■ 停止'),
+        )
+      } else {
+        second = h('div', { className: 'cw-actions' },
+          h('label', { className: 'cw-label', style: { minWidth: 'auto' } }, '平台',
+            h('select', {
+              className: 'cw-select',
+              value: current,
+              disabled: props.platformSaving === true,
+              'aria-label': '构建平台',
+              onChange: event => props.onPlatform(event.target.value),
+            }, platforms.map(id => h('option', { key: id, value: id }, id)))),
+          run.phase === 'built'
+            ? h('span', { className: 'cw-hint' },
+              '构建成功 · ' + formatDuration(run.durationMs) + ' · ' + formatBytes(run.sizeBytes)
+              + (run.platform !== null && run.platform !== current ? ' · ' + run.platform : ''))
+            : null,
+          h('span', { className: 'cw-spacer' }),
+          h('button', {
+            className: 'cw-btn',
+            type: 'button',
+            disabled: props.platformSaving === true || envMissing,
+            onClick: props.onBuild,
+            title: envMissing ? '先让 agent 安装环境，再构建' : '只构建，不启动预览',
+          }, '构建'),
+          h('button', {
+            className: 'cw-btn cw-btn-primary',
+            type: 'button',
+            disabled: props.platformSaving === true || envMissing,
+            onClick: props.onRun,
+            title: envMissing ? '先让 agent 安装环境，再运行' : '构建（如产物过期）并启动预览服务器',
+          }, '▶ 运行'),
+        )
+      }
+
+      return h('div', null,
+        h('div', { className: 'cw-topbar' },
+          // package.json 读不出名字时退回路径：项目明明选了，标题却说「未选择」才误导。
+          h('span', { className: 'cw-title', title: state.project },
+            state.projectName === null ? state.project : state.projectName),
+          // 有了项目之后「切换」才出现：候选是一次性的选择，不该常驻。
+          h('button', {
+            className: 'cw-btn cw-btn-sm',
+            type: 'button',
+            disabled: props.picking === true || props.sid === null,
+            'aria-expanded': switching ? 'true' : 'false',
+            onClick: props.onToggleSwitching,
+            title: '切换到工作区里的另一个 Cocos 项目',
+          }, switching ? '收起' : '切换'),
+        ),
+        switching
+          ? h('div', { className: 'cw-pick-strip' }, props.picker)
+          : null,
+        second,
       )
     }
 
@@ -1674,12 +2391,15 @@ window.__ModuleLoader__.load({
       return {
         width: settings && settings.designResolution ? String(settings.designResolution.width) : '',
         height: settings && settings.designResolution ? String(settings.designResolution.height) : '',
-        platform: settings && typeof settings.platform === 'string' ? settings.platform : '',
         debug: settings !== null && settings !== undefined && settings.debug === true,
       }
     }
 
-    /** The 参数 tab: two numbers, one platform, one switch, plus the read-only block. */
+    /**
+     * The 参数 tab: two numbers, one switch, plus the read-only block.
+     *
+     * 平台不在这里：它是会话级设置，和「构建」「运行」放在同一行（见 `ProjectBar`）。
+     */
     function ParamsPage(props) {
       const state = props.state
       const [settings, setSettings] = useState(null)
@@ -1713,7 +2433,7 @@ window.__ModuleLoader__.load({
         setSavedNote(null)
         const width = Number(form.width)
         const height = Number(form.height)
-        const body = { platform: form.platform, debug: form.debug }
+        const body = { debug: form.debug }
         // Only send the resolution when both fields are usable numbers: sending
         // `NaN` would turn a typo into a `settings.invalid` the user cannot see
         // the source of.
@@ -1744,11 +2464,7 @@ window.__ModuleLoader__.load({
         loadSettings()
       }, [loadSettings])
 
-      const platforms = settings !== null && Array.isArray(settings.platforms) && settings.platforms.length > 0
-        ? settings.platforms
-        : (state !== null && Array.isArray(state.platforms) ? state.platforms : [])
       const readOnly = settings !== null ? settings.readOnly : null
-      const lastBuild = readOnly !== null ? readOnly.lastBuild : null
 
       return h('div', null,
         h(ErrorBar, { error, onDismiss: () => setError(null) }),
@@ -1784,15 +2500,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cw-hint' }, '320–7680，写入 settings/v2/packages/project.json'),
           ),
           h('div', { className: 'cw-row' },
-            h('span', { className: 'cw-label' }, '构建平台'),
-            h('select', {
-              className: 'cw-select',
-              value: form.platform,
-              disabled: loading || saving,
-              'aria-label': '构建平台',
-              onChange: event => setForm(Object.assign({}, form, { platform: event.target.value })),
-            }, platforms.map(id => h('option', { key: id, value: id }, id))),
-            h('label', { className: 'cw-label', style: { minWidth: 'auto', marginLeft: '12px' } },
+            h('label', { className: 'cw-label', style: { minWidth: 'auto' } },
               h('input', {
                 type: 'checkbox',
                 checked: form.debug,
@@ -1822,19 +2530,12 @@ window.__ModuleLoader__.load({
           ),
         ),
 
+        // 引擎、CLI 和上次构建不在这里重复：前两个在状态条里，后一个在动作区里。
         h('fieldset', { className: 'cw-fieldset' },
           h('legend', { className: 'cw-legend' }, '只读'),
           h('div', { className: 'cw-kv' },
             h('span', { className: 'cw-kv-k' }, '项目'),
             h('span', { className: 'cw-kv-v' }, state.project === null ? '未选择' : state.project),
-            h('span', { className: 'cw-kv-k' }, '引擎'),
-            h('span', { className: 'cw-kv-v' },
-              halfField(readOnly && readOnly.engine, state.engine, 'version', '未知') + ' · '
-              + halfField(readOnly && readOnly.engine, state.engine, 'path', '—')),
-            h('span', { className: 'cw-kv-k' }, 'CLI'),
-            h('span', { className: 'cw-kv-v' },
-              halfField(readOnly && readOnly.cli, state.cli, 'version', '未知') + ' · '
-              + halfField(readOnly && readOnly.cli, state.cli, 'path', '—')),
             h('span', { className: 'cw-kv-k' }, 'Node'),
             h('span', { className: 'cw-kv-v' },
               // The settings echo's own Node report. Guarded for absence rather
@@ -1843,14 +2544,6 @@ window.__ModuleLoader__.load({
               readOnly === null || !readOnly.node
                 ? '—'
                 : readOnly.node.version + '（ABI ' + readOnly.node.abi + '）'),
-            h('span', { className: 'cw-kv-k' }, '上次构建'),
-            h('span', { className: 'cw-kv-v' },
-              lastBuild === null
-                ? '本次会话还没有构建'
-                : formatDuration(lastBuild.durationMs)
-                + ' · ' + formatBytes(lastBuild.sizeBytes)
-                + ' · exit ' + (lastBuild.exitCode === null ? '—' : lastBuild.exitCode)
-                + ' · ' + formatTime(state.lastBuild ? state.lastBuild.startedAt : 0)),
           ),
         ),
       )

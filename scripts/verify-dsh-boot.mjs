@@ -16,8 +16,15 @@
  */
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { SWITCH_FILE_NAME, workspaceKey } from '../lib/gating/store.js'
+
+// `dsh-scope` 用模块级 WeakMap 记 scope 关系：从本仓库的副本 import，造出来的 scope 在
+// 宿主那份 `tools` 服务眼里就不是 scope，遮挡永远不生效。必须与宿主树同一份副本——
+// 所以在定位到安装目录之后，从那里动态 import（见下方 `scopeModule`）。
+let scopeModule = null
 
 const here = dirname(fileURLToPath(import.meta.url))
 const packageRoot = resolve(here, '..')
@@ -31,6 +38,10 @@ const profilesDir = join(home, 'profiles')
 const profileName = 'cocos4-verify'
 const profileDir = join(profilesDir, profileName)
 const flatModules = join(profilesDir, 'node_modules')
+
+/** 两个工作区：一个在盘上开着，一个没记录。只当字符串键用，不需要真的存在。 */
+const WS_ON = join(verifyRoot, 'workspace-switched-on')
+const WS_OFF = join(verifyRoot, 'workspace-untouched')
 
 /** Where the running DSH installation keeps its plugin packages. */
 const installedModules = resolve(process.env.DSH_PROFILES_MODULES
@@ -135,6 +146,21 @@ writeFileSync(overlay, [
   '',
 ].join('\n'))
 
+// 开关记录，在 boot 之前写好：store 在第一次用到时读一次文件，所以它必须在第一个 agent
+// 出现之前就在盘上。两份文件，互相是对方的对照：
+//
+//   <profileDir>/cocos-switch.json  —— WS_ON 开着。store 问的是宿主的 `profileContext.dir`，
+//                                       读到的应该是这一份。
+//   <home>/cocos-switch.json        —— WS_OFF 开着。进程里只有 `DSH_HOME`、没有
+//                                       `DSH_PROFILE`，环境变量那条回落路径指向的正是这里。
+//
+// 于是 WS_ON 可见、WS_OFF 不可见，两件事一起才证明 store 先问宿主、而不是先看环境变量；
+// 走错了路，WS_OFF 会跟着亮起来。
+writeFileSync(join(profileDir, SWITCH_FILE_NAME),
+  `${JSON.stringify({ version: 1, workspaces: { [workspaceKey(WS_ON)]: true } }, null, 2)}\n`)
+writeFileSync(join(home, SWITCH_FILE_NAME),
+  `${JSON.stringify({ version: 1, workspaces: { [workspaceKey(WS_OFF)]: true } }, null, 2)}\n`)
+
 // --- 2. Boot the real tree --------------------------------------------------
 // `boot()` takes the *patch* layers, not the composed entries: the root
 // `cordis.yml` is an empty entry list and every row arrives as a patch. The
@@ -149,11 +175,17 @@ const bundlePatches = loadOverlayPatches(
 const overlayPatches = loadOverlayPatches('dsh-cocos-workbench-verify', overlay)
 
 console.log(`booting dsh-base (${bundlePatches.length} patch steps) + dsh-cocos-workbench from ${home}\n`)
+// `boot()` 自己不提供 `profileContext`：那是调用它的 launcher 经 `prepare` 挂上去的
+// （实测：第 4 个参数传 `undefined` 时 `ctx.get('profileContext')` 是 undefined）。真实的
+// `dsh` 启动器提供它，所以这里照 launcher 的做法挂一份，形状取宿主文档里的三个字段。
 const ctx = await boot(
   'dsh-cocos-workbench-verify',
   rootConfig,
   [...bundlePatches, ...overlayPatches],
-  undefined,
+  (bootCtx) => {
+    if (typeof bootCtx.provide === 'function') bootCtx.provide('profileContext')
+    bootCtx.set('profileContext', { name: profileName, dir: profileDir, installAnchor: installedModules })
+  },
   pathToFileURL(`${profilesDir}/`).href,
 )
 
@@ -224,18 +256,79 @@ check(
   `buildable=${createResult.value?.buildable}`,
 )
 
-// --- 3d. The system-prompt section must reach the real assembly --------------
+// --- 3d. 工作区级工具开关：真实 Loader、真实 profileContext ------------------
+// 记录写在 `profileDir` 下（boot 之前），而进程里没有 `DSH_PROFILE_DIR`。开关能生效，
+// 就说明 store 是从宿主的 `profileContext.dir` 找到 profile 目录的。
+const profileContext = ctx.get('profileContext')
+console.log(`\n--- environment seen by the plugin ---`)
+console.log(`DSH_HOME=${String(process.env.DSH_HOME)}  DSH_PROFILE=${String(process.env.DSH_PROFILE)}  `
+  + `DSH_PROFILE_DIR=${String(process.env.DSH_PROFILE_DIR)}`)
+console.log(`profileContext=${profileContext === undefined ? '(absent)' : JSON.stringify({ name: profileContext.name, dir: profileContext.dir })}`)
+console.log(`plugin config=${JSON.stringify(pluginEntry?.options?.config)}\n`)
+check(
+  'the tree exposes profileContext with an absolute dir',
+  profileContext !== undefined && typeof profileContext.dir === 'string' && isAbsolute(profileContext.dir),
+  `dir=${String(profileContext?.dir)} name=${String(profileContext?.name)}`,
+)
+
+/** 以 agent 为键的 scope，与 `dsh-agent-loop` 的做法一致。 */
+function mintAgent(header) {
+  const agent = { session: { header, append: async () => {} } }
+  const scope = scopeModule.createScope(ctx, agent)
+  scopeModule.bindScopeParent(agent, standingKey)
+  agent.ctx = scope.ctx.extend({ agent })
+  return agent
+}
+scopeModule = await import(pathToFileURL(join(installedModules, '@deepseek-ai', 'dsh-scope', 'lib', 'index.js')).href)
+const standingKey = {}
+const standing = scopeModule.createScope(ctx, standingKey)
+const cocosToolsOf = (agent) => ctx.tools.schemas(agent).map((schema) => schema.name)
+  .filter((name) => name.startsWith('cocos_'))
+
+const switchedOn = mintAgent({ id: 'verify-ws-on', cwd: WS_ON })
+const untouched = mintAgent({ id: 'verify-ws-off', cwd: WS_OFF })
+await ctx.parallel('agent/created', { agent: switchedOn })
+await ctx.parallel('agent/created', { agent: untouched })
+check(
+  'a workspace switched on in <profileContext.dir>/cocos-switch.json sees all fourteen tools',
+  cocosToolsOf(switchedOn).length === 14,
+  `${cocosToolsOf(switchedOn).length}`,
+)
+check(
+  'the file on the environment-variable fallback path is not read (WS_OFF stays hidden)',
+  cocosToolsOf(untouched).length === 0,
+  cocosToolsOf(untouched).join(',') || '(none)',
+)
+check(
+  'the global registry is unaffected by either switch',
+  ctx.tools.schemas().filter((schema) => schema.name.startsWith('cocos_')).length === 14,
+)
+await standing.dispose()
+
+// --- 3e. The system-prompt section must reach the real assembly --------------
 // The section is worthless if it never makes it into the prompt the model sees,
 // and `verify:prompt` only proves it on a hand-built context. Here it is the
 // prompt assembly of a real DSH boot, after a real `cocos_doctor` call — which
 // is also the moment the engine line is supposed to stop saying "not probed".
+//
+// 装配要带一个**开关开着**的会话 scope：没有会话就没有工作区可查，不带 scope 的
+// 装配跟随缺省（隐藏），那一段会是空串。
 const { renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
-const assembly = await ctx.systemPrompt.assemble()
+/** 本插件那一段的正文；被遮挡时是空串（section 本身无条件注册，所以不能只看它在不在）。 */
+const cocosSectionText = (anAssembly) =>
+  anAssembly.sections.find((section) => section.name === 'dsh-cocos-workbench:cocos')?.text ?? ''
+const unscoped = await ctx.systemPrompt.assemble()
+check(
+  'the unscoped assembly follows the default: the Cocos section is empty',
+  cocosSectionText(unscoped) === '',
+  `${cocosSectionText(unscoped).length} chars in ${unscoped.sections.length} sections`,
+)
+const assembly = await ctx.systemPrompt.assemble({ scope: switchedOn })
 const promptText = renderPrompt(assembly)
 check(
-  'the Cocos section reached the real prompt assembly',
-  assembly.sections.some((section) => section.name === 'dsh-cocos-workbench:cocos'),
-  `${assembly.sections.length} sections`,
+  'the Cocos section reached the real prompt assembly for a switched-on session',
+  cocosSectionText(assembly).includes('Cocos Creator 4'),
+  `${cocosSectionText(assembly).length} chars in ${assembly.sections.length} sections`,
 )
 check(
   'the assembled prompt carries the six-step pipeline',

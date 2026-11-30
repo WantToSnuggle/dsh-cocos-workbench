@@ -225,6 +225,15 @@ try {
   if (!guideRect) throw new Error('no guide card')
   if (!tabOpened) throw new Error('Cocos tab body did not open after clicking the guide card')
   await sleep(1500)
+  // 工作区级开关默认关闭，关闭态只画环境卡；下面每一步都要看到项目界面，所以先把它打开。
+  // 已经开着时这一下是空操作。
+  await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools]') !== null`, 20000, 'the switch bar')
+  await cdp.eval(`(() => {
+    const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="false"]');
+    if (toggle !== null && toggle.disabled === false) toggle.click();
+  })()`)
+  await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools="on"]') !== null`, 20000, 'the switch turned on')
+  await sleep(800)
   const tab = await cdp.eval(`(() => {
     const root=document.querySelector('.cw-root'); if(!root) return null;
     const tabs=Array.from(root.querySelectorAll('.cw-tabs button')).map(n=>(n.textContent||'').trim());
@@ -235,9 +244,10 @@ try {
   console.log('TAB STATE', JSON.stringify(tab, null, 2))
   check('Cocos tab body appeared', !!tab)
   check('tab is inside the right sidebar', !!tab?.insideRightbar, `insideRightbar=${tab?.insideRightbar}`)
-  // In panel view the tab bar shows the 参数/资源 tabs; the live toggle is a
-  // third control that appears in preview view (asserted below).
-  check('two workbench tabs are visible (参数, 资源)', !!tab && tab.tabs.includes('参数') && tab.tabs.includes('资源'), tab?.tabs?.join(', ') || '')
+  // 动作区和它下面的 tab 只在选了项目之后才画；没有项目时标题是「未选择项目」，此时不画。
+  check('tabs come with a project: shown when one is selected, absent otherwise',
+    !!tab && (tab.title === '未选择项目' ? tab.tabs.length === 0 : tab.tabs.includes('参数') && tab.tabs.includes('资源')),
+    `${tab?.title}: ${tab?.tabs?.join(', ') || ''}`)
   await cdp.shot('right-tab-3-tab-open.png')
 
   // 4. run the preview: click ▶ 运行, wait for iframe + canvas.
@@ -282,6 +292,10 @@ try {
   // Wait for /state to report a project before running — a fresh session can
   // mount the tab before the profile-level /state fetch settles.
   await waitFor(cdp, `(() => { const r=document.querySelector('.cw-root'); const t=(r?.querySelector('.cw-title')?.textContent||'').trim(); return t==='MyCocos4Game' })()`, 20000, 'project state loaded')
+  // 选了项目之后 tab 才出现（它们在动作区下面）；预览视图里让位给 iframe，所以在跑之前断言。
+  const tabsPicked = await cdp.eval(`Array.from(document.querySelectorAll('.cw-root .cw-tabs button')).map(n=>(n.textContent||'').trim())`)
+  check('two workbench tabs are visible (参数, 资源) once a project is selected',
+    Array.isArray(tabsPicked) && tabsPicked.includes('参数') && tabsPicked.includes('资源'), Array.isArray(tabsPicked) ? tabsPicked.join(', ') : String(tabsPicked))
   const runBtn2 = await cdp.eval(`(() => { const b=Array.from(document.querySelectorAll('.cw-root button')).find(n=>/▶ 运行|重新运行/.test(n.textContent||'')); if(!b) return null; const label=b.textContent.trim(); b.click(); return {text:label} })()`)
   console.log('run re-click after state settle:', runBtn2?.text)
   await sleep(1500)

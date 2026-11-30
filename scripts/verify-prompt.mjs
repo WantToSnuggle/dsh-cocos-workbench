@@ -43,8 +43,13 @@ function check(label, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`)
 }
 
-/** Load the plugin into a fresh context and return the pieces the checks need. */
-async function load(config = { enabled: true }) {
+/**
+ * Load the plugin into a fresh context and return the pieces the checks need.
+ *
+ * `hidden: false`：这里测的是提示段本身的措辞，不是工作区开关。下面有一次不带 scope 的
+ * `assemble()`——没有会话就没有工作区可查，缺省（隐藏）下那一段会是空串。
+ */
+async function load(config = { enabled: true, hidden: false }) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)

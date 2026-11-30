@@ -2,10 +2,11 @@
  * Explicit engine reclaim: stop every background process the plugin owns.
  *
  * This is the counterpart to the user's rule "nothing should run in the
- * background; only `/cocos on` should make it run". The plugin never reclaims on
+ * background; only switching the tools on should make it run". The plugin never reclaims on
  * a timer — there is no idle timeout anywhere — so the only ways a Cocos process
  * dies are plugin unload, `cocos_mcp_status { action: "stop" }`, `cocos_preview
- * { action: "stop" }`, and this module, reached through `/cocos off --stop`.
+ * { action: "stop" }`, and this module, reached through the workbench's
+ * 「停止引擎」button (`POST /engine/stop`).
  *
  * Three kinds of process exist, and they are independent:
  *
@@ -98,10 +99,10 @@ function daemonRan(entry: { state: string; pid?: number }): boolean {
 }
 
 /**
- * Render the reclaim half of the `/cocos off --stop` reply.
+ * Render the reclaim half of the 「停止引擎」reply.
  *
- * Kept next to the logic rather than in `gating/command.ts` so the wording and
- * the behaviour cannot drift apart.
+ * Kept next to the logic rather than in the route that calls it so the wording
+ * and the behaviour cannot drift apart.
  *
  * @param report — the outcome of {@link reclaimEngines}.
  */
@@ -111,7 +112,7 @@ export function describeReclaim(report: ReclaimReport): string {
     return `Engine processes were kept: build ${report.blockedBy.length === 1 ? 'task' : 'tasks'} `
       + `${list} ${report.blockedBy.length === 1 ? 'is' : 'are'} still running. `
       + 'A build owns a child process and a partly written output directory, so it is not killed. '
-      + 'Use `cocos_build { action: "status", taskId }` to watch it, then run `/cocos off --stop` again.'
+      + 'Use `cocos_build { action: "status", taskId }` to watch it, then stop the engine again.'
   }
   if (report.daemons === 0 && report.previews === 0) {
     return 'No engine process was running, so nothing had to be stopped.'

@@ -1,5 +1,5 @@
 /**
- * The Run button's five routes: orchestration, build control, and preview.
+ * The Run button's six routes: orchestration, build control, and preview.
  *
  * Every handler here is a thin projection over `run.ts` or a manager: the
  * business rules (freshness, the anti-loop failure rule, log windows) live in
@@ -13,6 +13,8 @@
  *   `/build/status?taskId=…`", not "retry later": the task already exists.
  * - `GET /build/status` and `GET /build/log` are the polling surface, so they
  *   never throw for an unknown id — they answer an empty, total shape instead.
+ *   `POST /build/cancel` is the one write that may miss: a task that already
+ *   settled answers `assets.not-found`, and the client treats that as done.
  *
  * @module dsh-cocos-workbench/workbench/routes-run
  */
@@ -372,6 +374,55 @@ function registerPreviewStop(ctx: WebServerContext): () => void {
 }
 
 // ---------------------------------------------------------------------------
+// POST /build/cancel
+// ---------------------------------------------------------------------------
+
+/** What `POST /build/cancel` answers. */
+interface BuildCancelView {
+  readonly taskId: string
+  readonly cancelled: boolean
+}
+
+/**
+ * `POST /build/cancel` — abort one in-flight build.
+ *
+ * The manager aborts through the task's own controller, so the build settles as a
+ * failure a moment later; the client does not wait for that and returns to idle
+ * right away. An id that is not running answers `assets.not-found` — the same code
+ * `/build/status` uses for an unknown task — rather than pretending to succeed.
+ */
+function registerBuildCancel(ctx: WebServerContext): () => void {
+  return defineRoute<BuildCancelView>(ctx, {
+    method: 'POST',
+    path: '/build/cancel',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const taskId = stringField(body, 'taskId')
+      // 走 `err()` 而不是抛：路由包装只认 `WorkbenchHttpError` 的状态码，别的异常一律
+      // 变成 500 internal——请求写错应该是 400。
+      if (taskId === undefined) {
+        return err(
+          WB_CODES.bodyInvalid,
+          'The request body must carry the taskId of the build to cancel.',
+          'Send { taskId: "<id from /build>" }.',
+        )
+      }
+
+      // 与 `/build/status` 一样防御性地读：管理器还没装上时也没有任务可取消，答 404。
+      const cancelled = getBuildManager()?.cancel(taskId) === true
+      if (!cancelled) {
+        return err(
+          WB_CODES.assetsNotFound,
+          `No build task with id "${taskId}" is running in this session.`,
+          'Call /build/status without a taskId to list the running tasks.',
+        )
+      }
+      return { ok: true as const, data: { taskId, cancelled } }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
@@ -387,6 +438,7 @@ export function registerRunRoutes(ctx: WebServerContext): () => void {
     registerBuildStart(ctx),
     registerBuildStatus(ctx),
     registerBuildLog(ctx),
+    registerBuildCancel(ctx),
     registerPreviewStart(ctx),
     registerPreviewStop(ctx),
   ]

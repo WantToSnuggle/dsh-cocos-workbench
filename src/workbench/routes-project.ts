@@ -38,6 +38,7 @@
 import { statSync } from 'node:fs'
 import { normalize, resolve } from 'node:path'
 
+import type { Gate } from '../gating/gate.js'
 import { configureEnvironmentDefaults, environmentDefaults } from '../env/resolver.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
 import { scanWorkspaceProjects, isCocosProjectDir, type ProjectCandidate } from './project-scan.js'
@@ -65,7 +66,7 @@ import { WB_CODES, type WorkbenchState } from './types.js'
  * `prepare`/`enter`/`announce` and no `scope` at all; `verify-project-picker.mjs`
  * group 4B now boots the genuine store and asserts both facts.
  */
-interface SessionsLike {
+export interface SessionsLike {
   get(id: string): unknown
   list(): unknown[]
 }
@@ -110,7 +111,7 @@ export interface ProjectsPayload {
 }
 
 /** Read a host service without requiring it, tolerating a throwing getter. */
-function softService<T>(ctx: WebServerContext, name: string): T | undefined {
+export function softService<T>(ctx: WebServerContext, name: string): T | undefined {
   try {
     return ctx.get?.(name) as T | undefined
   } catch {
@@ -244,7 +245,7 @@ function activeSessionWorkspace(ctx: WebServerContext): { root: string; scan: Re
 }
 
 /** Read `sid` from the query string, treating blank as absent. */
-function sidFromQuery(req: { url?: string }): string | undefined {
+export function sidFromQuery(req: { url?: string }): string | undefined {
   const raw = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('sid')
   return raw === null || raw.trim().length === 0 ? undefined : raw.trim()
 }
@@ -313,9 +314,10 @@ function existingDirectory(input: string): string {
 /**
  * Register both routes.
  *
+ * @param gate - 工具开关的句柄：`POST /project` 的响应是整份 `/state`，其中开关状态要经它读。
  * @returns the disposer removing both.
  */
-export function registerProjectRoutes(ctx: WebServerContext): () => void {
+export function registerProjectRoutes(ctx: WebServerContext, gate: Gate): () => void {
   const disposeList = defineRoute<ProjectsPayload>(ctx, {
     method: 'GET',
     path: '/projects',
@@ -428,7 +430,7 @@ export function registerProjectRoutes(ctx: WebServerContext): () => void {
       // the interpreter. `verify-project-picker.mjs` (4.7) asserts this.
       configureEnvironmentDefaults({ ...environmentDefaults(), projectPath: absolute })
 
-      return { ok: true as const, data: await statePayload() }
+      return { ok: true as const, data: await statePayload(ctx, gate, sidFromQuery(req)) }
     },
   })
 

@@ -256,6 +256,16 @@ async function main() {
     check('the sidebar row is clickable', clicked === true)
 
     await waitFor(cdp, 'document.querySelector(".cw-root") !== null', 30_000, 'the workbench panel')
+    // The workspace-level switch is off by default, and while it is off the panel
+    // draws nothing but the environment card. This script measures the frame, so
+    // turn it on first: the switch is the top-most row and only posts /tools. If a
+    // previous run left it on, the click below is a no-op.
+    await waitFor(cdp, 'document.querySelector(".cw-root [data-cw-tools]") !== null', 30_000, 'the switch bar')
+    await cdp.evaluate(`(() => {
+      const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="false"]');
+      if (toggle !== null && toggle.disabled === false) toggle.click();
+    })()`)
+    await waitFor(cdp, 'document.querySelector(".cw-root [data-cw-tools=\\"on\\"]") !== null', 30_000, 'the switch to turn on')
     // The panel paints before /state answers, so wait for the status bar to stop
     // saying "未知": that word is only there while the payload is missing.
     await waitFor(
@@ -275,8 +285,17 @@ async function main() {
 
     const after = await cdp.evaluate(SNAPSHOT)
     check('the panel mounted', after.hasRoot === true)
-    check('the top bar rendered', after.topbar >= 1)
-    check('both tabs rendered', after.tabs.length === 2 && after.tabs.includes('参数') && after.tabs.includes('资源'), JSON.stringify(after.tabs))
+    // The action bar (`.cw-topbar`) and the tabs are drawn only once a project is
+    // selected; without one the panel shows the project card instead.
+    const hasProject = wire.project !== null && wire.project !== undefined
+    check('the top bar is drawn exactly when a project is selected',
+      hasProject ? after.topbar === 1 : after.topbar === 0,
+      `project=${JSON.stringify(wire.project)} topbar=${after.topbar}`)
+    check('the tabs are drawn exactly when a project is selected',
+      hasProject
+        ? after.tabs.length === 2 && after.tabs.includes('参数') && after.tabs.includes('资源')
+        : after.tabs.length === 0,
+      JSON.stringify(after.tabs))
     check('the status bar rendered', after.status !== null && after.status.includes('引擎'), after.status)
     check('/state answered inside the page', wire.error === undefined, wire.error === undefined ? `project=${JSON.stringify(wire.projectName)}` : JSON.stringify(wire.error))
     // The title is the project name, or the documented placeholder when nothing

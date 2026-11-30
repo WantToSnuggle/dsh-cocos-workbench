@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Cocos Workbench",
-    "description": "Drives Cocos Creator 4 projects inside DeepSeek Harness: project scaffold, build, preview, and MCP scene tools."
+    "description": "Drives Cocos Creator 4 projects inside DeepSeek Harness: project scaffold, build, preview, and MCP scene tools. The AI tools are off by default; switch them on per workspace in the Cocos Workbench."
   }
 }

@@ -1015,12 +1015,16 @@ function occurrences(haystack, needle) {
   check('5.8 the commit refreshes the workbench state',
     /setState\(data\)[\s\S]{0,400}loadProjects\(session\)/.test(clientSource), null)
 
-  // Two entry points share one component: the top bar strip and the empty state.
+  // 选了项目之后才能从标题行切换；选择器在无项目时只画一次（顶部那一条已经去掉）。
   check('5.9 one picker component serves both entry points',
     occurrences(clientSource, 'h(ProjectPicker') === 2, String(occurrences(clientSource, 'h(ProjectPicker')))
+  // 无项目卡的静态说明：两条手动路径折叠在「手动指定」里；建项目是一个按钮，不再是一句
+  // 「让模型调用 cocos_create」。
   check('5.10 the empty state keeps its static instructions',
-    clientSource.includes('这个 DSH profile 还没有选定 Cocos 项目')
-      && clientSource.includes('cordis.patch.yml') && clientSource.includes('cocos_create'), null)
+    clientSource.includes("'未选择项目'")
+      && clientSource.includes('手动指定（高级）')
+      && clientSource.includes('cordis.patch.yml') && clientSource.includes('projectPath: <项目绝对路径>')
+      && clientSource.includes("'＋ 创建项目'"), null)
   check('5.11 the picker offers a folder button', occurrences(clientSource, '选择文件夹…') >= 2,
     String(occurrences(clientSource, '选择文件夹…')))
   check('5.12 a chosen project can be switched from the top bar',
@@ -1302,38 +1306,46 @@ async function waitFor(cdp, expression, ms, label) {
       await sleep(2500)
       check('6.2 the Cocos tab opens from the right-sidebar guide card', true, null)
 
-      // The top bar must offer the folder button and the candidates in the same
-      // strip. `src/client.js` renders that strip only while
-      // `projectName === null || switching`, so it comes and goes with `/state`:
-      // before `/state` answers `projectName` is null and the strip is on screen;
-      // when `/state` reports a remembered project the strip unmounts. A probe
-      // that reads the strip before `/state` lands therefore sees it, decides it
-      // is "already open", and then asserts against a node that has just been
-      // removed — which is exactly the 3-in-6 flake this block used to have, and
-      // it also silently passes when the strip never renders at all.
+      // 工作区级开关默认关闭，而关闭态只画环境卡。下面每一步都要看到项目相关的界面，
+      // 所以先把开关打开：它是面板最上面那一条，点它只发 POST /tools；已经开着就不动。
+      await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools]') !== null`, 25000, 'the switch bar')
+      await cdp.eval(`(() => {
+        const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="false"]');
+        if (toggle !== null && toggle.disabled === false) toggle.click();
+      })()`)
+      await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools="on"]') !== null`, 25000, 'the switch turned on')
+
+      // The folder button and the candidates must sit in the same picker. Where
+      // that picker lives depends on /state: with no project it is the project card
+      // itself (`.cw-pick`) — the only place the picker is drawn in that state, the
+      // old strip under the top bar is gone; with a remembered project it is the
+      // 切换 strip (`.cw-pick-strip`), which starts collapsed and has to be opened.
       //
-      // So: wait for `/state` to be reflected in the DOM first, then treat a
-      // missing strip as something to open (through 切换), never as "ready".
+      // Either way, wait for `/state` to be reflected in the DOM first: a probe
+      // that reads before `/state` lands measures a node that is about to be
+      // replaced — which is exactly the 3-in-6 flake this block used to have.
       const listed = await (await fetch(`${guiOrigin}${ROUTE_PREFIX}/state`)).json()
       const stateBefore = listed?.data?.project ?? null
       const stateNameBefore = listed?.data?.projectName ?? null
       const titleSettled = stateBefore === null
         ? `(document.querySelector('.cw-title')?.textContent || '') === '未选择项目'`
         : `(document.querySelector('.cw-title')?.textContent || '') === ${JSON.stringify(String(stateNameBefore))}`
-      await waitFor(cdp, titleSettled, 25000, 'top bar title reflects /state')
+      await waitFor(cdp, titleSettled, 25000, 'title reflects /state')
 
-      // The strip's settle predicate, defined once and reused by every wait
+      const pickerSelector = stateBefore === null ? '.cw-pick' : '.cw-pick-strip'
+
+      // The picker's settle predicate, defined once and reused by every wait
       // below. It requires the element to BE in the document *and* to have
       // replaced its placeholder with real rows. Written the obvious way —
       // `!/正在列出工作区里的项目/.test(strip?.textContent || '')` — it is
-      // vacuously true whenever the strip is absent (`undefined` → `''` → the
+      // vacuously true whenever the picker is absent (`undefined` → `''` → the
       // regex misses → `!false`), so waitFor returns at once and the assertions
       // that follow measure a node that is not in the document. That is the
       // 3-in-6 flake this block had: red 6.3/6.5 on a correct panel, and because
       // 6.6–6.11 sit behind `targetPath !== null`, the flake also silently
       // dropped six checks from the run (150 → 144).
       const stripSettled = `(() => {
-        const strip = document.querySelector('.cw-pick-strip');
+        const strip = document.querySelector(${JSON.stringify(pickerSelector)});
         if (strip === null) return false;
         if (/正在列出工作区里的项目/.test(strip.textContent || '')) return false;
         return strip.querySelectorAll('.cw-pick-row').length > 0;
@@ -1344,7 +1356,7 @@ async function waitFor(cdp, expression, ms, label) {
       // strip that is present but still loading must be waited for, not toggled
       // shut. `waitFor` throws on timeout, which lands in the catch below as a
       // failed 6.99 — a strip that never appears is a red run, not a skipped one.
-      if (await cdp.eval(`document.querySelector('.cw-pick-strip') === null`)) {
+      if (stateBefore !== null && await cdp.eval(`document.querySelector('.cw-pick-strip') === null`)) {
         const clicked = await cdp.eval(`(() => {
           const button = Array.from(document.querySelectorAll('.cw-topbar button'))
             .find((node) => /^(切换|收起)$/.test((node.textContent || '').trim()));
@@ -1355,17 +1367,17 @@ async function waitFor(cdp, expression, ms, label) {
         if (clicked !== true) throw new Error('no 切换 button to open the picker strip')
         await waitFor(cdp, `document.querySelector('.cw-pick-strip') !== null`, 15000, 'picker strip from 切换')
       }
-      await waitFor(cdp, stripSettled, 25000, 'picker strip is present and its listing settled')
+      await waitFor(cdp, stripSettled, 25000, 'picker is present and its listing settled')
 
-      // Guard: exactly one strip, right now. A count of 0 means the element is
+      // Guard: exactly one picker, right now. A count of 0 means the element is
       // absent and everything below would be measuring nothing; report that as a
       // failure instead of letting the following checks degrade into vacuous
       // passes.
-      const stripCount = await cdp.eval(`document.querySelectorAll('.cw-pick-strip').length`)
-      check('6.3a the picker strip is in the document exactly once', stripCount === 1, `count=${stripCount}`)
+      const stripCount = await cdp.eval(`document.querySelectorAll(${JSON.stringify(pickerSelector)}).length`)
+      check('6.3a the picker is in the document exactly once', stripCount === 1, `count=${stripCount}`)
 
-      const stripText = String(await cdp.eval(`(document.querySelector('.cw-pick-strip')?.textContent || '')`))
-      check('6.3 the top bar offers 选择文件夹… and its candidates in one strip',
+      const stripText = String(await cdp.eval(`(document.querySelector(${JSON.stringify(pickerSelector)})?.textContent || '')`))
+      check('6.3 the picker offers 选择文件夹… and its candidates in one place',
         stripCount === 1 && stripText.includes('选择文件夹…') && stripText.includes('候选来自'),
         `count=${stripCount} text=${stripText.slice(0, 80)}`)
       check('6.4 the Host answers /state before the pick',
@@ -1376,9 +1388,9 @@ async function waitFor(cdp, expression, ms, label) {
       // GET /projects produces — is a failure here, and the row count is part of
       // the evidence so a regression reads as "0 rows", not as a bare [].
       const candidates = await cdp.eval(
-        `Array.from(document.querySelectorAll('.cw-pick-strip .cw-pick-row'))
+        `Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
           .map((node) => node.getAttribute('data-project-path'))`)
-      check('6.5 the strip lists the workspace candidates',
+      check('6.5 the picker lists the workspace candidates',
         stripCount === 1 && Array.isArray(candidates) && candidates.length > 0,
         `count=${stripCount} rows=${JSON.stringify(candidates)}`)
       // The selection lives in Host memory, so a second run of this script starts
@@ -1406,7 +1418,7 @@ async function waitFor(cdp, expression, ms, label) {
         skip('6.10 切换 reopens the picker over the current project', 'no candidate to select')
       } else {
         const clicked = await cdp.eval(`(() => {
-          const row = Array.from(document.querySelectorAll('.cw-pick-strip .cw-pick-row'))
+          const row = Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
             .find((node) => (node.getAttribute('data-project-path') || '') === ${JSON.stringify(targetPath)});
           if (!row) return false;
           row.click();
@@ -1455,9 +1467,11 @@ async function waitFor(cdp, expression, ms, label) {
 
       // The narrow pane is a container query, so it only takes effect at a real
       // narrow width. Shrink the viewport, then read the computed style: a rule
-      // that never matches is not a rule. This runs outside the arm above so the
-      // check is always emitted: if the strip never settled there is no row to
-      // measure and 6.11 goes red with `null`, which is the honest answer.
+      // that never matches is not a rule. By now a project is selected and 6.10
+      // has reopened the 切换 strip, so the row to measure is the strip's. This
+      // runs outside the arm above so the check is always emitted: if the strip
+      // never settled there is no row to measure and 6.11 goes red with `null`,
+      // which is the honest answer.
       await cdp.send('Emulation.setDeviceMetricsOverride',
         { width: 420, height: 900, deviceScaleFactor: 1, mobile: false })
       await sleep(900)

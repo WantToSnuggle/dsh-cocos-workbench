@@ -12,7 +12,7 @@
  * - **The gates run in the right order.** A wrong method answers 405 and a
  *   foreign `Host` answers 403 — over real HTTP, so `req.socket.remoteAddress`
  *   and the header parsing are exercised as the host will exercise them.
- * - **A host without `webServer` still gets the thirteen tools.** This is the whole
+ * - **A host without `webServer` still gets the fourteen tools.** This is the whole
  *   reason the service is soft-injected; a hard dependency would silently take
  *   the tool chain down on the desktop profile.
  * - **`WORKBENCH_PLATFORMS` cannot drift from the build tool's list.** The two
@@ -297,9 +297,10 @@ check('the route table has no stray prefix', paths.every(p => p.startsWith(`${RO
 // the group quietly vanishing (which is exactly how `/assets` disappeared once).
 for (const [group, owned] of [
   ['state', ['/state']],
-  ['run', ['/run', '/build', '/build/status', '/build/log', '/preview', '/preview/stop']],
+  ['run', ['/run', '/build', '/build/status', '/build/log', '/build/cancel', '/preview', '/preview/stop']],
   ['settings', ['/settings']],
   ['assets', ['/assets', '/assets/raw']],
+  ['tools', ['/tools', '/engine/stop']],
 ]) {
   const missing = owned.filter(path => !paths.includes(ROUTE_PREFIX + path))
   check(`the ${group} route group registered every path it owns`, missing.length === 0,
@@ -369,6 +370,26 @@ const localhostHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
   headers: { host: 'localhost' },
 })
 check('a localhost Host header is accepted', localhostHost.status === 200, String(localhostHost.status))
+
+// --- POST /build/cancel ------------------------------------------------------
+//
+// 面板的「取消」走这条路由。三条约定要立住：方法闸门照常；缺 taskId 是请求写错
+// （400）；不在跑的任务是 404，而不是假装成功——面板据此知道构建早就结束了。
+
+const cancelWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`)
+check('GET /build/cancel answers 405', cancelWrongMethod.status === 405, String(cancelWrongMethod.status))
+
+const cancelNoId = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, { method: 'POST', body: '{}' })
+check('POST /build/cancel without a taskId answers 400 body.invalid-json',
+  cancelNoId.status === 400 && cancelNoId.body?.ok === false && cancelNoId.body?.code === WB_CODES.bodyInvalid,
+  `${cancelNoId.status} ${JSON.stringify(cancelNoId.body)}`)
+
+const cancelUnknown = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, {
+  method: 'POST', body: JSON.stringify({ taskId: 'no-such-build' }),
+})
+check('POST /build/cancel for a task that is not running answers 404 assets.not-found',
+  cancelUnknown.status === 404 && cancelUnknown.body?.ok === false && cancelUnknown.body?.code === WB_CODES.assetsNotFound,
+  `${cancelUnknown.status} ${JSON.stringify(cancelUnknown.body)}`)
 
 // --- DSH 访问校验 ------------------------------------------------------------
 //
@@ -818,11 +839,11 @@ check('the fixture settings file is back to its original bytes',
 
 await fiber.dispose()
 const disposedGroups = {}
-for (const [group, path] of [['state', '/state'], ['run', '/run'], ['settings', '/settings'], ['assets', '/assets']]) {
+for (const [group, path] of [['state', '/state'], ['run', '/run'], ['settings', '/settings'], ['assets', '/assets'], ['tools', '/tools']]) {
   disposedGroups[group] = (await request(webServer.port, `${ROUTE_PREFIX}${path}`)).status
 }
 const stillAnswering = Object.entries(disposedGroups).filter(([, status]) => status !== 404)
-check('disposing the plugin removes all four route groups',
+check('disposing the plugin removes every route group',
   stillAnswering.length === 0,
   Object.entries(disposedGroups).map(([group, status]) => `${group} ${status}`).join(', '))
 
@@ -839,7 +860,7 @@ await webServerFiber.dispose()
 const bare = await boot(false)
 check('the plugin loads without a webServer service', bare.ctx.get('tools') !== undefined)
 const toolNames = bare.ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('cocos_'))
-check('all thirteen tools register without webServer', toolNames.length === 13, `${toolNames.length}: ${toolNames.join(',')}`)
+check('all fourteen tools register without webServer', toolNames.length === 14, `${toolNames.length}: ${toolNames.join(',')}`)
 await bare.fiber.dispose()
 
 // --- t38: one failing route group must not take the later groups down --------
@@ -883,7 +904,8 @@ FAILING_PATHS.delete(FAILING_GROUP_PATH)
 check('a failing group does not stop the groups after it',
   degradedPaths.includes(`${ROUTE_PREFIX}/state`)
   && degradedPaths.includes(`${ROUTE_PREFIX}/settings`)
-  && degradedPaths.includes(`${ROUTE_PREFIX}/assets`),
+  && degradedPaths.includes(`${ROUTE_PREFIX}/assets`)
+  && degradedPaths.includes(`${ROUTE_PREFIX}/tools`),
   degradedPaths.join(', '))
 check('the failing group really did fail (its own path is absent)',
   !degradedPaths.includes(FAILING_GROUP_PATH),
@@ -930,15 +952,17 @@ Fiber.prototype.effect = function patchedEffect(execute, label) {
   return realEffect.call(this, execute, label)
 }
 // One path per group, in registration order: state, project (two routes, one
-// group — either collision fails the group), run, settings, assets. A group
-// added to `installWorkbenchRoutes` without a line here would make the
-// "every group failed" assertion below test something weaker than its name.
+// group — either collision fails the group), run, settings, assets, tools (two
+// routes, one group). A group added to `installWorkbenchRoutes` without a line
+// here would make the "every group failed" assertion below test something
+// weaker than its name.
 for (const path of [
   `${ROUTE_PREFIX}/state`,
   `${ROUTE_PREFIX}/projects`,
   `${ROUTE_PREFIX}/run`,
   `${ROUTE_PREFIX}/settings`,
   `${ROUTE_PREFIX}/assets`,
+  `${ROUTE_PREFIX}/tools`,
 ]) {
   FAILING_PATHS.add(path)
 }
@@ -949,7 +973,7 @@ Fiber.prototype.effect = realEffect
 check('assembly survives every group failing', Array.isArray(allFailedPaths), `${allFailedPaths.length} paths`)
 check('no route is registered when every group failed', allFailedPaths.length === 0, allFailedPaths.join(', '))
 check('the tools still register when every route group failed',
-  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 13,
+  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 14,
   `${allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length} tools`)
 check('the teardown effect is registered even when every group failed',
   effectLabels.includes('dsh-cocos-workbench.workbench'),

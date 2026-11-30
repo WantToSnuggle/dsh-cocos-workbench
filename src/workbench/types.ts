@@ -100,6 +100,14 @@ export const WB_CODES = {
    * vs. fix the session/workspace), which is why the codes differ.
    */
   projectsUnavailable: 'projects.unavailable',
+  /**
+   * 请求没带会话 id，或者这个会话解析不出工作区，所以不知道该给哪个工作区开关。
+   *
+   * 回 409：这是「现在没有东西可操作」，不是请求写错了。不退回宿主默认目录——那会让
+   * 「给工作区 A 开」悄悄变成「给 dsh-web 进程目录开」。用户的下一步是回到该工作区的
+   * 会话里再点一次，所以它与 `no-project`（还没选项目）不是一回事。
+   */
+  toolsNoWorkspace: 'tools.no-workspace',
   /** The route exists but not for this method. */
   methodNotAllowed: 'method.not-allowed',
   /** The caller is not the local DSH page. */
@@ -238,6 +246,45 @@ export interface WorkbenchState {
   readonly lastBuild: WorkbenchBuildView | null
   readonly preview: WorkbenchPreviewView | null
   readonly buildOutput: WorkbenchBuildOutputView | null
+  /**
+   * 工具开关在本会话所属工作区的状态。
+   *
+   * 请求没带 `sid` 时为 `null`：没有会话就没有工作区可解析，面板据此收起开关，而不是猜一个。
+   */
+  readonly tools: WorkbenchToolsView | null
+}
+
+/**
+ * Cocos AI 工具开关在一个工作区里的状态，画在面板最上面那条 bar 上（它是工作台的总闸）。
+ *
+ * 面板只画这个视图，不自己推导任何一位：`enabled` 是「模型现在看不看得到工具」的最终
+ * 答案，`source` 解释它从哪来，两者都由 Host 算好——客户端重新推一遍迟早会与 gate 不一致。
+ */
+export interface WorkbenchToolsView {
+  /** 本工作区的 Cocos 工具当前是否对模型可见。 */
+  readonly enabled: boolean
+  /** 规范化后的工作区键（见 `gating/store.ts` 的 `workspaceKey`）；`null` 表示无法确定工作区。 */
+  readonly workspace: string | null
+  /** 会话头上的原始 `cwd`，面板原样显示；`workspace` 为 `null` 时也是 `null`。 */
+  readonly cwd: string | null
+  /** `workspace`：记录文件里有这个工作区的显式条目；`config`：没有条目，跟随 `config.hidden`。 */
+  readonly source: 'workspace' | 'config'
+  /** 写入是否会跨重启保留；`false` 表示只在本次进程有效。 */
+  readonly persisted: boolean
+  /** `workspace` 为 `null` 时说明原因，面板原样显示。 */
+  readonly reason?: string
+}
+
+/** `POST /engine/stop` 的载荷：停掉了什么，或者被哪个构建拒绝。 */
+export interface WorkbenchEngineStopView {
+  /** 被杀掉进程树的 MCP daemon 数量。 */
+  readonly daemons: number
+  /** 被关闭的预览 HTTP 服务数量。 */
+  readonly previews: number
+  /** 阻止了这次回收的构建 task id；回收成功时为空。 */
+  readonly blockedBy: readonly string[]
+  /** 给人读的结果，与工具侧的措辞一致。 */
+  readonly text: string
 }
 
 /**

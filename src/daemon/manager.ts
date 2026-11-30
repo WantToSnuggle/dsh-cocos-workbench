@@ -31,8 +31,12 @@ import { resolveLaunchPaths } from './resolve.js'
 import type { ResolveHints } from './resolve.js'
 import type { DaemonState, DaemonStatus, McpToolInfo, McpToolOutcome } from './types.js'
 
-/** Readiness budget for the handshake; cold start measured at 30-40 s. */
-export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000
+/**
+ * Readiness budget for the handshake. 常见冷启动实测 30-40 s，但全新安装后的第一次启动
+ * 实测要 60-100 s（引擎首次初始化更慢），60 s 的默认值会在那一次必然超时，
+ * 所以放宽到 120 s：启动真的失败时多等一分钟才报错，换来首次安装不再误报。
+ */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 120_000
 
 /** Default per-tool-call timeout (builds override this with minutes). */
 export const DEFAULT_CALL_TIMEOUT_MS = 120_000
@@ -590,8 +594,8 @@ export class CocosDaemon {
       throw new DaemonStartError(
         `The Cocos MCP server for this project did not answer initialize within ${Math.round(timeoutMs / 1000)}s `
         + `(${reason}). Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}. `
-        + 'Cold start normally takes 30-40s; if it keeps timing out, check that the engine SDK is built and that '
-        + 'the CLI runs under Node 24.',
+        + 'Cold start normally takes 30-40s (the first start after a fresh install takes 60-100s); if it keeps '
+        + 'timing out, check that the engine SDK is built and that the CLI runs under Node 24.',
         { projectPath: this.projectPath, url, timeoutMs, logTail: this.#logTail.slice(-40) },
       )
     } finally {

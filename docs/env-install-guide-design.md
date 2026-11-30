@@ -382,6 +382,14 @@ resolveInstallRoot():
 > `native|external` 命中 0；`scripts/spread-adapter.cjs` 只有两行注释提到；只有 `scripts/clear-cache.js:47`
 > 与 `jest.config.js:14/21/24` 引用它（缓存清理与单测路径映射）。所以 §4.2 的提示词**不要求**装
 > `native/external`——只有用户后续要编原生（Android/iOS/鸿蒙）时才需要，属超纲事项，在报告里提一句即可。
+>
+> **2026-11-30 修订（实测推翻上面这段）**：`native/external/emscripten/` 是引擎构建的硬依赖，不是可选项。
+> 依赖不在 `scripts/` 里，所以上面的 grep 没查到：`tsconfig.json` 的 `types` 数组有 7 条
+> `./native/external/emscripten/*.d.ts`，`@cocos/ccbuild` 的 dts-bundler 把它们逐个塞进输入列表并校验存在性，
+> 缺一个就抛 `Input file … not found.` 并被吞掉；`build:min` 的 rollup 还要读
+> `emscripten/webgpu/glslang.js` 等二进制。上面的结论是在 external 齐全的 checkout 上得出的，从未在缺失状态下验证过。
+> 现在 §4.2 的提示词要求补上 `emscripten/` 子目录（37 个文件，约 14.5 MB）。
+> 复盘见 `docs/cocos-install-session-review-plan.md` §5.1。
 
 ### 3.3 磁盘预算（写进提示词，避免装到一半没空间）
 
@@ -423,8 +431,9 @@ method 检查、loopback 检查、把 throw 变成 JSON 500 的 try/catch ——
 - 引擎： {{installRoot}}/engine-src
 
 ## 开始之前
-1. 如果你看不到 cocos_* 工具（cocos_doctor / cocos_find_env / cocos_configure_env），
-   说明插件工具被 gate 隐藏了。请让用户先发送 /cocos on，然后继续。不要因此改用其它办法。
+1. 如果你看不到 cocos_doctor 工具，说明本工作区的 Cocos AI 工具没有开启。请让用户打开对话右侧栏的
+   「Cocos 工作台」，把最上面的「Cocos AI 工具」开关打开，然后继续。不要因此改用其它办法。
+   （0.1.0 起 `/cocos` 命令已移除，这一步不再让用户发送命令。）
 2. 先调一次 cocos_doctor 看清现状（缺 CLI 还是缺引擎，或两者都缺）：
    {{missing.length ? '当前缺失：' + missing.join('、') : '当前 CLI 与引擎都已解析到，本提示词可能不需要执行'}}
 3. 磁盘：两个 checkout 合计约 5.2 GB，装完依赖与构建产物约 15 GB。开始前确认目标盘剩余空间 ≥ 15 GB。
@@ -527,7 +536,7 @@ engine-src：
 
 | 写法 | 理由 |
 | --- | --- |
-| 第一步就要求 `/cocos on` | 两个新工具在 `GATEABLE_TOOLS` 里，`hidden: true` 时 agent 看不到它们。不先解除 gate，整条链路第一步就断（见 §5.6） |
+| 第一步就要求工具可见（原先写的是 `/cocos on`） | 两个新工具在 `GATEABLE_TOOLS` 里，工具被遮挡时 agent 看不到它们。不先开启，整条链路第一步就断（见 §5.6）。0.1.0 起 `/cocos` 命令已移除，开关在「Cocos 工作台」面板最上面；开关关着时的安装按钮会先替用户把它打开，所以正常路径下 agent 已经看得到工具 |
 | 先 `cocos_doctor` 再动手 | 避免「已经装好了还去重装」。用户点按钮的场景里，可能只缺一个 |
 | 引擎版本由 CLI 的 `engine-compatibility.json` 决定 | 本机这组（engine `4.0.0-beta.2` + cli `0.2.0-beta.2`）能跑，但 **`cocos-cli` 上游没有 `0.2.0-beta.2` 的 tag**（实测只有 `1.0.0-alpha.6` / `1.0.0-alpha.3` / `1.0.0-alpha.2`），所以不能写死「装 0.2.0-beta.2」。让 CLI 自己声明要哪个引擎，是唯一不会自相矛盾的选法 |
 | 强调 tag 不带 `v` 前缀 | `cocos4` 的 tag 实测是 `4.0.0-beta.3` / `4.0.0-beta.2` / `4.0.0-beta.1`，没有 `v`。写 `v4.0.0-beta.2` 会 404 |

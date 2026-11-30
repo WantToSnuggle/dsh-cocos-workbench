@@ -714,6 +714,7 @@ new
 - `docs/env-install-guide-design.md:369-384` 已明确记录"web-mobile 不需要 native/external，只有编原生才需要"。
 - `PROFILE_ORDER`（`src/env/engine.ts:95`）= `['source','runtime','web']`，**没有 native profile**，现有 snapshot 里没有"目标平台是否原生"这个信息，无法做条件门控。
 - 结论：只写进安装提示词（§2.9 第 3 条），标注"web-mobile 不需要它，不要为它阻塞安装"。
+- **2026-11-30 修订**：前两条仍成立（不进 `requiredFiles`），但最后一句被一次真实安装推翻——`emscripten/` 子目录是引擎构建的硬依赖，提示词里现在写的是「必需，不是可选项」并给出取法。不做成 doctor error 的结论保留。复盘见 `docs/cocos-install-session-review-plan.md` §5.1、§6。
 
 ### 5.4 不为 `gift.bundle` 单列 mode
 **依据已修正（t4 复核指出原稿措辞是假的）**：原稿写「`gift.bundle` 在三个 checkout 里 grep 均无结果」——**这是错的**。`gift.bundle` 确实存在，它是 `@cocos/tfig` 的**函数调用点**：

@@ -1,6 +1,5 @@
 /**
- * The session switch itself: one deny mask per agent scope, and the hooks that
- * keep it in step with the conversation's decision.
+ * 工具开关本体：每个 agent scope 一层 deny mask，外加让 mask 与工作区决定保持同步的钩子。
  *
  * The structure follows `dsh-windows-mcp`'s desktop gate, which is the proven
  * implementation of this pattern in the same host. Three of its details are
@@ -13,20 +12,20 @@
  * - The scope comes from `agent.ctx`, never from the plugin's own `ctx`; a
  *   restriction placed on the plugin context would mask the tools for every
  *   session in the process.
- * - Every agent gets its own mask, subagents included. Their scope is NOT a
- *   child of the parent's: `@deepseek-ai/dsh-agent-presets` parents both agent
- *   scopes to the preset's standing composition (`mount()`/`composeFrom()`
- *   call `bindScopeParent(agentKey, standing.key)`), so a parent's restriction
- *   and its child's are siblings. Measured: with the parent masked the child
- *   still saw the tool. Inheritance therefore has to be re-derived per agent
- *   from the session lineage, not left to the scope chain.
+ * - 每个 agent（含子 agent）各自一层 mask。父子 agent 的 scope **不是**父子关系：
+ *   `@deepseek-ai/dsh-agent-presets` 把两者都挂在 preset 的 standing composition 下
+ *   （`mount()`/`composeFrom()` 调 `bindScopeParent(agentKey, standing.key)`），互为兄弟，
+ *   父的 restriction 到不了子。实测过：父被遮挡时子仍看得到。
+ * - 决策的粒度是**工作区**，不是会话。一个 agent 读自己会话头上的 `cwd`，去 `store.ts`
+ *   查这个工作区的记录；子 agent 的头上带着与父相同的 `cwd`（实测 414 个全部如此），
+ *   所以父子天然一致，不需要再沿 lineage 复制决策。
  *
  * @module dsh-cocos-workbench/gating/gate
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { forget, readMode, writeMode } from './ledger.js'
 import { GATEABLE_TOOLS } from './names.js'
+import { createWorkspaceStore, workspaceKey, type WorkspaceStore } from './store.js'
 import type { AppliedGate, GateDecision, GateMode } from './types.js'
 
 /** The slice of a Cordis `Agent` this module reads. */
@@ -40,6 +39,8 @@ interface AgentLike {
       readonly id?: string
       readonly origin?: string
       readonly parentSession?: string
+      /** 会话创建时的工作目录；这个会话所属的工作区就是它。 */
+      readonly cwd?: string
     }
   }
 }
@@ -51,13 +52,18 @@ interface ScopedTools {
 
 /** Options the plugin hands the gate. */
 export interface GateOptions {
-  /** Config default: `true` hides the tools in every session that does not decide. */
+  /** 配置默认值：`true` 时记录文件里没有条目的工作区一律隐藏。 */
   readonly hidden: boolean
   /** Where warnings go; the plugin passes its logger. */
   readonly warn?: (message: string) => void
 }
 
-/** The gate, as the rest of the plugin sees it. */
+/**
+ * gate 对外的句柄。
+ *
+ * 写入只走 `setWorkspaceEnabled()`：面板以及将来的任何入口都不该自己调 `restrict()`，
+ * 否则「入口改的」和「`agent/pre-step` 修好的」会落在两个状态上。
+ */
 export interface Gate {
   /** Recompute and install (or remove) the mask for one agent. */
   applyToAgent(agent: unknown): void
@@ -65,12 +71,18 @@ export interface Gate {
   release(agent: unknown): void
   /** Recompute for one agent, or for every agent we know about. */
   reapply(agent?: unknown): void
-  /** What this agent's session resolves to, and why. */
+  /** 这个 agent 的工作区解析成什么、可见性如何、决策从哪来。 */
   decisionFor(agent: unknown): GateDecision
   /** Whether the Cocos prompt section should be suppressed for this scope. */
   isHidden(scope: unknown): boolean
-  /** Record a session position; `undefined` returns the session to the config default. */
-  setMode(agent: unknown, mode: GateMode | undefined): void
+  /** 读一个工作区的显式记录；`undefined` 表示未记录（跟随配置）。 */
+  workspaceEnabled(key: string): boolean | undefined
+  /** 记录一个工作区，并立即对所有已知 agent 全量重算。 */
+  setWorkspaceEnabled(key: string, enabled: boolean): void
+  /** 记录文件的位置；`null` 表示只在内存里。 */
+  storePath(): string | null
+  /** 开关是否会跨重启保留。 */
+  isPersisted(): boolean
   /** The config default as a mode. */
   defaultMode(): GateMode
   /** Allow masking; called once every tool name is registered. */
@@ -79,7 +91,7 @@ export interface Gate {
   dispose(): void
 }
 
-/** A subagent does not decide; it inherits from the agent that spawned it. */
+/** A subagent is marked by its origin; it is the only kind that may lack its own `cwd`. */
 function isSubagent(agent: AgentLike): boolean {
   return agent.session?.header?.origin === 'subagent'
 }
@@ -108,12 +120,13 @@ function scopedToolsOf(agent: AgentLike): ScopedTools | undefined {
 /**
  * Build the gate and install its lifecycle hooks.
  *
- * @param ctx — the plugin context (used for events and the logger).
- * @param options — the config default and the warning sink.
- * @returns the gate handle used by `apply`, the command and the prompt section.
+ * @param ctx — 插件上下文：用于事件、以及给记录文件定位 profile 目录。
+ * @param options — 配置默认值与 warning 的去处。
+ * @returns `apply`、工作台路由和提示段共用的 gate 句柄。
  */
 export function installGate(ctx: Context, options: GateOptions): Gate {
   const warn = options.warn ?? (() => {})
+  const store: WorkspaceStore = createWorkspaceStore({ ctx, warn })
 
   /** The mask installed on each agent scope, keyed by the agent object. */
   const applied = new WeakMap<object, AppliedGate>()
@@ -138,13 +151,6 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
 
   const defaultMode: GateMode = options.hidden ? 'hidden' : 'visible'
 
-  /** This agent's own position, ignoring inheritance. */
-  function ownMode(agent: object): { mode: GateMode; source: 'config' | 'session' } {
-    const recorded = readMode(agent)
-    if (recorded === undefined) return { mode: defaultMode, source: 'config' }
-    return { mode: recorded, source: 'session' }
-  }
-
   /** Find the agent object for a session id, if we have seen it. */
   function agentForSession(id: string | undefined): object | undefined {
     if (id === undefined) return undefined
@@ -152,41 +158,43 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
   }
 
   /**
-   * Resolve one agent's effective decision, following subagents to their parent.
+   * 这个 agent 所属的工作区目录，取自会话头的 `cwd`。
    *
-   * A subagent carries no decision of its own: the conversation that spawned it
-   * owns the switch, so hiding the parent hides the child and showing it shows
-   * the child. Walking up rather than copying at spawn time is what makes
-   * "spawn a subagent, then flip the switch" land on the child's next step.
+   * 正常情况下一步就返回：人类会话和子 agent 的头上都带 `cwd`。沿 `parentSession` 上溯只是
+   * 兜底——万一某个子 agent 的头上没有，就用父 agent 的，因为子 agent 永远跑在父的工作区里。
+   * 人类会话（包括 fork / resume 出来的）没有 `cwd` 就直接算「无法确定」，不借用别的会话。
    */
-  function decisionFor(agent: unknown): GateDecision {
-    if (agent === null || typeof agent !== 'object') {
-      return { hidden: defaultMode === 'hidden', source: 'config', inherited: false }
-    }
+  function workspaceOf(agent: object): string | undefined {
     const seen = new Set<object>()
     let current: object = agent
-    let inherited = false
     for (;;) {
       const like = current as AgentLike
-      if (!isSubagent(like)) {
-        const own = ownMode(current)
-        return { hidden: own.mode === 'hidden', source: own.source, inherited }
-      }
-      inherited = true
-      if (seen.has(current)) {
-        // A cycle cannot happen through a real session tree; if it ever does,
-        // fall back to the config default rather than looping in a step.
-        return { hidden: defaultMode === 'hidden', source: 'config', inherited: true }
-      }
+      const cwd = like.session?.header?.cwd
+      if (typeof cwd === 'string' && cwd !== '') return cwd
+      if (!isSubagent(like) || seen.has(current)) return undefined
       seen.add(current)
       const parent = agentForSession(parentSessionOf(like))
-      if (parent === undefined) {
-        // The parent is gone (or was never tracked): the config default is the
-        // only defensible answer, and it is the one a fresh session gets too.
-        return { hidden: defaultMode === 'hidden', source: 'config', inherited: true }
-      }
+      if (parent === undefined) return undefined
       current = parent
     }
+  }
+
+  /**
+   * 解析一个 agent 的有效决策。
+   *
+   * 工作区有显式记录就用记录；没有记录、或者根本无法确定工作区，都跟随 `config.hidden`。
+   * 「无法确定工作区」不另开特例：配置写的是 `hidden: false`（全局可见）时，一个没有 `cwd`
+   * 的会话同样应该可见，那正是这个配置的用意——没有工作台可点的宿主靠它放行。
+   */
+  function decisionFor(agent: unknown): GateDecision {
+    const fallback: GateDecision = { hidden: defaultMode === 'hidden', source: 'config', workspace: null }
+    if (agent === null || typeof agent !== 'object') return fallback
+    const cwd = workspaceOf(agent)
+    if (cwd === undefined) return fallback
+    const key = workspaceKey(cwd)
+    const recorded = store.lookup(key)
+    if (recorded === undefined) return { hidden: defaultMode === 'hidden', source: 'config', workspace: key }
+    return { hidden: !recorded, source: 'workspace', workspace: key }
   }
 
   /** Remove the mask for one agent, if any. */
@@ -194,7 +202,6 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
     if (agent === null || typeof agent !== 'object') return
     const previous = applied.get(agent)
     applied.delete(agent)
-    forget(agent)
     if (previous !== undefined) {
       try {
         previous.dispose()
@@ -221,11 +228,9 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
     const id = sessionIdOf(like)
     if (id !== undefined) bySession.set(id, agent)
 
-    // A subagent does not *decide* — decisionFor() walks its lineage instead —
-    // but it still needs a mask of its own, because its scope is a sibling of
-    // its parent's (see the module comment) and the parent's mask cannot reach
-    // it. The mask is keyed to this agent and released with it, so nothing is
-    // left behind when the parent switches back on.
+    // 子 agent 不自己决定什么——`decisionFor()` 查的是它所在工作区的记录——但它必须有
+    // **自己的**一层 mask：它的 scope 与父的是兄弟（见模块注释），父的 mask 到不了它。
+    // mask 挂在这个 agent 上并随它释放，所以工作区开关翻回去之后不会留下残留。
     if (!ready) return
 
     const scoped = scopedToolsOf(like)
@@ -287,16 +292,14 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
   }
 
   /**
-   * Record a session position and apply it immediately.
+   * 记录一个工作区并立即生效。
    *
-   * Every live agent is recomputed rather than just this one: a subagent's
-   * decision is derived from its parent's, so flipping the parent's switch has
-   * to move the children in the same call — waiting for their next pre-step
-   * would leave a window where the tool list and the command output disagree.
+   * 对所有已知 agent 重算，而不是只重算某一个：同一个工作区可以同时有多个会话在跑，
+   * 用户在面板里翻的是工作区，所有会话都得在这一次调用里跟上，不能留一个
+   * 「工具表已经变了、另一个会话还是旧状态」的窗口。
    */
-  function setMode(agent: unknown, mode: GateMode | undefined): void {
-    if (agent === null || typeof agent !== 'object') return
-    writeMode(agent, mode)
+  function setWorkspaceEnabled(key: string, enabled: boolean): void {
+    store.write(key, enabled)
     reapply()
   }
 
@@ -319,8 +322,8 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
     hook('agent/disposed', (payload: { agent?: unknown }) => {
       release(payload?.agent)
     })
-    // Safety net for an agent created before this plugin loaded, and for a
-    // parent whose switch flipped after its subagent was spawned.
+    // Safety net for an agent created before this plugin loaded, and for an
+    // agent whose workspace switch flipped between two steps.
     //
     // `agent/pre-step` is a Cordis WATERFALL, not a plain notification: the host
     // dispatches it as `waterfall('agent/pre-step', payload, () => ({ kind:
@@ -354,7 +357,16 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
     isHidden(scope: unknown): boolean {
       return decisionFor(scope).hidden
     },
-    setMode,
+    workspaceEnabled(key: string): boolean | undefined {
+      return store.lookup(key)
+    },
+    setWorkspaceEnabled,
+    storePath(): string | null {
+      return store.file
+    },
+    isPersisted(): boolean {
+      return store.isPersisted()
+    },
     defaultMode(): GateMode {
       return defaultMode
     },
@@ -366,7 +378,6 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
       for (const candidate of [...live]) {
         const previous = applied.get(candidate)
         applied.delete(candidate)
-        forget(candidate)
         if (previous !== undefined) {
           try {
             previous.dispose()

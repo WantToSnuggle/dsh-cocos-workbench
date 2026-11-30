@@ -164,7 +164,11 @@ export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
     cause: 'The declaration bundler catches its own failure and only logs it, so the npm script still '
       + 'exits 0. The exit code cannot be trusted here — only the artefacts can.',
     fix: 'check `bin/.declarations/cc.d.ts` and `cc.editor.d.ts` exist; if not, run '
-      + '`npm run build:declaration` in the engine checkout and read its stderr, then call `cocos_doctor`',
+      + '`npm run build:declaration` in the engine checkout and read its stderr. When the missing-input '
+      + 'array lists `native/external/emscripten/` paths, that directory is absent (a source archive has '
+      + 'no submodule): fetch the `emscripten` subdirectory of `cocos/cocos-engine-external` with '
+      + '`cocos_fetch` (`tree` mode) and build again. The array\'s last entry (`virtual-cc.d.ts`) is a red '
+      + 'herring. Then call `cocos_doctor`',
     automatic: '`cocos_doctor` reports missing declarations from `requiredFiles`, so the gap surfaces '
       + 'there even though npm exited 0.',
     matches: /Input file .* not found\./i,

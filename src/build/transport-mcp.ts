@@ -56,7 +56,7 @@ export function mcpBuildAvailable(): boolean {
  * Run one build through `builder-build`.
  *
  * The daemon is asked to start on demand: `mcpCall` triggers `ensureRunning`,
- * and its 60s startup budget is comfortably inside the build budget.
+ * and its 120s startup budget is comfortably inside the build budget.
  */
 export async function runMcpBuild(input: McpBuildInput): Promise<McpBuildOutcome> {
   if (!hasMcpService()) {

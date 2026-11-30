@@ -1,5 +1,6 @@
 /**
- * End-to-end check for the explicit engine reclaim (`/cocos off --stop`).
+ * End-to-end check for the explicit engine reclaim (the workbench's 「停止引擎」
+ * button, `POST /engine/stop`).
  *
  * Unlike `verify-gating.mjs`, this one really spawns a Cocos MCP server: the
  * whole point of the feature is killing a real process tree, so a stub proves
@@ -10,27 +11,33 @@
  *
  *   1. nothing is running after load                     → no process
  *   2. a tool that needs the engine runs                 → one process
- *   3. plain `/cocos off`                                 → process survives
- *   4. `/cocos off --stop`                                → process gone
+ *   3. switching the tools off for the workspace         → process survives
+ *   4. 「停止引擎」                                        → process gone
  *   5. the same tool again                               → process back (on demand)
+ *
+ * Step 3 goes through the real `POST /tools`: hiding the tools is the cheap
+ * half (a restriction on the agent scope) and must never cost a 20-30 s cold
+ * start. Killing the engine is a separate, deliberate button.
  *
  * Run with: npm run verify:reclaim
  */
 
 import { execFileSync } from 'node:child_process'
-import { Context } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
-import { CommandRuntime } from '@deepseek-ai/dsh-commands'
-import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import { existsSync } from 'node:fs'
+import { dirname } from 'node:path'
+
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 
 import * as plugin from '../lib/index.js'
 import { getMcpService, hasMcpService } from '../lib/mcp.js'
 import { reclaimEngines } from '../lib/reclaim.js'
+import { ROUTE_PREFIX } from '../lib/workbench/routes.js'
+import { bootHost, post } from './fake-webserver.mjs'
 
 const checks = []
 const PROJECT = process.env.RECLAIM_PROJECT ?? 'E:/A08_AIGC/game/OpenCocos/test-projects/HelloCocos'
+/** 会话 id；它的工作区就是项目所在的目录（只当字符串键用）。 */
+const SID = 'reclaim-e2e'
 
 function check(label, ok, detail) {
   checks.push({ label, ok, detail })
@@ -45,7 +52,7 @@ function check(label, ok, detail) {
  * `replace(/\//g, '\\')` silently matches nothing (observed: the daemon was
  * `state: "ready"` while this returned zero pids). The directory name is
  * distinctive enough, and scoping to it still keeps another session's daemon from
- * making the test red — the lesson from `verify-daemon.mjs`.
+ * making this test red — the lesson from `verify-daemon.mjs`.
  */
 function daemonPids() {
   const leaf = PROJECT.replace(/\\/g, '/').split('/').filter((part) => part.length > 0).pop()
@@ -75,12 +82,6 @@ function mintAgent(ctx, standingKey, header) {
   return { agent }
 }
 
-async function slash(ctx, agent, line) {
-  const settled = await ctx.get('commands').execute(agent, `/cocos ${line}`.trim(), AbortSignal.timeout(120_000))
-  if (settled === undefined) throw new Error(`/cocos ${line} did not resolve to a command`)
-  return settled.result
-}
-
 async function main() {
   if (!existsSync(`${PROJECT}/package.json`)) {
     console.log(`SKIP  ${PROJECT} does not exist; set RECLAIM_PROJECT to a Cocos project`)
@@ -89,24 +90,21 @@ async function main() {
 
   check('nothing runs before the plugin is loaded', daemonPids().length === 0, `${daemonPids().length} process(es)`)
 
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(CommandRuntime)
-  const fiber = await ctx.plugin(plugin, { enabled: true, hidden: false })
+  // `hidden: false` 让工具对这个会话默认可见；这里要测的是进程的生死，不是开关的默认值。
+  const h = await bootHost(plugin, { hidden: false }, { sessions: { rows: [{ id: SID, cwd: dirname(PROJECT) }] } })
   const standingKey = {}
-  const standing = createScope(ctx, standingKey)
-  const { agent } = mintAgent(ctx, standingKey, { id: 'reclaim-e2e' })
-  await ctx.parallel('agent/created', { agent })
+  const standing = createScope(h.ctx, standingKey)
+  const { agent } = mintAgent(h.ctx, standingKey, { id: SID, cwd: dirname(PROJECT) })
+  await h.ctx.parallel('agent/created', { agent })
 
   try {
     check('loading the plugin starts no engine', daemonPids().length === 0, `${daemonPids().length} process(es)`)
 
     // 2. A call that needs the engine: `cocos_mcp_status { action: "start" }` is
     //    `healthCheck`, which does `tools/list` against a live server.
-    const mcpStatus = ctx.tools.schemas(agent).find((schema) => schema.name === 'cocos_mcp_status')
+    const mcpStatus = h.ctx.tools.schemas(agent).find((schema) => schema.name === 'cocos_mcp_status')
     check('the reclaim fixture can reach cocos_mcp_status', mcpStatus !== undefined, mcpStatus?.name)
-    const tool = ctx.tools.get('cocos_mcp_status', agent)
+    const tool = h.ctx.tools.get('cocos_mcp_status', agent)
     const started = await tool.execute({ action: 'start', project: PROJECT }, { signal: AbortSignal.timeout(180_000) })
     const running = daemonPids()
     check(
@@ -120,22 +118,27 @@ async function main() {
       JSON.stringify(started).slice(0, 160),
     )
 
-    // 3. Plain `/cocos off` must not touch the process.
-    const plain = await slash(ctx, agent, 'off')
+    // 3. Switching the tools off must not touch the process.
+    const switchedOff = await post(h.port, `${ROUTE_PREFIX}/tools`, { sid: SID, enabled: false })
+    check('switching the tools off answers 200', switchedOff.status === 200, String(switchedOff.status))
     check(
-      'plain "/cocos off" leaves the engine running',
+      'switching the tools off hides them for the session',
+      h.ctx.tools.schemas(agent).filter((schema) => schema.name.startsWith('cocos_')).length === 0,
+    )
+    check(
+      'switching the tools off leaves the engine running',
       daemonPids().length === 1,
-      `${daemonPids().length} process(es) after: ${plain.text?.slice(0, 90)}`,
+      `${daemonPids().length} process(es) after`,
     )
 
-    // 4. `/cocos off --stop` kills it.
-    const stopped = await slash(ctx, agent, 'off --stop')
+    // 4. 「停止引擎」 kills it.
+    const stopped = await post(h.port, `${ROUTE_PREFIX}/engine/stop`, {})
     const after = daemonPids()
-    check('"/cocos off --stop" kills the engine process tree', after.length === 0, `${after.length} process(es) left`)
+    check('「停止引擎」 kills the engine process tree', after.length === 0, `${after.length} process(es) left`)
     check(
       'the reply names what it stopped',
-      /Stopped \d+ MCP daemon/.test(String(stopped.text)),
-      stopped.text,
+      stopped.status === 200 && /Stopped \d+ MCP daemon/.test(String(stopped.body?.data?.text)),
+      stopped.body?.data?.text,
     )
 
     // 5. The service is still usable — a reclaim must not be a dispose.
@@ -156,7 +159,8 @@ async function main() {
     check('a second reclaim is a no-op, not an error', idle.daemons === 0 && idle.blockedBy.length === 0)
   } finally {
     await standing.dispose()
-    await fiber.dispose()
+    await h.fiber.dispose()
+    await h.webServerFiber.dispose()
   }
 
   check('unloading the plugin leaves no engine behind', daemonPids().length === 0, `${daemonPids().length} process(es)`)
