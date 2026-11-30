@@ -25,9 +25,9 @@
 - 条件编译同名定义需结合编译配置判断有效分支；`USBPDProtocol` 的真实现（`pd_protocol.c:179`）和 `#else` 空实现（`pd_protocol.c:1360`）同分返回，且 `pd_protocol.c:1453` 的调用被关联到 1360 的空实现。
 - `codegraph node` 的依赖文件计数只作粗略参考，具体文件清单可用于导航；`sys_cfg.h` 报“used by 30 files”，但 `usb.c` 里 include 了两次，实际唯一文件是 29。
 - `codegraph init` 同步返回后，用 `codegraph status "<仓库路径>" --json` 确认 `state=complete`；文件变更后执行 `codegraph sync "<仓库路径>"` 增量更新。
-- 本仓库当前索引：467 文件（463 C、4 YAML）、9,087 节点、16,468 关系，`state=complete`。
+- 本仓库当前索引：99 文件（35 JS、63 TS、1 YAML）、4,487 节点、12,279 关系，`state=complete`。
 - MCP 启动命令：`codegraph serve --mcp --path "<仓库根>"`。
-- 索引产物 `.codegraph/`（约 20.5 MiB）应被 `.gitignore` 忽略，不要提交。
+- 索引产物 `.codegraph/`（约 13 MiB）应被 `.gitignore` 忽略，不要提交。
 
 ---
 
