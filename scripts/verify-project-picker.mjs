@@ -520,6 +520,22 @@ class FakeWorkingDirectory extends Service {
   }
 }
 
+/**
+ * 宿主 `connection` 服务的替身。
+ *
+ * 工作台路由软依赖它做 DSH 访问校验（`requestRejection`），没有这个服务一条路由都
+ * 不注册；这里一律放行，拒绝路径由 `verify-workbench.mjs` 断言。
+ */
+class FakeConnection extends Service {
+  constructor(ctx) {
+    super(ctx, 'connection')
+  }
+
+  requestRejection() {
+    return undefined
+  }
+}
+
 /** One HTTP request with full control over method and headers. */
 async function pickerRequest(port, path, options = {}) {
   const { request: httpRequest } = await import('node:http')
@@ -562,6 +578,8 @@ async function bootPicker({ sessions, workingDirectory } = {}) {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = await ctx.plugin(FakeWebServer)
+  // 挂在 webServer 的 fiber 下，随它一起销毁（子 fiber 的 disposer 注册在父 fiber 上）。
+  await webServerFiber.ctx.plugin(FakeConnection)
   const serviceFibers = []
   if (sessions !== undefined) serviceFibers.push(await ctx.plugin(FakeSessions, sessions))
   if (workingDirectory !== undefined) serviceFibers.push(await ctx.plugin(FakeWorkingDirectory, workingDirectory))
@@ -872,6 +890,7 @@ makeProject(DEFAULT_PROJECT, 'DefaultGame')
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = await ctx.plugin(FakeWebServer)
+  await webServerFiber.ctx.plugin(FakeConnection)
   const sessionsFiber = await ctx.plugin(SessionStore)
   const workingDirectoryFiber = await ctx.plugin(HeaderWorkingDirectory, REAL_DEFAULT_ROOT)
   const pluginFiber = await ctx.plugin(plugin, {

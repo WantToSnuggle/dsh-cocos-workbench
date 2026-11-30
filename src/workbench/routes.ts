@@ -11,9 +11,10 @@
  * `ServerResponse` until the gates have passed.
  *
  * The `webServer` service is treated as optional. It is reached through
- * `ctx.inject(['webServer'], …)` in `index.ts`, not through the plugin's own
+ * `ctx.inject(['webServer', 'connection'], …)` in `index.ts`, not through the plugin's own
  * `inject` list: the desktop profile may not host a web server at all, and a
  * hard dependency there would take the eleven Cocos tools down with the panel.
+ * `connection` 同样软依赖，但方向相反：宿主给不出 DSH 访问校验，就一条路由都不注册。
  *
  * **Adding an error code touches three places.** `WB_CODES` in `types.ts`, the
  * {@link STATUS_BY_CODE} table in this file, and the local `statusForCode()` in
@@ -78,8 +79,20 @@ export interface WebServerLike {
   }): () => void
 }
 
-/** The scoped context `ctx.inject(['webServer'], …)` hands to the callback. */
-export type WebServerContext = Context & { webServer: WebServerLike }
+/**
+ * The `connection` service, described structurally for the same reason.
+ *
+ * `requestRejection` 是宿主的 DSH 访问校验：Host/Origin 栅栏挡 DNS 重绑定和跨站调用，
+ * 浏览器凭据（登录 cookie）或 API 凭据区分「DSH 页面」和「别的页面」。宿主自己的
+ * 路由也是先问它（`@deepseek-ai/dsh-host-open-in-app`）。
+ */
+export interface ConnectionLike {
+  /** 宿主的拒绝状态码（401 未认证 / 403 不可信）；`undefined` 表示放行。 */
+  requestRejection(req: IncomingMessage): number | undefined
+}
+
+/** The scoped context `ctx.inject(['webServer', 'connection'], …)` hands to the callback. */
+export type WebServerContext = Context & { webServer: WebServerLike; connection: ConnectionLike }
 
 /** One route's business half: given the request, produce a payload or throw. */
 export interface RouteSpec<T> {
@@ -215,6 +228,26 @@ export function requireLoopback(req: IncomingMessage, res: ServerResponse): bool
 }
 
 /**
+ * 先过宿主的 DSH 访问校验，再谈其他。
+ *
+ * {@link requireLoopback} 挡得住别的机器，挡不住同一台机器上浏览器里开着的任意
+ * 网页——它们的请求同样来自回环地址。能区分「DSH 页面」和「别的页面」的只有宿主
+ * 签发的凭据，所以每条路由都先问 `connection.requestRejection`，并且排在方法闸门
+ * 之前：未授权的调用方连 405 都不该拿到。
+ *
+ * 应答与宿主自带路由一致——宿主给的状态码加空响应体，不带任何路由信息。
+ *
+ * Writes the rejection itself and returns `false`, so a caller can `return` on it.
+ */
+export function requireAdmitted(ctx: WebServerContext, req: IncomingMessage, res: ServerResponse): boolean {
+  const rejection = ctx.connection.requestRejection(req)
+  if (rejection === undefined) return true
+  res.statusCode = rejection
+  res.end()
+  return false
+}
+
+/**
  * Read and parse a JSON request body.
  *
  * Rejects over {@link DEFAULT_BODY_LIMIT} bytes *while streaming*, not after
@@ -334,7 +367,9 @@ function fail(res: ServerResponse, code: string, message: string, hint?: string,
 // ---------------------------------------------------------------------------
 
 /**
- * Register one JSON route behind the three shared gates.
+ * Register one JSON route behind the four shared gates.
+ *
+ * DSH 访问校验排在最前：未授权的调用方什么都拿不到，连 405 也不给。
  *
  * The order matters: the method check answers 405 before the loopback check, so
  * a wrong-method probe from another machine learns nothing about the route
@@ -348,6 +383,7 @@ export function defineRoute<T>(ctx: WebServerContext, spec: RouteSpec<T>): () =>
     kind: 'exact',
     path: ROUTE_PREFIX + spec.path,
     handler: async (req, res) => {
+      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== spec.method) {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on ${spec.path}.`,
           `Use ${spec.method} ${ROUTE_PREFIX}${spec.path}.`))
@@ -383,8 +419,8 @@ export function defineRoute<T>(ctx: WebServerContext, spec: RouteSpec<T>): () =>
  * Register one route whose handler owns the response bytes.
  *
  * Only the binary/large-body routes need this (asset thumbnails); everything
- * else goes through {@link defineRoute} so it inherits the envelope. The two
- * gates still run, which is the point.
+ * else goes through {@link defineRoute} so it inherits the envelope. The gates
+ * still run, which is the point.
  *
  * @returns the disposer removing the route.
  */
@@ -393,6 +429,7 @@ export function defineRawRoute(ctx: WebServerContext, spec: RawRouteSpec): () =>
     kind: 'exact',
     path: ROUTE_PREFIX + spec.path,
     handler: async (req, res) => {
+      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== spec.method) {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on ${spec.path}.`,
           `Use ${spec.method} ${ROUTE_PREFIX}${spec.path}.`))
@@ -598,8 +635,10 @@ function registerStateRoutes(ctx: WebServerContext): () => void {
 /**
  * Register every workbench route on a host that provides `webServer`.
  *
- * Called from inside `ctx.inject(['webServer'], …)`, so a host without a web
- * server never reaches this function and the eleven tools stay available.
+ * Called from inside `ctx.inject(['webServer', 'connection'], …)`, so a host
+ * without a web server never reaches this function and the eleven tools stay
+ * available. 宿主没有 `connection`（给不出 DSH 访问校验）时同样到不了这里：
+ * 宁可没有面板，也不留一条不校验的路由。
  *
  * **Registration is per-group and non-fatal.** `webServer.register` throws on a
  * duplicate `(kind, path)` — that is a composition-level contract in the host,
@@ -617,7 +656,7 @@ function registerStateRoutes(ctx: WebServerContext): () => void {
  * So: one thunk per group, one `try/catch` per group, the disposer collected
  * only on success, and the effect registered unconditionally afterwards.
  *
- * @param ctx — the scoped context that carries `webServer`.
+ * @param ctx — the scoped context that carries `webServer` and `connection`.
  */
 export function installWorkbenchRoutes(ctx: WebServerContext): void {
   const logger = ctx.logger('dsh-cocos-workbench')

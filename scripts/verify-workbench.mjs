@@ -197,6 +197,30 @@ class FakeWebServer extends Service {
   }
 }
 
+/**
+ * 假 `connection` 对 {@link FakeConnection.requestRejection} 的应答；`undefined` 表示放行。
+ *
+ * 放在模块级而不是实例字段上，原因同 `routeTables`：测试经 Cordis 代理改字段，
+ * 改不到方法真正运行的那个实例上。
+ */
+let connectionRejection
+
+/**
+ * 宿主 `connection` 服务的替身，对应 DSH 访问校验。
+ *
+ * 真实服务对不带浏览器凭据、或过不了 Host/Origin 栅栏的请求应答 401/403；
+ * 替身只应答测试设定的值——这里要断言的是每条路由都「先问过」，不是宿主怎么判。
+ */
+class FakeConnection extends Service {
+  constructor(ctx) {
+    super(ctx, 'connection')
+  }
+
+  requestRejection() {
+    return connectionRejection
+  }
+}
+
 /** One HTTP request with full control over method and headers. */
 async function request(port, path, options = {}) {
   const { request: httpRequest } = await import('node:http')
@@ -243,6 +267,9 @@ async function boot(withWebServer, beforePlugin) {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = withWebServer ? await ctx.plugin(FakeWebServer) : null
+  // 路由软依赖 `connection`（DSH 访问校验）。挂在 webServer 的 fiber 下，
+  // 随它一起销毁：子 fiber 的 disposer 注册在父 fiber 上。
+  if (withWebServer) await webServerFiber.ctx.plugin(FakeConnection)
   // Runs before the plugin loads, which is the only moment an exporter can be
   // attached in time to see what `installWorkbenchRoutes` logs during assembly.
   beforePlugin?.(ctx)
@@ -342,6 +369,43 @@ const localhostHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
   headers: { host: 'localhost' },
 })
 check('a localhost Host header is accepted', localhostHost.status === 200, String(localhostHost.status))
+
+// --- DSH 访问校验 ------------------------------------------------------------
+//
+// 每条路由动手之前先问宿主的 `connection` 服务：同一浏览器里开着的任意网页、或者
+// 扫到端口的脚本，没有 DSH 凭据就不能触发构建、改写设置。状态码是宿主给的，
+// 响应体为空——与宿主自带路由的应答一致，不向未授权的调用方透露任何路由信息。
+
+connectionRejection = 401
+const deniedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+check('宿主拒绝的请求在 /state 上得到宿主的状态码', deniedState.status === 401, String(deniedState.status))
+check('被拒绝的 /state 不带响应体', deniedState.text === '', JSON.stringify(deniedState.text))
+
+const deniedSettings = await request(webServer.port, `${ROUTE_PREFIX}/settings`)
+check('宿主拒绝的请求在 /settings 上得到宿主的状态码且不带响应体',
+  deniedSettings.status === 401 && deniedSettings.text === '',
+  `${deniedSettings.status} ${JSON.stringify(deniedSettings.text)}`)
+
+const deniedRaw = await request(webServer.port,
+  `${ROUTE_PREFIX}/assets/raw?path=${encodeURIComponent('assets/Main.scene.meta')}`)
+check('宿主拒绝的请求在 /assets/raw 上得到宿主的状态码且不带响应体',
+  deniedRaw.status === 401 && deniedRaw.text === '',
+  `${deniedRaw.status} ${JSON.stringify(deniedRaw.text)}`)
+
+const deniedWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
+check('DSH 访问校验先于方法闸门执行',
+  deniedWrongMethod.status === 401 && deniedWrongMethod.text === '',
+  `${deniedWrongMethod.status} ${JSON.stringify(deniedWrongMethod.text)}`)
+
+connectionRejection = 403
+const forbiddenState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+check('宿主的 403 原样透传',
+  forbiddenState.status === 403 && forbiddenState.text === '',
+  `${forbiddenState.status} ${JSON.stringify(forbiddenState.text)}`)
+
+connectionRejection = undefined
+const readmittedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+check('宿主放行后请求恢复 200', readmittedState.status === 200, String(readmittedState.status))
 
 // --- unknown paths ----------------------------------------------------------
 

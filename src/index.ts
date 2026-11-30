@@ -31,7 +31,12 @@ import { registerFindEnvTools } from './tools/find-env-tools.js'
 import { registerMcpTools } from './tools/mcp-tools.js'
 import { registerPreviewTools } from './tools/preview-tools.js'
 import { registerSceneTools } from './tools/scene-tools.js'
-import { installWorkbenchRoutes, type WebServerContext, type WebServerLike } from './workbench/routes.js'
+import {
+  installWorkbenchRoutes,
+  type ConnectionLike,
+  type WebServerContext,
+  type WebServerLike,
+} from './workbench/routes.js'
 
 /** Plugin display name; must match the `cordis.patch.yml` row `name`. */
 export const name = 'dsh-cocos-workbench'
@@ -268,11 +273,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   // it leaves this child fiber pending and the thirteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
+  // `connection` 放在同一个 inject 里：每条路由都先过宿主的 DSH 访问校验，宿主给不出
+  // 这个服务（或它没有 `requestRejection`）就一条路由都不注册。
   try {
-    ctx.inject(['webServer'], (webCtx) => {
-      const server = (webCtx as unknown as { webServer?: WebServerLike }).webServer
-      if (server === undefined || typeof server.register !== 'function') return
-      installWorkbenchRoutes(webCtx as WebServerContext)
+    ctx.inject(['webServer', 'connection'], (webCtx) => {
+      const scoped = webCtx as unknown as { webServer?: WebServerLike; connection?: ConnectionLike }
+      if (scoped.webServer === undefined || typeof scoped.webServer.register !== 'function') return
+      if (scoped.connection === undefined || typeof scoped.connection.requestRejection !== 'function') {
+        logger.warn('workbench unavailable: the host connection service has no requestRejection (DSH too old)')
+        return
+      }
+      installWorkbenchRoutes(scoped as WebServerContext)
       logger.info('workbench routes registered under /plugins/dsh-cocos-workbench')
     })
   } catch (error) {

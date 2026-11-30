@@ -534,7 +534,7 @@ dsh-cocos-workbench/
 │   └── types.ts          # DaemonState / DaemonStatus / McpToolInfo / McpToolOutcome
 ├── src/workbench/        # Web 工作台宿主侧（12 条 HTTP 路由，见「工作台」一节）
 │   ├── types.ts          # WorkbenchResult 信封 + WB_CODES（18 个码）+ WORKBENCH_PLATFORMS
-│   ├── routes.ts         # 路由基座：defineRoute / envelope / loopback 门 / 405 / statusFor 全量表
+│   ├── routes.ts         # 路由基座：defineRoute / envelope / DSH 访问校验 / loopback 门 / 405 / statusFor 全量表
 │   ├── routes-run.ts     # POST /run、/build、/preview、/preview/stop + GET /build/status、/build/log
 │   ├── routes-project.ts # GET /projects?sid=、POST /project（项目选择器，只写会话内存）
 │   ├── project-scan.ts   # 工作区扫描：creator.version 判定 / 排除目录 / 深度 3 / 上限 50 / 5 s
@@ -674,7 +674,7 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-build.mjs` | 100 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
 | `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
 | `verify-reclaim.mjs` | 15 | 约 1 分钟 | **真起引擎再真杀掉**：`/cocos off` 不杀、`off --stop` 杀掉、下次调用重新拉起 |
-| `verify-workbench.mjs` | 93 | 秒 | 路由基座：统一信封、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
+| `verify-workbench.mjs` | 100 | 秒 | 路由基座：统一信封、DSH 访问校验（三处注册各一条：宿主拒绝即应答宿主状态码 + 空体，且先于 405）、loopback 门、405、`statusFor` 18 码全量表、「同一路径只注册一次」、五组装配失败仍挂载 |
 | `verify-blank-panel.mjs` | 51 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 11 条钉住「环境被删时渲染空状态 + 安装引导」，B 组 7 条钉住健康态文案逐字不变且安装按钮**不存在**，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 5 条钉住只缺一半时按钮文案指向那一半，F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证）；**H 组 15 条**钉住换盘后的安装提示词——`- 安装根：` 那一行的四种形状逐字符比对（换到已有目录的盘 / 换到空盘 / 翻遍仍回落首选 / 落回首选且目录已在），并断言 `enumerated !== true` 时文案与改动前**一字不差** |
 | `verify-locale.mjs` | 31 | 毫秒 | 插件页显示名与描述：A 组 12 条钉住 `locale/` 两份字典（`zh` 必须真的含 CJK、中英 title 必须不同、两份都**不许**带 `meta.detail`），B 组 4 条钉住 `package.json` 的 `exports` 通配与 `files`（漏任一个都是**静默回落英文、不报错**），C 组 10 条走**真实 Node ESM resolver** 复现宿主 `readPluginMeta` 全链并验证 `resolveText` 在 zh / en / 未知语言三种界面下的取值，**D 组 5 条负控**证明前四组的判据不是恒真 |
 | `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
@@ -1111,7 +1111,15 @@ fieldset 里会多出一个按钮。**环境完整时它完全不渲染**——�
 ### HTTP 路由（12 条，全部挂在 `/plugins/dsh-cocos-workbench/`）
 
 工作台是**纯 HTTP 客户端**，没有私有 IPC。所有路由都是 `kind: 'exact'`、只监听
-loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打这些路由即可。
+loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打这些路由即可，但要带上 DSH
+的凭据（浏览器登录 cookie 或 API 凭据）。
+
+每条路由动手之前先过**宿主的 DSH 访问校验**（`connection.requestRejection`，封装在
+`requireAdmitted()` 里），排在方法闸门和 loopback 检查之前。loopback 只挡得住别的机器；
+同一台机器上浏览器里开着的任意网页也能打到回环地址，能区分「DSH 页面」和「别的页面」的
+只有宿主签发的凭据。未通过校验的请求由宿主的状态码应答（401 未认证 / 403 `Host`、
+`Origin` 不可信），**响应体为空、没有信封**。宿主没有 `connection` 服务（或它没有
+`requestRejection`）时一条路由都不注册——宁可没有面板，也不留一条不校验的路由。
 
 | 方法 | 路径 | 作用 | 实现 |
 | --- | --- | --- | --- |
@@ -1306,6 +1314,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 | `preview.no-build` | 409 | 还没有构建产物，先构建 |
 | `preview.no-index` | 409 | 产物里没有 `index.html` |
 | `method.not-allowed` | 405 | 该方法不在该路由上 |
+| （无码，宿主应答） | 401 / 403 | 未通过 DSH 访问校验；响应体为空、没有信封（见「HTTP 路由」一节） |
 | `request.not-loopback` | 403 | 非 loopback 来源，或 `Host` 头不可信 |
 | `internal` | 500 | 未预期的内部错误 |
 
@@ -2418,8 +2427,8 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   `body.message` / `body.hint`；`run.` 前缀是**服务端**分组手段。新增 `run.*` 码只改
   `statusFor`，客户端不用动。
 - **路由基座的东西从 `routes.ts` 拿，别复制。** `json()` / `err()` / `readBody()` /
-  `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；复制一份就会
-  在信封格式或 loopback 判定上漂移。
+  `requireAdmitted()` / `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；
+  复制一份就会在信封格式、访问校验或 loopback 判定上漂移。
 - **`/state` 里的 `installRoot` 用 `describeInstallRoot()`，绝不用 `resolveInstallRoot()`。**
   面板每次轮询都会调 `statePayload()`，而解析版在首选盘没有根时会去搜索每一块盘的安装根；
   选盘那一层加一次路径 `stat` 就能回答安装指南真正要问的那个问题。类型 `WorkbenchInstallRootView` 是在

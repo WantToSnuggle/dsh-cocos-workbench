@@ -40,6 +40,7 @@ import {
   latestBuildFor,
   methodOf,
   readBody,
+  requireAdmitted,
   requireLoopback,
   setSessionState,
   toBuildView,
@@ -379,6 +380,7 @@ export function registerSettingsRoutes(ctx: WebServerContext): () => void {
     kind: 'exact',
     path: ROUTE_PREFIX + '/settings',
     handler: async (req, res) => {
+      if (!requireAdmitted(ctx, req, res)) return
       const method = methodOf(req)
       if (method === 'GET') {
         await respond(req, res, readSettings)
