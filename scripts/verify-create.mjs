@@ -21,7 +21,9 @@
  *      rejected before anything is spawned;
  *   F. a daemon that cannot come up — the scaffold still lands, but the result
  *      must say plainly that it is not buildable and name the way to boot the
- *      MCP server, instead of pretending the project is ready.
+ *      MCP server, instead of pretending the project is ready;
+ *   G. 插件配置里的 enginePath 已失效——脚手架经 Env Resolver 兜底到可用的引擎，
+ *      daemon 拿到的必须是同一个引擎，而不是那条失效路径。
  *
  * Run with: npm run verify:create
  */
@@ -528,6 +530,48 @@ try {
     )
   } finally {
     await noDaemon.fiber.dispose()
+  }
+
+  // ── G. A stale enginePath in the plugin config ──────────────────────────
+  // 回归：cordis.patch.yml 里的 enginePath 指向一个已经搬走的目录时，脚手架步骤经
+  // Env Resolver 兜底到了可用的引擎，daemon 却把失效路径原样拼进了 `--engine-path`。
+  // 结果是 cocos_create 报 `daemon.start-failed … Cannot use Engine SDK at …`、
+  // `buildable: false`，而 cocos_doctor 同时说 "Environment OK"。
+  {
+    const staleEngine = join(scratch, 'moved-away', 'engine-src')
+    const staleProject = join(scratch, 'StaleEngineGame')
+    const stale = await loadPlugin({ enginePath: staleEngine })
+    try {
+      const created = await runTool(stale.ctx, 'cocos_create', {
+        project: staleProject,
+        type: '2d',
+        sceneName: 'Main',
+      }, 300_000)
+      console.log(`\n--- cocos_create (stale config enginePath) ---\n${created.text}\n`)
+      check(
+        'stale-engine: the call succeeds although config.enginePath does not exist',
+        created.value?.ok === true && created.value?.buildable === true,
+        `ok=${created.value?.ok} buildable=${created.value?.buildable} reason=${created.value?.reason?.slice(0, 160)}`,
+      )
+      check(
+        'stale-engine: the scene is opened',
+        created.value?.sceneOpened === true,
+        `sceneOpened=${created.value?.sceneOpened}`,
+      )
+      check(
+        'stale-engine: the reported engine is a real one, not the stale path',
+        typeof created.value?.enginePath === 'string'
+          && !samePath(created.value.enginePath, staleEngine)
+          && existsSync(join(created.value.enginePath, 'package.json')),
+        created.value?.enginePath,
+      )
+      check(
+        'stale-engine: the stale path was never created',
+        !existsSync(staleEngine),
+      )
+    } finally {
+      await stale.fiber.dispose()
+    }
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true })

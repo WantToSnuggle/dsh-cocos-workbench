@@ -16,12 +16,16 @@
  * exists but cannot run produces a clear `daemon.start-failed` with the child's
  * stderr attached.
  *
+ * 引擎同理：配置了 `enginePath` 时，由 Env Resolver 的同步探测（`../env/engine.js`，
+ * 只 stat 加读一个 package.json）给出真正要固定的引擎，见 {@link resolveLaunchPaths}。
+ *
  * @module dsh-cocos-workbench/daemon/resolve
  */
 
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolveCli } from '../env/cli.js'
+import { resolveEngine } from '../env/engine.js'
 import { nodeCandidates } from '../env/node.js'
 import { DaemonStartError } from './errors.js'
 
@@ -31,6 +35,13 @@ export interface LaunchPaths {
   nodePath: string
   /** Absolute path to `cocos-cli/dist/cli.js`. */
   cliPath: string
+  /**
+   * 要通过 CLI 的全局 `--engine-path` 固定的 Engine SDK 根目录。
+   *
+   * 插件配置没有指定引擎时为 `undefined`：此时由 CLI 按它自己的顺序解析
+   * （项目设置 → `config.local.json` → `packages/engine`）。
+   */
+  enginePath?: string
 }
 
 /** Extra lookup inputs, normally supplied by the plugin config. */
@@ -41,6 +52,10 @@ export interface ResolveHints {
   cliPath?: string
   /** Directory containing this plugin, used for sibling probing. */
   pluginRoot?: string
+  /** 插件配置里的 Engine SDK 根目录；会被校验，不会原样透传给 CLI。 */
+  enginePath?: string
+  /** 其 `settings/cocos.config.json` 可能指定引擎的项目。 */
+  projectPath?: string
 }
 
 /**
@@ -68,7 +83,23 @@ export function resolveLaunchPaths(hints: ResolveHints = {}): LaunchPaths {
       { tried: cliOutcome.attempts.map((entry) => entry.candidate) },
     )
   }
-  return { nodePath, cliPath: cliOutcome.resolution.script }
+  const launch: LaunchPaths = { nodePath, cliPath: cliOutcome.resolution.script }
+
+  // 配置了引擎就固定它，好让 server 不会和 Env Resolver 选到不同的引擎——但固定的是
+  // *解析后*的引擎，不是配置里的原始值。这里跑的是与 cocos_doctor / cocos_create 相同
+  // 的探测：已不存在的 config.enginePath 被跳过，由下一个候选顶上。把失效值原样交给
+  // CLI，正是“doctor 报 OK、daemon 却报 Cannot use Engine SDK at …”的来源。
+  if (hints.enginePath !== undefined) {
+    const engine = resolveEngine({
+      enginePath: hints.enginePath,
+      cliRoot: cliOutcome.resolution.root,
+      configLocalEnginePath: cliOutcome.resolution.configLocal.enginePath,
+      ...(hints.projectPath === undefined ? {} : { projectPath: hints.projectPath }),
+    })
+    // 到处都找不到可用的引擎：保留配置值，让 CLI 自己的报错点名操作者指定的目录。
+    launch.enginePath = engine.resolution.path ?? hints.enginePath
+  }
+  return launch
 }
 
 /** This plugin's root directory, derived from the compiled module location. */

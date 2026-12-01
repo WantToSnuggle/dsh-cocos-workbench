@@ -694,9 +694,9 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-gating.mjs` | 75 | 秒 | 工作区级开关：默认关闭、经真实 `POST /tools` 开关、两个工作区隔离、持久化往返、路径键归一、父子一致、提示同步、路由校验与三道闸门、无 profile 目录的降级 |
 | `verify-doctor.mjs` | 96 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
 | `verify-install-root.mjs` | 33 | 毫秒 | 安装根选盘的全部规则：A 组 10 条用注入探针穷举 `pickInstallDrive()`（首选盘在 / 只有 C / C+E / 只有 E / 全缺→退回首选 / 短路顺序与调用次数），B 组 8 条钉住真实主机上的描述式接口（路径、`exists` 是真 stat 而非常量、`drive` 从最终路径反推、`DSH_DATA_ROOT` 作用域一个盘根都不碰），C 组 10 条在**虚拟盘树**上钉住换盘结果、既有安装根仍能被找到、`drive` 与 `path` 永远一致、以及记忆化返回同一对象，**D 组 5 条负控**证明同一条断言在假盘上会真的变红（把 `preferredPath` 短路回 `PREFERRED_DRIVE` 立刻 29/33 exit 1） |
-| `verify-create.mjs` | 61 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景 |
+| `verify-create.mjs` | 65 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景，以及「配置里的 `enginePath` 已失效」的回归（daemon 必须固定解析后的引擎，而不是把失效路径交给 CLI） |
 | `verify-dsh-boot.mjs` | 22 | 数十秒 | 真实 `boot()` 加载整棵插件树；含工作区开关在真实 Loader、真实 `tools` 服务下生效，且记录文件取自 `profileContext.dir` |
-| `verify-daemon.mjs` | 84 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s） |
+| `verify-daemon.mjs` | 87 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s），以及 `resolveLaunchPaths` 对失效 / 有效 `enginePath` 的处理 |
 | `verify-build.mjs` | 100 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
 | `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
 | `verify-reclaim.mjs` | 17 | 约 1 分钟 | **真起引擎再真杀掉**：关掉开关不杀、「停止引擎」杀掉、下次调用重新拉起 |

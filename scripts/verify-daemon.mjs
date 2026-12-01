@@ -158,6 +158,33 @@ check(
 const paths = resolveLaunchPaths({})
 check('resolves the Node 24 runtime', existsSync(paths.nodePath), paths.nodePath)
 check('resolves the cocos-cli entry', existsSync(paths.cliPath), paths.cliPath)
+check('pins no engine when the config names none', paths.enginePath === undefined, String(paths.enginePath))
+
+/**
+ * 配置里的 `enginePath` 已不存在时，不能原样交给 CLI。
+ *
+ * 回归：`cordis.patch.yml` 里的 enginePath 指向一个已经搬走的目录，脚手架步骤经 Env
+ * Resolver 兜底到了可用的引擎，daemon 却把失效路径拼进了 `--engine-path`，于是
+ * `cocos_create` 报 `daemon.start-failed … Cannot use Engine SDK at …`，而
+ * `cocos_doctor` 同时说 "Environment OK"。daemon 必须固定解析后的引擎。
+ */
+{
+  const staleEngine = join(tmpdir(), `dsh-cocos-workbench-moved-away-${process.pid}`)
+  const replaced = resolveLaunchPaths({ enginePath: staleEngine, projectPath: TEST_PROJECT })
+  check(
+    'a configured enginePath that no longer exists is replaced by the resolved engine',
+    typeof replaced.enginePath === 'string'
+      && normPath(replaced.enginePath) !== normPath(staleEngine)
+      && existsSync(join(replaced.enginePath, 'package.json')),
+    `stale ${staleEngine} → ${replaced.enginePath}`,
+  )
+  const kept = resolveLaunchPaths({ enginePath: replaced.enginePath, projectPath: TEST_PROJECT })
+  check(
+    'a configured enginePath that does exist is kept as is',
+    typeof kept.enginePath === 'string' && normPath(kept.enginePath) === normPath(replaced.enginePath),
+    kept.enginePath,
+  )
+}
 
 /**
  * Clear our own project's leftover daemons before anything is spawned.

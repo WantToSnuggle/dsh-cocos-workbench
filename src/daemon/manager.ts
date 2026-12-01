@@ -130,6 +130,9 @@ export interface DaemonOptions extends ResolveHints {
    * (`config.local.json` → `packages/engine`), which can differ from what the
    * Env Resolver picked from the plugin config or the project settings — the
    * two would then build against different engines.
+   *
+   * 这个值不会原样传给 CLI：{@link resolveLaunchPaths} 会先让它过一遍 Env Resolver 的
+   * 引擎探测，已不存在的路径会被 `cocos_doctor` 报告的下一个候选取代。
    */
   enginePath?: string
   /** Preferred port; defaults to 9527 and falls back to a random free port. */
@@ -415,7 +418,7 @@ export class CocosDaemon {
       // string: project and engine paths routinely contain spaces and CJK
       // characters, and shell quoting is the classic way to break them.
       const args = [paths.cliPath, 'start-mcp-server', '-j', this.projectPath, '-p', String(port)]
-      if (this.#options.enginePath !== undefined) args.push('--engine-path', this.#options.enginePath)
+      if (paths.enginePath !== undefined) args.push('--engine-path', paths.enginePath)
       const spawnedAt = Date.now()
       const child = spawn(paths.nodePath, args, {
         cwd: this.projectPath,
