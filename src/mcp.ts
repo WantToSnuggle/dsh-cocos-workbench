@@ -132,7 +132,9 @@ export class McpService {
   status(projectPath?: string): DaemonStatus | undefined {
     const target = projectPath ?? this.#defaultProjectPath
     if (target === undefined) return undefined
-    return this.#registry.statuses().find((entry) => entry.projectPath === target)
+    // 按注册表的键找，而不是比较原始字符串：同一个项目换个分隔符或大小写写法，
+    // 精确比较会找不到它，`cocos_mcp_status` 就报 "0 daemon(s) known"。
+    return this.#registry.find(target)?.status()
   }
 
   /** Status of every daemon this session has created. */

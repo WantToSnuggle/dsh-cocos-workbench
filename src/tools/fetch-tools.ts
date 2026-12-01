@@ -821,10 +821,12 @@ export function createFetchTool(deps: FetchDeps = {}) {
       }
       try {
         listing = JSON.parse(await readFile(scratch, 'utf8'))
-        listingRoute = route
       } catch (error) {
+        // 这条线路给的不是 JSON（镜像的错误页之类）：记一笔换下一条线路，而不是就此放弃
         attempts[attempts.length - 1] = { mirror: route.label, http: outcome.http, bytes: outcome.bytes, verdict: `unreadable JSON: ${String(error).slice(0, 120)}` }
+        continue
       }
+      listingRoute = route
       break
     }
     await rm(scratch, { force: true }).catch(() => undefined)
@@ -836,6 +838,13 @@ export function createFetchTool(deps: FetchDeps = {}) {
     }
     const selected = selectTreeFiles(listing, prefix, destDir)
     if (selected === null) return { ...empty(`The tree listing of ${repo} at ${ref} has no tree array (wrong ref?).`), attempts }
+    if (selected.files.length === 0) {
+      // 前缀下一个文件都没匹配到时不能报 ok：调用方会以为整个目录已经拿到了
+      return {
+        ...empty(`The tree listing of ${repo} at ${ref} has nothing under ${prefix}/. Check tree.prefix: it is a directory path inside the repository.`),
+        attempts,
+      }
+    }
     if (selected.files.length > TREE_FILE_LIMIT) {
       return { ...empty(`${selected.files.length} files under ${prefix}/; narrow tree.prefix (limit ${TREE_FILE_LIMIT}).`), attempts }
     }

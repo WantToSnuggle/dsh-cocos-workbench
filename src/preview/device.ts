@@ -1,6 +1,5 @@
 /**
- * The phone-shell page: a preview wrapper that makes a desktop-built Cocos game
- * playable with on-screen keys.
+ * 手机壳页面：一个预览包装层，把桌面与触屏输入映射进 Cocos web 产物，换版本时不白屏。
  *
  * ## What this module is, and is not
  *
@@ -10,28 +9,28 @@
  * needs is inline, which also means it survives being opened on a phone over the
  * LAN with no build step.
  *
- * ## Why the wrapper exists at all
+ * ## 为什么需要这层包装
  *
- * A Cocos web build listens for keyboard events on `#GameCanvas` inside its own
- * document. A phone has no keyboard, so a game that only implements keyboard
- * input is unplayable there. The wrapper puts the game in an iframe on the same
- * origin and drives it by synthesising `KeyboardEvent`s at the canvas:
+ * Cocos web 产物在自己的文档里监听 `#GameCanvas` 上的输入，而手机壳是另一个文档。
+ * 包装层把游戏放进同源的 iframe，这样才够得着画布（`frame.contentDocument`），然后在这个
+ * 边界上做输入翻译。屏幕上的摇杆和按钮是游戏自己的事，壳一个都不提供。
  *
- *     frame.contentDocument.getElementById('GameCanvas')
- *          .dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', ... }))
+ * - **键盘。** 壳有焦点时敲下的键（比如刚点过「刷新」）会原样重新派发到游戏画布，
+ *   纯键盘游戏不必先点进画面。
+ * - **WASD → 摇杆。** W/A/S/D 被合成成一次鼠标拖动：在画布左下方的约定锚点按下、朝该方向
+ *   拖动、全部松开后抬起。引擎在派发前会把每个鼠标事件转成触摸事件（`Input._simulateEventTouch`，
+ *   不分平台），所以不管摇杆监听的是触摸还是鼠标，都会被推动。
+ * - **触屏 → 鼠标。** 引擎的触摸回调会 `preventDefault`，浏览器因此不会在点按之后补发鼠标事件，
+ *   按鼠标写的游戏逻辑在手机上就是死的。壳把第一根手指翻译成
+ *   `mousedown` / `mousemove` / `mouseup`，并补上 `click` 与 `dblclick`。
  *
- * Same-origin is what makes `contentDocument` reachable at all, which is why the
- * game is served from a sub-path of this page rather than from a second port.
+ * 同源是 `contentDocument` 可达的前提，所以游戏挂在本页面的子路径下，而不是另一个端口。
  *
- * ## Two things that are easy to get wrong
+ * ## 两件容易做错的事
  *
- * 1. **`event.repeat`.** The engine's keyboard source only emits `keydown` when
- *    `repeat === false`; repeats go out as `key-pressing`. So a virtual key that
- *    fires one `keydown` and then nothing is fine for a game that reads a held-key
- *    set every frame (this repo's `GameRoot` does exactly that), but wrong for a
- *    game that reacts to `key-pressing`. Holding therefore repeats the
- *    `keydown` with `repeat: true` every {@link REPEAT_INTERVAL_MS}, which
- *    satisfies both styles.
+ * 1. **一根手指和由它合成的鼠标不能同时到达引擎。** 引擎把鼠标事件转成 id 为 0 的触摸；
+ *    如果真实触摸也放行，凡是"锁定最新触点"的摇杆都会锁到模拟触点上，再也不理会手指的移动。
+ *    所以桥接在引擎的画布监听之前拦下主触点，并取消该事件，让浏览器也不再补发任何东西。
  *
  * 2. **One `EventSource` per page.** Browsers cap concurrent connections per
  *    origin at six. Two iframes plus one SSE stream is three, which is safe, but
@@ -46,9 +45,6 @@
  *
  * @module dsh-cocos-workbench/preview/device
  */
-
-/** How long a held virtual key waits before repeating its `keydown`. */
-export const REPEAT_INTERVAL_MS = 100
 
 /** Cross-fade length between the two frames; matches the CSS transition below. */
 export const FADE_MS = 180
@@ -80,24 +76,6 @@ export const DEFAULT_LAN_PATH = '/__device/lan'
 
 /** Where the page asks the preview server to close that link again. */
 export const DEFAULT_LAN_STOP_PATH = '/__device/lan/stop'
-
-/**
- * The five keys the shell offers, in layout order.
- *
- * `code` is the value the engine reads (`event.code`), `glyph` is what the button
- * shows, and `label` is the accessible name — a screen reader should not read a
- * triangle as "up arrow" in the wrong language.
- */
-export const VIRTUAL_KEYS = [
-  { code: 'KeyW', glyph: '▲', label: { zh: '上', en: 'Up' }, role: 'dpad' },
-  { code: 'KeyA', glyph: '◀', label: { zh: '左', en: 'Left' }, role: 'dpad' },
-  { code: 'KeyS', glyph: '▼', label: { zh: '下', en: 'Down' }, role: 'dpad' },
-  { code: 'KeyD', glyph: '▶', label: { zh: '右', en: 'Right' }, role: 'dpad' },
-  { code: 'Space', glyph: '●', label: { zh: '开火', en: 'Fire' }, role: 'fire' },
-] as const
-
-/** A virtual key entry. */
-export type VirtualKey = (typeof VIRTUAL_KEYS)[number]
 
 /** Everything {@link renderDevicePage} needs. */
 export interface DevicePageOptions {
@@ -271,6 +249,8 @@ body {
   z-index: 1;
 }
 .cw-frame[data-active="true"] { opacity: 1; }
+/* 没有文档的那个槽是透明的，但照样参与命中测试：不关掉它的指针事件，它会盖住活动帧，真实鼠标点不到游戏。 */
+.cw-frame:not([data-active="true"]) { pointer-events: none; }
 .cw-camera {
   position: absolute;
   z-index: 4;
@@ -290,11 +270,11 @@ body {
   border-radius: 50%;
   background: radial-gradient(circle at 35% 35%, #26364d 0, #070a10 65%);
 }
-/* 竖屏：顶部靠左的横向刘海药丸。 */
+/* 竖屏：顶部居中的横向刘海药丸，与横屏左侧纵向居中的位置互为旋转对应。 */
 .cw-screen[data-orientation="portrait"] .cw-camera {
   top: 10px;
-  left: 10px;
-  transform: none;
+  left: 50%;
+  transform: translateX(-50%);
   width: clamp(72px, 40%, 140px);
   height: 26px;
   border-radius: 999px;
@@ -302,9 +282,9 @@ body {
 .cw-screen[data-orientation="portrait"] .cw-camera-lens {
   right: 12px;
 }
-/* 横屏：设备旋转后摄像头位于右侧纵向药丸，避开左下 dpad 与右下 fire。 */
+/* 横屏：设备逆时针旋转后顶部刘海转到左侧，呈纵向药丸，镜头在朝上的一端，与竖屏朝向一致。 */
 .cw-screen[data-orientation="landscape"] .cw-camera {
-  right: 8px;
+  left: 8px;
   top: 50%;
   transform: translateY(-50%);
   width: 22px;
@@ -317,71 +297,6 @@ body {
   margin-right: -4px;
   margin-top: 0;
 }
-.cw-pad {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  pointer-events: none;
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  padding: 14px;
-}
-.cw-dpad {
-  position: relative;
-  width: 132px;
-  height: 132px;
-  pointer-events: auto;
-}
-.cw-key {
-  position: absolute;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.28);
-  color: rgba(20, 24, 30, 0.85);
-  font-size: 15px;
-  line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  user-select: none;
-  -webkit-user-select: none;
-  touch-action: none;
-  cursor: pointer;
-  transition: background 90ms ease, transform 90ms ease;
-}
-.cw-key[data-held="true"] {
-  background: rgba(255, 255, 255, 0.62);
-  transform: scale(0.94);
-}
-.cw-key[data-k="KeyW"] { left: 44px; top: 0; }
-.cw-key[data-k="KeyA"] { left: 0; top: 44px; }
-.cw-key[data-k="KeyS"] { left: 44px; top: 88px; }
-.cw-key[data-k="KeyD"] { left: 88px; top: 44px; }
-.cw-fire {
-  pointer-events: auto;
-  /*
-   * The fire button is a sibling of the d-pad inside .cw-pad, never a child of
-   * it. As a child it inherited the d-pad's 132x132 positioning box and its
-   * 72x72 circle covered the upper-right of the d-pad, so elementFromPoint over
-   * the centre of KeyW returned the fire key: pressing "up" fired. Keeping it a
-   * flex item of the pad puts it beside the d-pad instead of on top of it.
-   */
-  position: relative;
-  flex: 0 0 auto;
-  /* (d-pad height - fire height) / 2, so the two read as one row. */
-  margin-bottom: 30px;
-  width: 72px;
-  height: 72px;
-  border-radius: 50%;
-  font-size: 22px;
-  background: rgba(255, 120, 120, 0.32);
-  border-color: rgba(255, 140, 140, 0.5);
-  color: rgba(255, 235, 235, 0.95);
-}
-.cw-fire[data-held="true"] { background: rgba(255, 120, 120, 0.7); }
 /*
  * The phone-link panel. Hidden until the server answers, so a page that never
  * asks for a LAN link shows no empty box. It is a plain block below the phone,
@@ -459,7 +374,6 @@ const SCRIPT = `
     events: __EVENTS__,
     lan: __LAN__,
     lanStop: __LAN_STOP__,
-    repeatMs: __REPEAT_MS__,
     fadeMs: __FADE_MS__,
     design: { w: __DESIGN_W__, h: __DESIGN_H__ },
     frame: { portrait: __PHONE_RATIO_PORTRAIT__, landscape: __PHONE_RATIO_LANDSCAPE__ }
@@ -551,8 +465,12 @@ const SCRIPT = `
 
   function frameFor(slot) { return frames[slot]; }
 
+  /** 换帧的序号：每次 swapTo 自增，延迟清理靠它判断自己是否已经过期。 */
+  var swapSeq = 0;
+
   /** Point the hidden slot at a fresh build, then swap once it has loaded. */
   function swapTo(src) {
+    var seq = ++swapSeq;
     var nextSlot = active === "a" ? "b" : "a";
     var nextFrame = frameFor(nextSlot);
     var oldFrame = frameFor(active);
@@ -562,10 +480,13 @@ const SCRIPT = `
       nextFrame.setAttribute("data-active", "true");
       oldFrame.setAttribute("data-active", "false");
       active = nextSlot;
+      attachGame(nextFrame);
       // Blank the retired frame only after the cross-fade, otherwise the visible
       // slot goes black underneath the incoming one.
       setTimeout(function () {
-        if (active === nextSlot) {
+        // 这期间又换过帧：被退役的那一帧可能已经承接了新一次加载，不能再清它的 src，
+        // 否则新加载被打断，空白帧的 onload 会让它成为活动帧。
+        if (seq === swapSeq && active === nextSlot) {
           oldFrame.removeAttribute("src");
         }
       }, CONFIG.fadeMs + 40);
@@ -579,6 +500,7 @@ const SCRIPT = `
     frame.onload = function () {
       frame.onload = null;
       frame.setAttribute("data-active", "true");
+      attachGame(frame);
     };
     frame.setAttribute("src", src);
   }
@@ -587,79 +509,262 @@ const SCRIPT = `
     return CONFIG.gameBase + (CONFIG.gameBase.indexOf("?") === -1 ? "?" : "&") + "v=" + Date.now();
   }
 
-  // ---------------------------------------------------------------- virtual keys
+  // ---------------------------------------------------------------- input mapping
+
+  /** 当前活动帧的游戏画布；帧不可达或页面里没有游戏时返回 null。 */
+  function activeCanvas() {
+    try {
+      var doc = frameFor(active).contentDocument;
+      return doc === null ? null : doc.getElementById("GameCanvas");
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** 壳正在向游戏派发合成鼠标事件；用来把自己的事件和真实鼠标区分开。 */
+  var sending = false;
 
   /**
-   * Dispatch one synthetic keyboard event at the game's canvas.
+   * 向游戏画布派发一个合成键盘事件。
    *
-   * The target is the canvas inside the iframe, not this document: the engine
-   * binds its keyboard listeners there, and an event dispatched at this document
-   * never reaches them.
+   * 目标是 iframe 里的画布而不是本页面：引擎把键盘监听绑在那里，
+   * 派发到本页面的事件它永远收不到。code 与 repeat 原样带过去。
    */
-  function dispatchKey(code, type, repeat) {
-    var frame = frameFor(active);
-    var doc = null;
-    try {
-      doc = frame.contentDocument;
-    } catch (error) {
-      doc = null;
-    }
-    if (doc === null) return false;
-    var canvas = doc.getElementById("GameCanvas");
-    if (canvas === null) return false;
-    var event = new KeyboardEvent(type, {
+  function sendKey(canvas, type, code, key, repeat) {
+    var win = canvas.ownerDocument.defaultView;
+    canvas.dispatchEvent(new win.KeyboardEvent(type, {
       code: code,
-      key: code,
+      key: key,
       bubbles: true,
       cancelable: true,
       repeat: repeat === true,
-      composed: true
-    });
-    canvas.dispatchEvent(event);
-    return true;
+      composed: true,
+      view: win
+    }));
   }
 
-  var timers = {};
-
-  function press(key) {
-    var code = key.getAttribute("data-k");
-    if (timers[code] !== undefined) return;
-    key.setAttribute("data-held", "true");
-    dispatchKey(code, "keydown", false);
-    // Held keys repeat as keydown with repeat:true. Games that read a held-key
-    // set are unaffected; games that listen for key-pressing need this.
-    timers[code] = setInterval(function () {
-      dispatchKey(code, "keydown", true);
-    }, CONFIG.repeatMs);
-  }
-
-  function release(key) {
-    var code = key.getAttribute("data-k");
-    var timer = timers[code];
-    if (timer !== undefined) {
-      clearInterval(timer);
-      delete timers[code];
+  /** 向游戏画布派发一个合成的左键鼠标事件。 */
+  function sendMouse(canvas, type, x, y, buttons, detail) {
+    var win = canvas.ownerDocument.defaultView;
+    sending = true;
+    try {
+      canvas.dispatchEvent(new win.MouseEvent(type, {
+        button: 0,
+        buttons: buttons,
+        clientX: x,
+        clientY: y,
+        detail: detail || 0,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: win
+      }));
+    } finally {
+      sending = false;
     }
-    key.removeAttribute("data-held");
-    dispatchKey(code, "keyup", false);
   }
 
-  Array.prototype.forEach.call(document.querySelectorAll("[data-k]"), function (key) {
-    key.addEventListener("pointerdown", function (event) {
-      // Stop the browser from treating the press as a scroll or a text selection.
-      event.preventDefault();
-      press(key);
+  /**
+   * 壳有焦点时（比如刚点过工具栏）把按键原样转给游戏，
+   * 纯键盘游戏因此不必先点进画面。带修饰键的组合键是留给浏览器和系统的，不转。
+   */
+  function forwardKey(event) {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    var canvas = activeCanvas();
+    if (canvas !== null) sendKey(canvas, event.type, event.code, event.key, event.repeat);
+  }
+
+  /**
+   * WASD → 摇杆。
+   *
+   * 按住的方向键被合成成游戏画布左下方约定锚点上的一次鼠标拖动：在锚点按下、
+   * 朝该方向移动 reach、最后一个键松开时抬起。引擎在派发前会把每个鼠标事件转成
+   * 触摸事件，所以不管摇杆监听的是触摸还是鼠标都会被推动。
+   * 锚点取手游里固定摇杆常在的位置；悬浮摇杆则按在哪里都行。
+   * 屏幕坐标 y 向下，所以 W 对应 dy = -1。
+   */
+  var STICK = { x: 0.17, y: 0.78, reach: 0.25 };
+  var DIRS = { KeyW: [0, -1], KeyA: [-1, 0], KeyS: [0, 1], KeyD: [1, 0] };
+  var held = {};
+  var stick = { down: false, x: 0, y: 0 };
+
+  /** 按当前按住的方向键重算摇杆：没有键按着就抬起，否则按下并移到目标点。 */
+  function updateStick() {
+    var canvas = activeCanvas();
+    var dx = 0;
+    var dy = 0;
+    Object.keys(DIRS).forEach(function (code) {
+      if (!held[code]) return;
+      dx += DIRS[code][0];
+      dy += DIRS[code][1];
     });
-    key.addEventListener("pointerup", function (event) {
-      event.preventDefault();
-      release(key);
+    var was = stick.down;
+    stick.down = false;
+    if (dx === 0 && dy === 0) {
+      if (was && canvas !== null) sendMouse(canvas, "mouseup", stick.x, stick.y, 0);
+      return;
+    }
+    // 手指正按着：两者共用引擎里的 0 号触点，这时按下摇杆会把手指的拖拽拽回锚点。
+    // 先不按；手指抬起时（onTouch 的抬起分支）会再调一次 updateStick 补上。
+    if (canvas === null || canvas.clientWidth <= 0 || canvas.clientHeight <= 0 || finger.id !== null) return;
+    var ax = STICK.x * canvas.clientWidth;
+    var ay = STICK.y * canvas.clientHeight;
+    var length = Math.sqrt(dx * dx + dy * dy);
+    var reach = STICK.reach * Math.min(canvas.clientWidth, canvas.clientHeight);
+    stick.x = ax + dx / length * reach;
+    stick.y = ay + dy / length * reach;
+    stick.down = true;
+    if (!was) sendMouse(canvas, "mousedown", ax, ay, 1);
+    sendMouse(canvas, "mousemove", stick.x, stick.y, 1);
+  }
+
+  /**
+   * 从两个文档跟踪 W/A/S/D：某一时刻只有拿到焦点的那个帧收得到按键。
+   * 游戏里的文本框（EditBox）正在输入时不抢按键。
+   */
+  function trackStickKey(event) {
+    var target = event.target;
+    var typing = target !== null
+      && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable === true);
+    if (typing || event.repeat === true || !DIRS.hasOwnProperty(event.code)) return;
+    held[event.code] = event.type === "keydown";
+    updateStick();
+  }
+
+  /** 丢掉所有按住的方向：失焦时可能再也等不到某个还按着的键的 keyup。 */
+  function releaseStick() {
+    held = {};
+    updateStick();
+  }
+
+  /**
+   * 触屏 → 鼠标。
+   *
+   * 引擎的触摸回调会 preventDefault，浏览器因此不会在点按后补发鼠标事件，
+   * 按鼠标写的游戏逻辑在手机上就收不到点击。这里把第一根手指翻译成鼠标：
+   * 按下 → mousedown，移动 → mousemove，抬起 → mouseup；
+   * 几乎没移动的抬起补一个 click，300 ms 内原地连点两次再补一个 dblclick。
+   * 后面的手指不拦，照常作为触摸交给引擎，「左摇杆 + 右开火键」的双指操作因此仍然成立。
+   */
+  var TAP_SLOP = 10;
+  var DOUBLE_TAP_MS = 300;
+  var DOUBLE_TAP_SLOP = 30;
+  var finger = { id: null, startX: 0, startY: 0, x: 0, y: 0, lastClickAt: 0, lastClickX: 0, lastClickY: 0 };
+
+  /**
+   * 监听挂在画布父节点的捕获阶段：先于引擎绑在画布上的触摸监听执行，
+   * 又晚于游戏自己挂在 window / document 上的监听，不会误伤它们。
+   */
+  function attachTouchBridge(canvas) {
+    var host = canvas.parentElement;
+    if (host === null) return;
+    ["touchstart", "touchmove", "touchend", "touchcancel"].forEach(function (type) {
+      host.addEventListener(type, function (event) { onTouch(event, canvas); }, { capture: true, passive: false });
     });
-    key.addEventListener("pointercancel", function () { release(key); });
-    key.addEventListener("pointerleave", function () { release(key); });
-    // A key that loses the pointer without a pointerup (drag off the button, or a
-    // context menu) must not stay held forever.
-    key.addEventListener("lostpointercapture", function () { release(key); });
+  }
+
+  /** 这个事件是否关于第一根手指；她抬起之后，下一根落下的手指重新成为第一根。 */
+  function ownTouch(event) {
+    var list = event.changedTouches;
+    var i;
+    if (event.type === "touchstart") {
+      // 同一个 touchstart 里落下了不止一根新手指：整包留给引擎。只认领其中一根的话，
+      // 整个事件都会被拦下，另一根手指的「按下」就被吞掉了。
+      if (finger.id !== null || list.length !== 1) return null;
+      return list[0];
+    }
+    if (finger.id === null) return null;
+    for (i = 0; i < list.length; i++) {
+      if (list[i].identifier === finger.id) return list[i];
+    }
+    return null;
+  }
+
+  function onTouch(event, canvas) {
+    var point = ownTouch(event);
+    // 不是第一根手指：原样留给引擎。
+    if (point === null) return;
+    finger.x = point.clientX;
+    finger.y = point.clientY;
+    if (event.type === "touchstart") {
+      finger.id = point.identifier;
+      finger.startX = finger.x;
+      finger.startY = finger.y;
+      sendMouse(canvas, "mousedown", finger.x, finger.y, 1);
+    } else if (event.type === "touchmove") {
+      sendMouse(canvas, "mousemove", finger.x, finger.y, 1);
+    } else {
+      finger.id = null;
+      sendMouse(canvas, "mouseup", finger.x, finger.y, 0);
+      if (event.type === "touchend") tap(canvas);
+      // 这次抬起也结束了摇杆在引擎里占着的同一个触点。按住方向键时点一下屏幕，
+      // 不重新按下的话摇杆此后只会收到 mousemove，要等按键组合变化才恢复。
+      stick.down = false;
+      updateStick();
+    }
+    // 这根手指已经翻译成鼠标：不再让引擎按触摸处理一遍（否则摇杆会锁到模拟出的 0 号触点上），
+    // 也不再让浏览器补发鼠标事件（否则点击会重复）。
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function tap(canvas) {
+    if (Math.max(Math.abs(finger.x - finger.startX), Math.abs(finger.y - finger.startY)) > TAP_SLOP) return;
+    var twice = Date.now() - finger.lastClickAt < DOUBLE_TAP_MS
+      && Math.max(Math.abs(finger.x - finger.lastClickX), Math.abs(finger.y - finger.lastClickY)) < DOUBLE_TAP_SLOP;
+    sendMouse(canvas, "click", finger.x, finger.y, 0, twice ? 2 : 1);
+    if (twice) sendMouse(canvas, "dblclick", finger.x, finger.y, 0, 2);
+    finger.lastClickAt = twice ? 0 : Date.now();
+    finger.lastClickX = finger.x;
+    finger.lastClickY = finger.y;
+  }
+
+  /**
+   * 把刚加载好的游戏帧接进输入映射。
+   *
+   * 监听挂在帧 window 的捕获阶段，先于引擎自己的画布监听执行，但不取代它：
+   * 纯键盘游戏照常原生收到按键。
+   */
+  function attachGame(frame) {
+    var win = null;
+    var canvas = null;
+    try {
+      win = frame.contentWindow;
+      canvas = frame.contentDocument === null ? null : frame.contentDocument.getElementById("GameCanvas");
+    } catch (error) {
+      return;
+    }
+    if (win === null) return;
+    win.addEventListener("keydown", trackStickKey, true);
+    win.addEventListener("keyup", trackStickKey, true);
+    win.addEventListener("blur", releaseStick);
+    // 真实鼠标和合成的鼠标共用引擎里的同一个指针：真实鼠标松开时会一并抬起摇杆，
+    // 方向键还按着就立刻重新按下。
+    win.addEventListener("mouseup", function () {
+      if (sending || !stick.down) return;
+      stick.down = false;
+      updateStick();
+    }, true);
+    if (canvas !== null) attachTouchBridge(canvas);
+    // 旧帧卸载时不会再送来那根手指的 touchend / touchcancel。不在这里清掉的话
+    // finger.id 会一直停在它身上，新帧里所有触摸都不再被认领，触摸转鼠标直到刷新页面都失效。
+    finger.id = null;
+    // 重建换上来的新游戏没见过"按住的键"对应的那次按下，补一次。
+    stick.down = false;
+    updateStick();
+  }
+
+  window.addEventListener("keydown", function (event) {
+    // 工具栏按钮拿到焦点后，空格会变成它自己的点击；这个键游戏要用。
+    if (event.code === "Space" && event.target !== null && event.target.tagName === "BUTTON") event.preventDefault();
+    forwardKey(event);
+    trackStickKey(event);
   });
+  window.addEventListener("keyup", function (event) {
+    forwardKey(event);
+    trackStickKey(event);
+  });
+  window.addEventListener("blur", releaseStick);
 
   // ---------------------------------------------------------------- events
 
@@ -864,7 +969,6 @@ const SCRIPT = `
 
   window.addEventListener("pagehide", function () {
     stopTicker();
-    Object.keys(timers).forEach(function (code) { clearInterval(timers[code]); });
   });
 })();
 `.trim()
@@ -894,29 +998,11 @@ export function renderDevicePage(options: DevicePageOptions): string {
   const locale = options.locale === 'en' ? 'en' : 'zh'
   const text = TEXT[locale]
 
-  const renderKey = (key: VirtualKey): string => {
-    const isFire = key.role === 'fire'
-    const cls = isFire ? 'cw-key cw-fire' : 'cw-key'
-    const label = attr(key.label[locale])
-    // Both attribute names are emitted on purpose. The design document's
-    // acceptance table names the hook `data-key`, while the implementation task
-    // that produced this module names it `data-k`; carrying both means neither
-    // the tests nor a later integration step has to guess which one is live.
-    const code = attr(key.code)
-    return `<div class="${cls}" data-k="${code}" data-key="${code}" role="button" tabindex="0" aria-label="${label}">${key.glyph}</div>`
-  }
-  // The d-pad keys live inside `.cw-dpad`; the fire key is a sibling of that
-  // box. Rendering them as one flat list is what let the fire circle overlap the
-  // d-pad, so the two groups are kept apart here as well as in the stylesheet.
-  const dpadKeys = VIRTUAL_KEYS.filter(key => key.role === 'dpad').map(renderKey).join('\n          ')
-  const fireKey = VIRTUAL_KEYS.filter(key => key.role === 'fire').map(renderKey).join('\n        ')
-
   const script = SCRIPT
     .replace('__GAME_BASE__', JSON.stringify(gameBase))
     .replace('__EVENTS__', JSON.stringify(events))
     .replace('__LAN__', JSON.stringify(lan))
     .replace('__LAN_STOP__', JSON.stringify(lanStop))
-    .replace('__REPEAT_MS__', String(REPEAT_INTERVAL_MS))
     .replace('__FADE_MS__', String(FADE_MS))
     .replace('__DESIGN_W__', String(width))
     .replace('__DESIGN_H__', String(height))
@@ -955,12 +1041,6 @@ ${STYLE}
         <iframe class="cw-frame" data-slot="b" title="game" allow="autoplay; fullscreen"></iframe>
       </div>
       <div class="cw-camera" aria-hidden="true"><span class="cw-camera-lens"></span></div>
-      <div class="cw-pad">
-        <div class="cw-dpad">
-          ${dpadKeys}
-        </div>
-        ${fireKey}
-      </div>
     </div>
   </div>
 </div>

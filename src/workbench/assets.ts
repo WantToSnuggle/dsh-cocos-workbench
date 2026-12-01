@@ -41,7 +41,7 @@
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { contentTypeFor } from '../preview/mime.js'
 import { WB_CODES, type WorkbenchCode } from './types.js'
@@ -309,9 +309,17 @@ function extensionOf(name: string): string | undefined {
   return name.slice(dot).toLowerCase()
 }
 
-/** `assets/scripts/x.ts` → `assets/scripts/x.ts` with `/` separators on every OS. */
-function toPosixPath(projectRoot: string, absolute: string): string {
-  return absolute.slice(resolve(projectRoot).length).split(sep).join('/').replace(/^\/+/, '')
+/**
+ * An absolute path under the real `assets/` directory → `assets/…` with `/` separators.
+ *
+ * Relative to `assetsReal`, not sliced off the project root: `absolute` is a
+ * `realpathSync` result, so a project reached through a junction (OneDrive
+ * redirects `Documents`) does not start with the root's own text, and slicing
+ * produced paths that began mid-directory (`ive/Documents/game/assets/…`).
+ */
+function toPosixPath(assetsReal: string, absolute: string): string {
+  const under = relative(assetsReal, absolute).split(sep).join('/')
+  return under === '' ? ASSETS_DIR : `${ASSETS_DIR}/${under}`
 }
 
 /** Directories before files, then by name; stable and locale-aware. */
@@ -349,8 +357,8 @@ export function listAssets(options: { projectRoot: string; path?: string | undef
     )
   }
 
-  const current = toPosixPath(projectRoot, absolute)
-  const assetsPath = toPosixPath(projectRoot, assetsReal)
+  const current = toPosixPath(assetsReal, absolute)
+  const assetsPath = toPosixPath(assetsReal, assetsReal)
   const parent = current === assetsPath ? null : parentOf(current, assetsPath)
 
   const dirents = readdirSync(absolute, { withFileTypes: true })
@@ -405,7 +413,7 @@ export function listAssets(options: { projectRoot: string; path?: string | undef
     const meta = readMeta(absolute, name)
     entries.push({
       name,
-      path: toPosixPath(projectRoot, full),
+      path: toPosixPath(assetsReal, full),
       kind,
       ...(kind === 'file' ? { size: stats.size } : {}),
       mtimeMs: stats.mtimeMs,

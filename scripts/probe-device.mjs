@@ -101,11 +101,12 @@ async function main() {
     check('GET /__device/ is 200', shell.status === 200, String(shell.status))
     check('the shell is served as HTML',
       (shell.headers['content-type'] ?? '').startsWith('text/html'), shell.headers['content-type'])
-    const keyCount = (shell.text.match(/data-key="/g) ?? []).length
-    check('the shell carries the five virtual keys', keyCount >= 5, `${keyCount} data-key attributes`)
-    for (const code of ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space']) {
-      check(`the shell has a button for ${code}`, shell.text.includes(`data-key="${code}"`))
-    }
+    check('the shell draws no on-screen keys',
+      !shell.text.includes('data-key="') && !shell.text.includes('class="cw-pad"'),
+      `${(shell.text.match(/data-key="/g) ?? []).length} data-key attributes`)
+    check('the shell carries the input mapping',
+      shell.text.includes('function forwardKey(') && shell.text.includes('function updateStick(') && shell.text.includes('function onTouch('),
+      'forwardKey / updateStick / onTouch present')
     check('the shell points its iframe at the injected game route',
       shell.text.includes(`${DEVICE_PREFIX}/game/`), `${DEVICE_PREFIX}/game/`)
     check('the shell subscribes to the event stream',

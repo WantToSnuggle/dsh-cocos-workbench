@@ -52,7 +52,9 @@ type WriteState = 'yes' | 'no' | 'failed' | 'skipped'
 
 /** Validate one path for one kind. */
 function validate(path: string | null, kind: 'cli' | 'engine'): ValidationView {
-  if (path === null) return { path: '', ok: false, version: null, reason: 'no path was given' }
+  // `null` 是「把这一项清掉」（见参数说明），不是一条待校验的路径；当成校验失败会让
+  // 清除永远写不进去，还回一句 "no path was given"。
+  if (path === null) return { path: '', ok: true, version: null, reason: null }
   const verdict = kind === 'cli' ? acceptCliCheckout(path) : acceptEngineRoot(path)
   return {
     path,

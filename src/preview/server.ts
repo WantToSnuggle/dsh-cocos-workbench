@@ -276,6 +276,8 @@ export class PreviewServer {
    */
   #lanServer: Server | undefined
   #lanPort = 0
+  /** 局域网监听绑定的那一个地址；`''` 表示没开。 */
+  #lanHost = ''
   #lanToken = ''
   #lanUrl: string | null = null
   #lanIdleTimer: NodeJS.Timeout | undefined
@@ -608,6 +610,11 @@ export class PreviewServer {
       // connection so the browser reports a failed load instead of a truncated one.
       response.destroy()
     })
+    // 客户端中途断开（刷新、换帧取消加载）时 pipe 只会解除管道，不会关掉源流：
+    // 不手动销毁，每个没传完的大文件就漏一个文件句柄，直到进程退出才释放。
+    response.on('close', () => {
+      if (!stream.destroyed) stream.destroy()
+    })
     stream.pipe(response)
   }
 
@@ -627,14 +634,11 @@ export class PreviewServer {
       this.#deviceError = event.errorLine ?? 'Build failed.'
     }
     if (this.#deviceStreams.size === 0) return
-    const frame = `data: ${JSON.stringify(event)}\n\n`
+    // 只发命名帧。壳同时挂了 `onmessage` 和按类型的监听，裸 `data:` 帧与命名帧各发
+    // 一份时，每个事件都会被处理两遍：一次 rebuilt 触发两次换帧，后一次把刚加载好的
+    // 游戏再重载一遍。只发命名帧，两种监听里只有按类型的那一个会响应。
     const named = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-    for (const stream of this.#deviceStreams) {
-      // Both frames are sent: `onmessage` catches the bare one, and the named
-      // one lets the shell listen per event type without parsing a discriminator.
-      stream.write(frame)
-      stream.write(named)
-    }
+    for (const stream of this.#deviceStreams) stream.write(named)
   }
 
   /** What the shell reports through `GET /__device/state`. */
@@ -689,6 +693,7 @@ export class PreviewServer {
     const bound = (server.address() as AddressInfo | null)?.port ?? 0
     this.#lanServer = server
     this.#lanPort = bound
+    this.#lanHost = address
     this.#lanToken = token
     this.#lanUrl = `http://${address}:${bound}${DEVICE_PREFIX}/?k=${token}`
     this.#armLanIdle()
@@ -704,6 +709,7 @@ export class PreviewServer {
     this.#lanUrl = null
     this.#lanToken = ''
     this.#lanPort = 0
+    this.#lanHost = ''
     if (this.#lanIdleTimer !== undefined) {
       clearTimeout(this.#lanIdleTimer)
       this.#lanIdleTimer = undefined
@@ -748,9 +754,50 @@ export class PreviewServer {
     this.#armLanIdle()
   }
 
+  /**
+   * 是否接受这次对手机壳路由的请求。
+   *
+   * 浏览器里的任何网页都能向 `127.0.0.1:<port>` 发请求：GET 的响应读不到，但一个
+   * 「简单 POST」不需要预检就会到达——不设防的话，一个陌生页面就能反复触发 Cocos 构建，
+   * 或者把局域网监听打开；DNS 重绑定则连 GET 的响应都读得到（`/state` 里带着
+   * 局域网链接和它的口令）。所以这里认两件事：
+   *
+   * - `Host` 必须是本服务实际监听的地址：回环监听认 `127.0.0.1` / `localhost`，局域网
+   *   监听只认它绑定的那一个地址。挡 DNS 重绑定。
+   * - 写请求若带了 `Origin`，必须与 `Host` 同源。挡跨站。不带 `Origin` 的调用方
+   *   （curl、脚本）只过第一条。
+   */
+  #deviceRequestAdmitted(request: IncomingMessage, write: boolean): boolean {
+    const host = (request.headers.host ?? '').trim().toLowerCase()
+    if (host === '') return false
+    const port = request.socket.localPort
+    const authority = (name: string): string =>
+      `${name.includes(':') && !name.startsWith('[') ? `[${name}]` : name}:${port}`
+    const allowed = new Set<string>()
+    if (this.#state === 'listening' && port === this.#port) {
+      for (const name of new Set([this.#host.toLowerCase(), '127.0.0.1', 'localhost'])) {
+        allowed.add(authority(name))
+      }
+    }
+    if (this.#lanServer !== undefined && port === this.#lanPort) allowed.add(authority(this.#lanHost))
+    if (!allowed.has(host)) return false
+    if (!write) return true
+    const origin = request.headers.origin
+    return origin === undefined || origin.trim().toLowerCase() === `http://${host}`
+  }
+
   async #handleDevice(request: IncomingMessage, response: ServerResponse, pathname: string): Promise<void> {
     const method = request.method ?? 'GET'
     const bodyless = method === 'HEAD'
+    if (!this.#deviceRequestAdmitted(request, method !== 'GET' && method !== 'HEAD')) {
+      this.#sendText(
+        response,
+        403,
+        'Refused: the Host does not name this server, or the request is cross-site.\n',
+        bodyless,
+      )
+      return
+    }
 
     if (pathname === `${DEVICE_PREFIX}/game` || pathname.startsWith(`${DEVICE_PREFIX}/game/`)) {
       if (method !== 'GET' && method !== 'HEAD') {
@@ -997,7 +1044,8 @@ export class PreviewServer {
     response.end(body)
   }
 
-  async #requestDeviceRebuild(request: IncomingMessage, response: ServerResponse): Promise<void> {    const callback = this.#requestBuild
+  async #requestDeviceRebuild(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const callback = this.#requestBuild
     if (callback === undefined) {
       const payload = Buffer.from(
         JSON.stringify({ ok: false, code: 'build.unavailable', message: 'This preview server was started without a build hook.' }),

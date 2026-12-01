@@ -1010,8 +1010,10 @@ function occurrences(haystack, needle) {
   // Both routes the design requires, called exactly as the Host serves them.
   check('5.6 the client lists candidates through GET /projects?sid=',
     clientSource.includes("api('/projects?sid=' + encodeURIComponent(session)"), null)
-  check('5.7 the client commits through POST /project',
-    clientSource.includes("api('/project', { method: 'POST', body: { path } })"), null)
+  // 带 `sid`：这条路由的响应就是一份 /state，工具开关是工作区级的，不带 sid 解析不出
+  // 工作区，面板会先整个闪成关闭态。
+  check('5.7 the client commits through POST /project, naming the session',
+    clientSource.includes("api('/project' + (session ? '?sid=' + encodeURIComponent(session) : ''), { method: 'POST', body: { path } })"), null)
   check('5.8 the commit refreshes the workbench state',
     /setState\(data\)[\s\S]{0,400}loadProjects\(session\)/.test(clientSource), null)
 

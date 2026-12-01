@@ -3,13 +3,10 @@
  *
  * ## Why a real browser, and why real game state
  *
- * The shell's whole job is to make a keyboard-only Cocos build playable by
- * synthesising `KeyboardEvent`s into an iframe's canvas. None of that can be
- * proven from the HTML string: whether the synthetic event actually reaches the
- * engine, whether the game moved, whether a bullet spawned — those are properties
- * of a live page. So this script boots headless Edge over a hand-written CDP
- * client, serves the shell and a real build from one throwaway origin, and reads
- * the *game's own* fields out of the page:
+ * 手机壳的职责是把桌面与触屏输入映射进 iframe 里游戏的画布：转发键盘、把 WASD 合成成摇杆拖动、
+ * 把触屏翻译成鼠标。这些都没法从 HTML 字符串里证明：合成的事件是否真的到达引擎、游戏是否动了、
+ * 子弹有没有发出去——都是活页面的属性。所以本脚本用手写的 CDP 客户端启动无头 Edge，
+ * 从同一个一次性源伺服手机壳和真实构建产物，并读*游戏自己的*字段：
  *
  *     cc.director.getScene() → walk children → getComponent('GameRoot')
  *         → root.player.y, root.bullets.length
@@ -17,13 +14,14 @@
  * A shell that renders perfectly but dispatches at the wrong target fails
  * assertion 3 instead of passing quietly.
  *
- * ## The control that makes assertion 5 meaningful
+ * ## 输入映射怎么验
  *
- * "Holding ▲ moves further than tapping ▲" is trivially true if the tap does
- * nothing. So the tap measurement is taken over the same 600 ms window with the
- * key released, and the assertion compares displacement, not presence: a shell
- * that only fires one `keydown` per press still passes, a shell that never
- * repeats still fails, and a shell that does nothing fails the tap check too.
+ * 键盘走真实按键（CDP `Input.dispatchKeyEvent`），并且先在壳自己的状态栏上点一下，
+ * 让焦点落在壳而不是游戏帧里——这样经过的才是「壳有焦点时转发按键」那条路。
+ * WASD → 摇杆在游戏画布上挂测试侧的捕获监听，记录到达画布的合成鼠标事件序列与坐标；
+ * 再在 `cc.systemEvent` 上挂监听，确认引擎把这些鼠标事件转成了触摸事件。
+ * 触屏 → 鼠标用合成的 TouchEvent 驱动，断言画布收到的
+ * mousedown / mousemove / mouseup / click / dblclick，以及第二根手指不被拦截。
  *
  * ## What is asserted about the frames
  *
@@ -61,7 +59,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { contentTypeFor } from '../lib/preview/mime.js'
-import { FADE_MS, PHONE_FRAME_RATIO, REPEAT_INTERVAL_MS, renderDevicePage } from '../lib/preview/device.js'
+import { FADE_MS, PHONE_FRAME_RATIO, renderDevicePage } from '../lib/preview/device.js'
 import { qrMatrix, qrPath } from '../lib/preview/qr.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -539,47 +537,29 @@ const SET_ORIENTATION = next => `(() => {
 })()`
 
 /**
- * Ask the browser which element is really under each key's centre.
+ * 视口里游戏画面的六个采样点上，最上层是不是活动游戏帧。
  *
- * This is the question a finger asks, and it is the one question the pointer
- * assertions below cannot ask: they call `dispatchEvent` on the button itself,
- * which skips hit testing entirely. That is exactly how the fire button came to
- * cover the upper-right of the d-pad — every dispatch-based assertion stayed
- * green while a real press on "up" fired a bullet. So the hit test is asserted
- * separately, against the browser's own answer.
+ * 屏幕按键曾经画在这里，它们的命中测试是"键盖住键"的回归防线。壳现在不在游戏上画任何东西，
+ * 所以问题简化成：画面中心、四个角、摇杆锚点处，最上层的元素是不是活动帧。
  */
-const READ_HITS = `(() => {
-  const nodes = Array.from(document.querySelectorAll('[data-k]'));
-  const rows = nodes.map(node => {
-    const code = node.getAttribute('data-k');
-    const rect = node.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const hit = document.elementFromPoint(cx, cy);
-    const owner = hit === null ? null : hit.closest('[data-k]');
+function overlayScript(stick) {
+  return `(() => {
+  const stage = document.getElementById('cw-stage');
+  if (stage === null) return [];
+  const rect = stage.getBoundingClientRect();
+  const points = [[0.5, 0.5], [0.02, 0.02], [0.98, 0.02], [0.02, 0.98], [0.98, 0.98], [${stick.x}, ${stick.y}]];
+  return points.map(([fx, fy]) => {
+    const hit = document.elementFromPoint(rect.left + rect.width * fx, rect.top + rect.height * fy);
+    const frame = hit === null ? null : hit.closest('.cw-frame');
     return {
-      code,
-      cx: Math.round(cx),
-      cy: Math.round(cy),
-      w: Math.round(rect.width),
-      h: Math.round(rect.height),
-      hitTag: hit === null ? null : hit.tagName,
-      hitKey: owner === null ? null : owner.getAttribute('data-k'),
+      fx,
+      fy,
+      onGame: frame !== null && frame.getAttribute('data-active') === 'true',
+      hit: hit === null ? null : String(hit.className),
     };
   });
-  const boxes = nodes.map(node => ({ code: node.getAttribute('data-k'), rect: node.getBoundingClientRect() }));
-  const intrusions = [];
-  for (const row of rows) {
-    for (const box of boxes) {
-      if (box.code === row.code) continue;
-      const r = box.rect;
-      if (row.cx >= r.left && row.cx <= r.right && row.cy >= r.top && row.cy <= r.bottom) {
-        intrusions.push(row.code + ' centre inside ' + box.code);
-      }
-    }
-  }
-  return { rows, intrusions };
 })()`
+}
 
 /**
  * Read the phone-link panel.
@@ -630,29 +610,136 @@ const CLICK_LAN_CLOSE = `(() => {
   return { ok: true };
 })()`
 
-/** Hold or tap one virtual key by driving real pointer events at the button. */
-function pointerScript(code, phase) {
-  return `(() => {
-    const button = document.querySelector('[data-k="${code}"]');
-    if (button === null) return { ok: false, why: 'no button' };
-    const rect = button.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    const type = ${JSON.stringify(phase)};
-    const event = new PointerEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      pointerId: 1,
-      pointerType: 'mouse',
-      isPrimary: true,
-      clientX: x,
-      clientY: y,
-      buttons: type === 'pointerup' ? 0 : 1,
+/**
+ * 在游戏画布和引擎的 `systemEvent` 上挂测试侧监听，记录到达那里的一切。
+ *
+ * 监听是测试加的，不是页面自带的：被测页面始终是发布的那一份。
+ * 鼠标事件按到达画布的原样记录；`cc.systemEvent` 上的监听记录引擎由这些鼠标事件生成的触摸事件——
+ * 这就是"合成的鼠标拖动能推动触摸摇杆"的证据。`cc.input` 在这版引擎的 cc 全局上并不存在，
+ * `systemEvent` 才是能从外面看到的那个入口。
+ * 画布级的触摸监听和引擎自己的触摸源在同一个位置：桥接必须让第一根手指到不了这里，
+ * 后来的手指照常到达。
+ */
+const WATCH_INPUT = `(() => {
+  ${FRAME_WINDOW}
+  if (frameWin === null) return 'no active frame';
+  const canvas = frameWin.document.getElementById('GameCanvas');
+  if (canvas === null) return 'no canvas';
+  const cc = frameWin.cc;
+  if (cc === undefined || cc.systemEvent === undefined || cc.SystemEventType === undefined) return 'no cc.systemEvent';
+  window.__cwMouse = [];
+  for (const type of ['mousedown', 'mousemove', 'mouseup', 'click', 'dblclick']) {
+    canvas.addEventListener(type, event => {
+      window.__cwMouse.push({
+        type,
+        x: Math.round(event.clientX * 100) / 100,
+        y: Math.round(event.clientY * 100) / 100,
+        buttons: event.buttons,
+        detail: event.detail,
+      });
+    }, true);
+  }
+  window.__cwDomTouch = [];
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    canvas.addEventListener(type, event => {
+      window.__cwDomTouch.push(type + ':' + Array.from(event.changedTouches).map(touch => touch.identifier).join(','));
+    }, true);
+  }
+  // systemEvent hands its listeners (touch, eventTouch); either carries the id and the UI location.
+  window.__cwTouch = [];
+  for (const type of ['touch-start', 'touch-move', 'touch-end']) {
+    cc.systemEvent.on(cc.SystemEventType[type.toUpperCase().replace(/-/g, '_')], (first, second) => {
+      const event = second !== undefined && typeof second.getUILocation === 'function' ? second : first;
+      const point = event.getUILocation();
+      window.__cwTouch.push({ type, id: event.getID(), x: Math.round(point.x * 10) / 10, y: Math.round(point.y * 10) / 10 });
     });
-    const returned = button.dispatchEvent(event);
-    return { ok: true, returned, defaultPrevented: event.defaultPrevented };
+  }
+  window.__cwCanvas = { w: canvas.clientWidth, h: canvas.clientHeight };
+  return true;
+})()`
+
+/** 读出 {@link WATCH_INPUT} 写下的三份日志。 */
+const READ_INPUT = `({
+  mouse: window.__cwMouse ?? null,
+  touch: window.__cwTouch ?? null,
+  domTouch: window.__cwDomTouch ?? null,
+  canvas: window.__cwCanvas ?? null,
+})`
+
+/** 清空日志，供下一组断言使用。 */
+const CLEAR_INPUT = `(() => { window.__cwMouse = []; window.__cwTouch = []; window.__cwDomTouch = []; })()`
+
+/**
+ * 用合成触摸事件驱动游戏画布。
+ *
+ * 每一步是一个触摸事件：`[type, id, fx, fy]`，位置用画布宽高的比例给出。
+ * 事件用游戏窗口自己的 `Touch` / `TouchEvent` 构造，目标就是画布本身。
+ */
+function touchScript(steps) {
+  return `(() => {
+    ${FRAME_WINDOW}
+    if (frameWin === null) return { ok: false, why: 'no active frame' };
+    const canvas = frameWin.document.getElementById('GameCanvas');
+    if (canvas === null) return { ok: false, why: 'no canvas' };
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    const live = new Map();
+    const out = [];
+    for (const [type, id, fx, fy] of ${JSON.stringify(steps)}) {
+      const x = fx * w;
+      const y = fy * h;
+      const point = new frameWin.Touch({
+        identifier: id, target: canvas, clientX: x, clientY: y, pageX: x + frameWin.scrollX, pageY: y + frameWin.scrollY,
+      });
+      if (type === 'touchstart') live.set(id, point);
+      const touches = Array.from(live.values());
+      if (type === 'touchend' || type === 'touchcancel') live.delete(id);
+      const event = new frameWin.TouchEvent(type, {
+        bubbles: true, cancelable: true, composed: true, touches, targetTouches: touches, changedTouches: [point],
+      });
+      canvas.dispatchEvent(event);
+      out.push({ type, id, consumed: event.defaultPrevented });
+    }
+    return { ok: true, out };
   })()`
+}
+
+/** 壳的状态栏在视口里的位置：点它一下，焦点就回到壳文档。 */
+const STATUS_RECT = `(() => {
+  const rect = document.getElementById('cw-status').getBoundingClientRect();
+  return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+})()`
+
+/** 焦点此刻在哪个文档：落在活动游戏帧上，还是在壳自己身上。 */
+const READ_FOCUS = `(() => {
+  const active = document.querySelector('.cw-frame[data-active="true"]');
+  const element = document.activeElement;
+  return { tag: element === null ? null : element.tagName, onGame: element === active };
+})()`
+
+/** 发一个真实的按键事件，由浏览器投递给当前有焦点的帧。 */
+async function pressKey(cdp, sessionId, type, code, key, keyCode) {
+  await cdp.send('Input.dispatchKeyEvent', { type, code, key, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode }, sessionId)
+}
+
+/**
+ * `log` 是否恰好就是期望的 `[type, x, y, buttons]` 序列。
+ *
+ * 容差 1.5px：游戏画布的 clientWidth / clientHeight 会在相邻两个整数之间抖动
+ * （引擎给画布定的尺寸和壳给 iframe 的小数尺寸对不齐，页面按下那一刻和测试事后读到的可能差 1px），
+ * 浏览器还会把合成鼠标事件的 clientX / clientY 取整到整数。对 500 多像素宽的画布，
+ * 这仍然是 0.3% 以内的几何校验。
+ */
+function samePoints(log, expected) {
+  return Array.isArray(log) && log.length === expected.length && expected.every(([type, x, y, buttons], index) => {
+    const row = log[index]
+    return row.type === type && Math.abs(row.x - x) < 1.5 && Math.abs(row.y - y) < 1.5 && row.buttons === buttons
+  })
+}
+
+/** 一行看完一份鼠标日志。 */
+function describe(log) {
+  return Array.isArray(log) ? log.map(row => `${row.type}@${row.x},${row.y}`).join(' | ') : 'null'
 }
 
 // ------------------------------------------------------------------ boot helpers
@@ -727,29 +814,6 @@ function inlineScript(html) {
 }
 
 /**
- * Index of the `</div>` that closes the `<div` starting at `start`.
- *
- * Keys are `<div>`s too, so the closing tag of the d-pad can only be found by
- * tracking nesting depth; `indexOf('</div>')` would stop at the first key and
- * report a fire button that sits inside the d-pad as if it were outside.
- */
-function matchingCloseDiv(html, start) {
-  const tag = /<\/?div\b/gi
-  tag.lastIndex = start
-  let depth = 0
-  let match
-  while ((match = tag.exec(html)) !== null) {
-    if (match[0][1] === '/') {
-      depth -= 1
-      if (depth === 0) return match.index
-    } else {
-      depth += 1
-    }
-  }
-  return -1
-}
-
-/**
  * Body of one `function name(...) { ... }` in `source`, braces included.
  *
  * A hand-rolled scan rather than a parser: the page script is ours, it contains
@@ -778,15 +842,18 @@ function count(haystack, needle) {
   return haystack.split(needle).length - 1
 }
 
+/** 发布页面自己声明的摇杆锚点与拖动距离，读不到时为 null。 */
+function stickAnchor() {
+  const match = /var STICK = \{ x: ([\d.]+), y: ([\d.]+), reach: ([\d.]+) \}/.exec(inlineScript(renderDevicePage({ designWidth: 960, designHeight: 640 })))
+  return match === null ? null : { x: Number(match[1]), y: Number(match[2]), reach: Number(match[3]) }
+}
+
 /**
- * Assertions that need no browser.
+ * 不需要浏览器的断言。
  *
- * These are not a substitute for the browser layer — they cannot prove a key
- * press reaches the engine. What they do prove is that the generated page
- * *contains the mechanism*: the dispatch target, the repeat timer, the three
- * pointer events, the two frames, the SSE subscription. A page whose comments
- * describe all of that but whose code does not implement it fails here, which
- * makes the browser layer's failures interpretable.
+ * 它们替代不了浏览器层——证明不了合成的事件到达了引擎。能证明的是生成的页面
+ * *包含这套机制*：转发目标、摇杆拖动、触屏桥接及其挂载方式、两个帧、SSE 订阅。
+ * 一个注释把这些都写了、代码却没实现的页面会在这里失败，浏览器层的失败因此变得可解释。
  */
 function runStaticChecks(zhOverride) {
   const zh = zhOverride ?? renderDevicePage({ designWidth: 960, designHeight: 640 })
@@ -795,109 +862,78 @@ function runStaticChecks(zhOverride) {
 
   check('S1. the page is one self-contained document with one inline script', script !== '', `script chars=${script.length}`)
 
-  // --- keys ---------------------------------------------------------------
+  // --- input mapping ------------------------------------------------------
   //
-  // Scoped to elements, not to the whole document: the stylesheet also mentions
-  // `[data-k="KeyW"]` to position each button, and a document-wide match would
-  // count those selectors as keys.
+  // 这里证明页面*包含*这套机制：壳不再画屏幕按键、按键转发到哪、摇杆拖动怎么合成、
+  // 触屏桥接怎么挂。合成的事件是否真的到达引擎，是浏览器层的问题。
 
-  const keyDivs = [...zh.matchAll(/<div[^>]*\bdata-k="([^"]+)"/g)].map(match => match[1])
   check(
-    'S2. five virtual keys are emitted, in dpad order',
-    keyDivs.join(',') === 'KeyW,KeyA,KeyS,KeyD,Space',
-    keyDivs.join(','),
+    'S2. no on-screen key is emitted any more',
+    !/<div[^>]*\bdata-k=/.test(zh) && !zh.includes('class="cw-pad"'),
+    'no [data-k] element, no .cw-pad',
+  )
+  const anchor = /var STICK = \{ x: ([\d.]+), y: ([\d.]+), reach: ([\d.]+) \}/.exec(script)
+  check(
+    'S3. the stick anchor sits in the lower-left quarter of the canvas and reaches out',
+    anchor !== null && Number(anchor[1]) < 0.3 && Number(anchor[2]) > 0.6 && Number(anchor[3]) > 0,
+    anchor === null ? 'STICK not found' : `x=${anchor[1]} y=${anchor[2]} reach=${anchor[3]}`,
+  )
+  const stick = functionBody(script, 'updateStick')
+  check(
+    'S3b. a held direction becomes a mouse drag: press at the anchor, move, release',
+    stick.includes('"mousedown"') && stick.includes('"mousemove"') && stick.includes('"mouseup"')
+      && stick.indexOf('"mousedown"') < stick.indexOf('"mousemove"'),
+    `updateStick chars=${stick.length}`,
+  )
+  const forward = functionBody(script, 'forwardKey')
+  check(
+    'S4. keys typed in the shell are forwarded to the game canvas',
+    forward.includes('activeCanvas()') && forward.includes('sendKey('),
+    `forwardKey chars=${forward.length}`,
+  )
+  const sendKey = functionBody(script, 'sendKey')
+  check(
+    'S4b. a forwarded key is a real KeyboardEvent carrying the code and the repeat flag',
+    sendKey.includes('new win.KeyboardEvent(') && sendKey.includes('code: code') && sendKey.includes('repeat: repeat === true'),
+    'new win.KeyboardEvent with code and repeat',
+  )
+  const attach = functionBody(script, 'attachGame')
+  check(
+    'S5. the game frame is watched in the capture phase, so WASD drives the stick while the game has focus',
+    attach.includes('addEventListener("keydown", trackStickKey, true)')
+      && attach.includes('addEventListener("keyup", trackStickKey, true)'),
+    `attachGame chars=${attach.length}`,
+  )
+  const bridge = functionBody(script, 'attachTouchBridge')
+  check(
+    'S5b. the touch bridge is attached in the capture phase and may cancel the event',
+    bridge.includes('{ capture: true, passive: false }')
+      && ['touchstart', 'touchmove', 'touchend', 'touchcancel'].every(name => bridge.includes(`"${name}"`)),
+    `attachTouchBridge chars=${bridge.length}`,
+  )
+  const onTouch = functionBody(script, 'onTouch')
+  check(
+    'S6. the first finger is translated into mouse events',
+    ['mousedown', 'mousemove', 'mouseup'].every(name => onTouch.includes(`"${name}"`)),
+    `onTouch chars=${onTouch.length}`,
   )
   check(
-    'S3. the design-document attribute name is emitted too',
-    [...zh.matchAll(/<div[^>]*\bdata-key="([^"]+)"/g)].map(match => match[1]).join(',') === 'KeyW,KeyA,KeyS,KeyD,Space',
-    'data-key present on all five',
+    'S6b. the translated finger is stopped before the engine and cancelled for the browser',
+    onTouch.includes('stopImmediatePropagation()') && onTouch.includes('preventDefault()'),
+    `stopImmediatePropagation=${onTouch.includes('stopImmediatePropagation()')} preventDefault=${onTouch.includes('preventDefault()')}`,
   )
-
-  // --- layout: the fire button lives beside the d-pad, never on top of it --
-  //
-  // Positioned with `left`/`top` it would inherit the d-pad's 132x132 box and
-  // its 72x72 circle would cover ▲. `position: relative` plus flex placement
-  // keeps it a sibling, which is what the live hit test in 1b then confirms.
-
-  const style = /<style>([\s\S]*?)<\/style>/.exec(zh)?.[1] ?? ''
-  const fireBlock = /\n\.cw-fire \{([\s\S]*?)\n\}/.exec(style)?.[1] ?? ''
+  const tapBody = functionBody(script, 'tap')
   check(
-    'S5b. the fire button is laid out beside the d-pad, not absolutely inside it',
-    fireBlock.includes('position: relative') && !/\bleft\s*:/.test(fireBlock) && !/\btop\s*:/.test(fireBlock),
-    `block chars=${fireBlock.length} relative=${fireBlock.includes('position: relative')}`,
+    'S6c. a still finger is a click and two in quick succession are a double click',
+    tapBody.includes('"click"') && tapBody.includes('"dblclick"') && tapBody.includes('DOUBLE_TAP_MS'),
+    `tap chars=${tapBody.length}`,
   )
-  // The markup half of the same claim: the d-pad element is closed before the
-  // fire button starts, so the circle is a sibling of the d-pad, not a child.
-  // Scoped to the body: the stylesheet also mentions `.cw-fire`, and a
-  // document-wide indexOf would find the rule before the element. The d-pad's
-  // own closing tag is found by counting nesting, because every key is itself a
-  // <div> — a plain indexOf('</div>') matches the first key and proves nothing.
-  const bodyHtml = /<body>([\s\S]*)<\/body>/.exec(zh)?.[1] ?? ''
-  const dpadStart = bodyHtml.indexOf('<div class="cw-dpad">')
-  const dpadClose = dpadStart === -1 ? -1 : matchingCloseDiv(bodyHtml, dpadStart)
-  const fireAt = bodyHtml.indexOf('cw-key cw-fire')
+  const load = functionBody(script, 'loadFirst')
+  const swapBody = functionBody(script, 'swapTo')
   check(
-    'S5c. the fire button is rendered outside the d-pad element',
-    dpadClose !== -1 && fireAt > dpadClose,
-    `dpad@${dpadStart} closes@${dpadClose} fire@${fireAt}`,
-  )
-
-  // --- pointer plumbing ---------------------------------------------------
-
-  const downHandler = /key\.addEventListener\("pointerdown", function \(event\) \{([\s\S]*?)\n  \}\);/.exec(script)?.[1] ?? ''
-  check(
-    'S4. pointerdown cancels the default so the page cannot scroll under the key',
-    downHandler.includes('preventDefault'),
-    `handler chars=${downHandler.length}`,
-  )
-  check(
-    'S5. all three pointer events are wired',
-    ['pointerdown', 'pointerup', 'pointercancel'].every(name => script.includes(`addEventListener("${name}"`)),
-    ['pointerdown', 'pointerup', 'pointercancel'].filter(n => !script.includes(`addEventListener("${n}"`)).join(',') || 'all three',
-  )
-
-  // --- dispatch target ----------------------------------------------------
-
-  const dispatch = functionBody(script, 'dispatchKey')
-  check(
-    'S6a. the dispatch target is the frame document, not this one',
-    dispatch.includes('contentDocument'),
-    `dispatchKey chars=${dispatch.length}`,
-  )
-  check(
-    'S6b. the dispatch target is the canvas by id',
-    dispatch.includes('getElementById("GameCanvas")'),
-    'getElementById("GameCanvas") inside dispatchKey',
-  )
-  check(
-    'S6c. the event is a real KeyboardEvent carrying the code',
-    dispatch.includes('new KeyboardEvent(') && dispatch.includes('code: code'),
-    'new KeyboardEvent with code',
-  )
-  check(
-    'S6d. the repeat flag is passed through',
-    dispatch.includes('repeat: repeat === true'),
-    'repeat: repeat === true',
-  )
-
-  // --- hold / release -----------------------------------------------------
-
-  const press = functionBody(script, 'press')
-  check(
-    'S7a. holding starts a repeat timer at the configured interval',
-    press.includes('setInterval') && press.includes('CONFIG.repeatMs'),
-    `press chars=${press.length}`,
-  )
-  check(
-    'S7b. the repeat is a keydown, not a keyup',
-    press.includes('dispatchKey(code, "keydown", true)'),
-    'repeat dispatches keydown with repeat=true',
-  )
-  const release = functionBody(script, 'release')
-  check(
-    'S7c. releasing clears the timer before sending keyup',
-    release.includes('clearInterval') && release.indexOf('clearInterval') < release.indexOf('keyup'),
-    `release chars=${release.length}`,
+    'S7. every frame that becomes active is wired into the mapping',
+    load.includes('attachGame(frame)') && swapBody.includes('attachGame(nextFrame)'),
+    'attachGame called from loadFirst and swapTo',
   )
 
   // --- two frames ---------------------------------------------------------
@@ -973,16 +1009,14 @@ function runStaticChecks(zhOverride) {
     bogus.includes(`--cw-ratio:${landscapeRatio}`) && bogus.includes('design: { w: 960, h: 640 }'),
     `fallback keeps --cw-ratio:${landscapeRatio}`,
   )
-  // The letterbox stage and the camera must be real DOM siblings inside the
-  // screen, in that order: stage first (behind), camera next, pad last.
+  // 游戏画面层和摄像头必须是屏幕里真实的同级 DOM，顺序固定：画面层在前（在下），摄像头在后。
   const shellBody = /<div class="cw-shell"[^>]*>([\s\S]*?)<div class="cw-lan"/.exec(zh)?.[1] ?? ''
   const stageAt = shellBody.indexOf('id="cw-stage"')
   const cameraAt = shellBody.indexOf('class="cw-camera"')
-  const padAt = shellBody.indexOf('class="cw-pad"')
   check(
     'S12d. the letterbox stage and camera exist in the right DOM order',
-    stageAt >= 0 && cameraAt > stageAt && padAt > cameraAt,
-    `stage@${stageAt} camera@${cameraAt} pad@${padAt}`,
+    stageAt >= 0 && cameraAt > stageAt,
+    `stage@${stageAt} camera@${cameraAt}`,
   )
   check(
     'S12e. fitStage computes the game ratio from the design size only',
@@ -1125,6 +1159,7 @@ function runNegativeControls() {
   let ratioCheck = []
   let cameraCheck = []
   let stageCheck = []
+  let bridgeCheck = []
   const quiet = console.log
   console.log = () => {}
   try {
@@ -1143,6 +1178,12 @@ function runNegativeControls() {
     const regressedStage = renderDevicePage({ designWidth: 960, designHeight: 640 })
       .replace('<div class="cw-stage" id="cw-stage">', '<div class="cw-stage" id="cw-stage-removed">')
     stageCheck = runStaticChecks(regressedStage)
+
+    // 桥接不拦主触点，是最隐蔽的回归：桌面上毫无症状，手机上摇杆才会锁错触点。
+    checkSink = []
+    const regressedBridge = renderDevicePage({ designWidth: 960, designHeight: 640 })
+      .replace('event.stopImmediatePropagation();', '')
+    bridgeCheck = runStaticChecks(regressedBridge)
   } finally {
     checkSink = checks
     console.log = quiet
@@ -1162,6 +1203,11 @@ function runNegativeControls() {
     'N3. negative control: removing the stage turns S12d red',
     stageCheck.some(entry => entry.label.startsWith('S12d') && !entry.ok),
     `regressed stage produced ${stageCheck.filter(e => !e.ok).length} red checks`,
+  )
+  check(
+    'N5. negative control: dropping the bridge stop turns S6b red',
+    bridgeCheck.some(entry => entry.label.startsWith('S6b') && !entry.ok),
+    `regressed bridge produced ${bridgeCheck.filter(e => !e.ok).length} red checks`,
   )
   for (const [label, path] of [
     ['verify-live-device.mjs', join(here, 'verify-live-device.mjs')],
@@ -1226,34 +1272,22 @@ async function main() {
     await waitForFrame(cdp, sessionId)
     await waitForEngine(cdp, sessionId, 'the engine inside the frame')
 
-    // ---------------------------------------------------------------- 1. keys
+    // ---------------------------------------------------------------- 1. no on-screen keys
 
     const shell0 = await cdp.evaluate(sessionId, READ_SHELL)
-    const expectedKeys = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space']
-    const missing = expectedKeys.filter(code => !shell0.keys.includes(code))
-    check('1. the page offers all five virtual keys', missing.length === 0, `keys=${shell0.keys.join(',')}`)
+    check('1. the shell draws no on-screen keys', shell0.keys.length === 0, `keys=${shell0.keys.join(',')}`)
 
-    // ---------------------------------------------------------------- 1b. hit testing
+    // ---------------------------------------------------------------- 1b. nothing over the game
 
-    // The pointer assertions further down dispatch straight at the button, so
-    // they pass even when another element is painted on top of it. A finger is
-    // not that forgiving: it hits whatever is topmost at that coordinate. This
-    // pair is the regression guard for a real defect where the 72x72 fire
-    // circle sat inside the 132x132 d-pad box and swallowed 6 of 9 sample points
-    // over ▲, so pressing "up" fired a bullet.
-    const hits = await cdp.evaluate(sessionId, READ_HITS)
-    const wrongOwner = hits.rows.filter(row => row.hitKey !== row.code)
+    // 问的是浏览器，不是从标记里推断：屏幕按键曾经就是吞掉游戏输入的那一层。
+    // 画面中心、四个角、摇杆锚点，最上层都必须是活动游戏帧。
+    const stick = stickAnchor()
+    const overlay = await cdp.evaluate(sessionId, overlayScript(stick))
+    const covered = overlay.filter(point => !point.onGame)
     check(
-      '1b. every virtual key owns its own centre point',
-      wrongOwner.length === 0,
-      wrongOwner.length === 0
-        ? hits.rows.map(row => `${row.code}@${row.cx},${row.cy} ${row.w}x${row.h}`).join(' | ')
-        : wrongOwner.map(row => `${row.code} centre hits ${row.hitKey ?? row.hitTag}`).join(', '),
-    )
-    check(
-      '1c. no key centre falls inside another key',
-      hits.intrusions.length === 0,
-      hits.intrusions.length === 0 ? 'no overlap' : hits.intrusions.join(', '),
+      '1b. nothing is painted over the game',
+      overlay.length === 6 && covered.length === 0,
+      covered.length === 0 ? '6/6 points reach the active frame' : covered.map(point => `${point.fx},${point.fy} hits ${point.hit}`).join(', '),
     )
 
     // ---------------------------------------------------------------- 2. origin
@@ -1269,102 +1303,173 @@ async function main() {
       `canvasReachable=${shell0.canvasReachable}`,
     )
 
-    // ---------------------------------------------------------------- 3. tap up
+    // ---------------------------------------------------------------- 3. keys reach the game
 
     const beforeUp = await cdp.evaluate(sessionId, READ_STATE)
     check('3a. the game exposes GameRoot state', beforeUp.found === true, `scene=${beforeUp.scene}`)
 
-    const downUp = await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerdown'))
+    // 先点一下壳自己的状态栏：要的是*壳*文档持有焦点而不是游戏帧，
+    // 这样按键走的才是用户点完「刷新」之后那条转发路径。
+    const status = await cdp.evaluate(sessionId, STATUS_RECT)
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: status.x, y: status.y, button: 'left', buttons: 1, clickCount: 1 }, sessionId)
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: status.x, y: status.y, button: 'left', buttons: 0, clickCount: 1 }, sessionId)
+    const focus = await cdp.evaluate(sessionId, READ_FOCUS)
     check(
-      '3b. pointerdown is consumed by the shell',
-      downUp.ok === true && downUp.defaultPrevented === true,
-      `returned=${downUp.returned} defaultPrevented=${downUp.defaultPrevented}`,
-    )
-    await sleep(150)
-    await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerup'))
-
-    const afterTap = await cdp.evaluate(sessionId, READ_STATE)
-    const tapDelta = (afterTap.playerY ?? 0) - (beforeUp.playerY ?? 0)
-    check(
-      '3c. tapping ▲ moves the tank up',
-      tapDelta > 0,
-      `y ${beforeUp.playerY} → ${afterTap.playerY} (Δ${tapDelta.toFixed(2)})`,
+      '3b. the shell document holds the focus, not the game frame',
+      focus.onGame === false,
+      `activeElement=${focus.tag}`,
     )
 
-    // ---------------------------------------------------------------- 4. fire
-
-    // Watched, not sampled. A bullet dies on the first brick it meets and the
-    // game filters dead bullets every frame, so a single reading after a fixed
-    // delay can legitimately see zero. The peak over the window answers the
-    // question the assertion asks: did pressing ● create one.
+    // 子弹数要看峰值而不是采样：子弹撞到第一块砖就没了，游戏每帧都会把死掉的滤掉，
+    // 固定延时后读一次完全可能读到 0。
     const beforeFire = await cdp.evaluate(sessionId, READ_STATE)
     const baselineBullets = beforeFire.bullets ?? 0
     let peakBullets = baselineBullets
-    await cdp.evaluate(sessionId, pointerScript('Space', 'pointerdown'))
+    await pressKey(cdp, sessionId, 'keyDown', 'KeyW', 'w', 87)
+    await pressKey(cdp, sessionId, 'keyDown', 'Space', ' ', 32)
     for (let tick = 0; tick < 8; tick++) {
       await sleep(60)
       const reading = await cdp.evaluate(sessionId, READ_STATE)
       const seen = reading.bullets ?? 0
       if (seen > peakBullets) peakBullets = seen
     }
-    await cdp.evaluate(sessionId, pointerScript('Space', 'pointerup'))
+    await pressKey(cdp, sessionId, 'keyUp', 'Space', ' ', 32)
+    await sleep(150)
+    await pressKey(cdp, sessionId, 'keyUp', 'KeyW', 'w', 87)
+
+    const afterHold = await cdp.evaluate(sessionId, READ_STATE)
+    const holdDelta = (afterHold.playerY ?? 0) - (beforeUp.playerY ?? 0)
     check(
-      '4. tapping ● spawns a bullet',
+      '3c. holding W with the shell focused moves the tank up',
+      holdDelta > 0,
+      `y ${beforeUp.playerY} → ${afterHold.playerY} (Δ${holdDelta.toFixed(2)})`,
+    )
+    check(
+      '3d. pressing Space with the shell focused spawns a bullet',
       peakBullets > baselineBullets,
       `bullets ${baselineBullets} → peak ${peakBullets} over 480ms`,
     )
-
-    // ---------------------------------------------------------------- 5. hold
-
-    // Instrument the frame's canvas from the test side, so "repeat" is counted
-    // rather than inferred from displacement. The listener is added by the test,
-    // not by the page: the page under test stays the shipped one.
-    await cdp.evaluate(sessionId, `(() => {
-      const active = document.querySelector('.cw-frame[data-active="true"]');
-      const doc = active === null ? null : active.contentDocument;
-      const canvas = doc === null ? null : doc.getElementById('GameCanvas');
-      if (canvas === null) return false;
-      window.__cwKeyLog = { down: 0, repeat: 0, up: 0 };
-      canvas.addEventListener('keydown', event => {
-        window.__cwKeyLog.down += 1;
-        if (event.repeat === true) window.__cwKeyLog.repeat += 1;
-      }, true);
-      canvas.addEventListener('keyup', () => { window.__cwKeyLog.up += 1; }, true);
-      return true;
-    })()`)
-
-    // Same 600 ms window as the tap measurement above, so the comparison is
-    // "one keydown vs many" rather than "a long press vs a short one".
-    const beforeHold = await cdp.evaluate(sessionId, READ_STATE)
-    await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerdown'))
-    await sleep(600)
-    await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerup'))
-    const afterHold = await cdp.evaluate(sessionId, READ_STATE)
-    const holdDelta = (afterHold.playerY ?? 0) - (beforeHold.playerY ?? 0)
     check(
-      '5a. holding ▲ moves the tank',
-      holdDelta > 0,
-      `y ${beforeHold.playerY} → ${afterHold.playerY} (Δ${holdDelta.toFixed(2)})`,
+      '3e. releasing the keys clears them in the game',
+      afterHold.keys === 0,
+      `held keys in game=${afterHold.keys}`,
     )
-    const keyLog = await cdp.evaluate(sessionId, 'window.__cwKeyLog ?? null')
-    // 600 ms at 100 ms per repeat is 5–6 repeats; the floor of 3 leaves room for
-    // a slow first frame without letting a shell that never repeats pass.
+
+    // ---------------------------------------------------------------- 4. WASD → joystick
+
+    // 摇杆是一次合成的鼠标拖动，所以在它经过的两个边界上验证：
+    // 到达游戏画布的鼠标事件（测试侧监听），以及引擎由这些鼠标事件生成的触摸事件（`cc.input`）。
+    const watching = await cdp.evaluate(sessionId, WATCH_INPUT)
+    check('4a. the game canvas and cc.systemEvent are being watched', watching === true, String(watching))
+
+    // 画布尺寸和日志一起读：期望坐标必须按事件派发那一刻的画布来算。
+    await cdp.evaluate(sessionId, CLEAR_INPUT)
+    await pressKey(cdp, sessionId, 'keyDown', 'KeyW', 'w', 87)
+    const afterW = await cdp.evaluate(sessionId, READ_INPUT)
+    const canvasSize = afterW.canvas
+    const anchor = { x: stick.x * canvasSize.w, y: stick.y * canvasSize.h }
+    const reach = stick.reach * Math.min(canvasSize.w, canvasSize.h)
+    // 每个 CSS 像素对应多少 UI 单位：SHOW_ALL 把 960 宽的设计分辨率铺满画布。
+    const uiScale = 960 / canvasSize.w
+    const wantW = [['mousedown', anchor.x, anchor.y, 1], ['mousemove', anchor.x, anchor.y - reach, 1]]
     check(
-      '5b. holding repeats the keydown with repeat:true',
-      keyLog !== null && keyLog.repeat >= 3,
-      `down=${keyLog === null ? 'null' : keyLog.down} repeat=${keyLog === null ? 'null' : keyLog.repeat} up=${keyLog === null ? 'null' : keyLog.up}`,
+      '4b. W presses the stick at the lower-left anchor and drags it up',
+      samePoints(afterW.mouse, wantW),
+      `${describe(afterW.mouse)}; want ${JSON.stringify(wantW)}; canvas ${JSON.stringify(canvasSize)}`,
     )
-    const referenceDelta = Math.abs(tapDelta) > 0.01 ? Math.abs(tapDelta) : 1
+    // 期望位移从鼠标日志里读，而不是从锚点公式再算一遍：那样的话坐标取整会混进误差里。
+    const [press, drag] = afterW.mouse
     check(
-      '5c. holding moves further than a single press',
-      holdDelta > referenceDelta,
-      `hold Δ${holdDelta.toFixed(2)} vs press Δ${tapDelta.toFixed(2)} (repeat every ${REPEAT_INTERVAL_MS}ms)`,
+      '4c. the engine turns that drag into a touch that moves up by the same distance',
+      afterW.touch.length === 2
+        && afterW.touch[0].type === 'touch-start' && afterW.touch[1].type === 'touch-move'
+        && Math.abs(afterW.touch[1].x - afterW.touch[0].x) < 0.5
+        && Math.abs((afterW.touch[1].y - afterW.touch[0].y) - (press.y - drag.y) * uiScale) < 1,
+      JSON.stringify(afterW.touch),
     )
-    const keysAfterRelease = await cdp.evaluate(sessionId, READ_STATE)
+    // 日志是累加的：每一步只比对上一步之后新增的行。
+    await pressKey(cdp, sessionId, 'keyDown', 'KeyD', 'd', 68)
+    const afterWD = await cdp.evaluate(sessionId, READ_INPUT)
+    const diagonal = reach / Math.sqrt(2)
+    const wantWD = [['mousemove', anchor.x + diagonal, anchor.y - diagonal, 1]]
     check(
-      '5d. releasing the key clears it in the game',
-      keysAfterRelease.keys === 0,
-      `held keys in game=${keysAfterRelease.keys}`,
+      '4d. adding D steers diagonally without pressing again',
+      samePoints(afterWD.mouse.slice(afterW.mouse.length), wantWD),
+      `${describe(afterWD.mouse)}; want ${JSON.stringify(wantWD)}`,
+    )
+    await pressKey(cdp, sessionId, 'keyUp', 'KeyW', 'w', 87)
+    const afterWUp = await cdp.evaluate(sessionId, READ_INPUT)
+    const wantWUp = [['mousemove', anchor.x + reach, anchor.y, 1]]
+    check(
+      '4e. releasing W while D is held steers right',
+      samePoints(afterWUp.mouse.slice(afterWD.mouse.length), wantWUp),
+      `${describe(afterWUp.mouse)}; want ${JSON.stringify(wantWUp)}`,
+    )
+    await pressKey(cdp, sessionId, 'keyUp', 'KeyD', 'd', 68)
+    const afterAllUp = await cdp.evaluate(sessionId, READ_INPUT)
+    const wantAllUp = [['mouseup', anchor.x + reach, anchor.y, 0]]
+    check(
+      '4f. releasing the last key lifts the stick where it stood',
+      samePoints(afterAllUp.mouse.slice(afterWUp.mouse.length), wantAllUp),
+      `${describe(afterAllUp.mouse)}; want ${JSON.stringify(wantAllUp)}`,
+    )
+    check(
+      '4g. the engine sees the touch end, and every synthesized touch carries id 0',
+      afterAllUp.touch.at(-1)?.type === 'touch-end' && afterAllUp.touch.every(entry => entry.id === 0),
+      JSON.stringify(afterAllUp.touch),
+    )
+
+    // ---------------------------------------------------------------- 5. touch → mouse
+
+    // 点一下、双击窗口内原地再点一下、一次移动得太远不算点击的拖动，
+    // 最后是第一根手指还按着时落下第二根手指。
+    await cdp.evaluate(sessionId, CLEAR_INPUT)
+    const touches = await cdp.evaluate(sessionId, touchScript([
+      ['touchstart', 1, 0.5, 0.5], ['touchend', 1, 0.5, 0.5],
+      ['touchstart', 1, 0.5, 0.5], ['touchend', 1, 0.5, 0.5],
+      ['touchstart', 2, 0.3, 0.3], ['touchmove', 2, 0.4, 0.3], ['touchend', 2, 0.4, 0.3],
+      ['touchstart', 3, 0.6, 0.6], ['touchstart', 4, 0.7, 0.7],
+      ['touchmove', 4, 0.72, 0.7], ['touchend', 4, 0.72, 0.7], ['touchend', 3, 0.6, 0.6],
+    ]))
+    check('5a. the touch script ran against the canvas', touches.ok === true, JSON.stringify(touches.out ?? touches))
+    const bridge = await cdp.evaluate(sessionId, READ_INPUT)
+    const at = (fx, fy) => [fx * bridge.canvas.w, fy * bridge.canvas.h]
+    const wantTap = [['mousedown', ...at(0.5, 0.5), 1], ['mouseup', ...at(0.5, 0.5), 0], ['click', ...at(0.5, 0.5), 0]]
+    check(
+      '5b. the first finger becomes a mouse: down, up, click',
+      samePoints(bridge.mouse.slice(0, 3), wantTap),
+      `${describe(bridge.mouse)}; want ${JSON.stringify(wantTap)}`,
+    )
+    check(
+      '5c. the second tap in place becomes a double click',
+      bridge.mouse[3]?.type === 'mousedown' && bridge.mouse[4]?.type === 'mouseup'
+        && bridge.mouse[5]?.type === 'click' && bridge.mouse[5]?.detail === 2
+        && bridge.mouse[6]?.type === 'dblclick' && bridge.mouse[6]?.detail === 2,
+      describe(bridge.mouse),
+    )
+    const wantDrag = [['mousedown', ...at(0.3, 0.3), 1], ['mousemove', ...at(0.4, 0.3), 1], ['mouseup', ...at(0.4, 0.3), 0]]
+    check(
+      '5d. a drag becomes mousemove and lifts without a click',
+      samePoints(bridge.mouse.slice(7, 10), wantDrag),
+      `${describe(bridge.mouse)}; want ${JSON.stringify(wantDrag)}; canvas ${JSON.stringify(bridge.canvas)}`,
+    )
+    const wantSecond = [['mousedown', ...at(0.6, 0.6), 1], ['mouseup', ...at(0.6, 0.6), 0], ['click', ...at(0.6, 0.6), 0]]
+    check(
+      '5e. a later finger adds no mouse events; the first lifting still ends in a click',
+      samePoints(bridge.mouse.slice(10), wantSecond) && bridge.mouse.length === 13,
+      `${describe(bridge.mouse)}; want ${JSON.stringify(wantSecond)}`,
+    )
+    check(
+      '5f. the engine receives each translated press as one simulated touch',
+      bridge.touch.map(entry => entry.type).join(',')
+        === 'touch-start,touch-end,touch-start,touch-end,touch-start,touch-move,touch-end,touch-start,touch-end'
+        && bridge.touch.every(entry => entry.id === 0),
+      JSON.stringify(bridge.touch),
+    )
+    check(
+      '5g. the first finger never reaches canvas-level touch listeners; later fingers do',
+      JSON.stringify(bridge.domTouch) === '["touchstart:4","touchmove:4","touchend:4"]',
+      JSON.stringify(bridge.domTouch),
     )
 
     // ---------------------------------------------------------------- 6. real-device shell + letterbox
@@ -1392,8 +1497,8 @@ async function main() {
       shell0.cameraVisible === true && shell0.cameraPointerEvents === 'none'
         && shell0.cameraWidth !== null && shell0.cameraWidth < 24
         && shell0.cameraHeight !== null && shell0.cameraHeight > 40
-        && shell0.cameraRightOffset !== null && shell0.cameraRightOffset < 16,
-      `visible=${shell0.cameraVisible} ${shell0.cameraWidth}x${shell0.cameraHeight} right=${shell0.cameraRightOffset} pointer=${shell0.cameraPointerEvents}`,
+        && shell0.cameraLeftOffset !== null && shell0.cameraLeftOffset < 16,
+      `visible=${shell0.cameraVisible} ${shell0.cameraWidth}x${shell0.cameraHeight} left=${shell0.cameraLeftOffset} pointer=${shell0.cameraPointerEvents}`,
     )
     const portraitSwitch = await cdp.evaluate(sessionId, SET_ORIENTATION('portrait'))
     await sleep(200)
@@ -1409,19 +1514,19 @@ async function main() {
       `shell ${shellPortrait.ratio === null ? 'null' : shellPortrait.ratio.toFixed(4)} vs ${PHONE_FRAME_RATIO.portrait.toFixed(4)}; stage ${shellPortrait.stageRatio === null ? 'null' : shellPortrait.stageRatio.toFixed(4)}`,
     )
     check(
-      '6d. the camera moves to a top-left horizontal notch in portrait',
+      '6d. the camera moves to a top-centred horizontal notch in portrait',
       shellPortrait.cameraVisible === true && shellPortrait.cameraHeight !== null
         && shellPortrait.cameraHeight < 34 && shellPortrait.cameraWidth !== null
-        && shellPortrait.cameraWidth > 64 && shellPortrait.cameraLeftOffset !== null
-        && shellPortrait.cameraLeftOffset < 20 && shellPortrait.cameraTopOffset !== null
+        && shellPortrait.cameraWidth > 64 && shellPortrait.cameraCentredX !== null
+        && shellPortrait.cameraCentredX < 1.5 && shellPortrait.cameraTopOffset !== null
         && shellPortrait.cameraTopOffset < 20,
-      `${shellPortrait.cameraWidth}x${shellPortrait.cameraHeight} left=${shellPortrait.cameraLeftOffset} top=${shellPortrait.cameraTopOffset}`,
+      `${shellPortrait.cameraWidth}x${shellPortrait.cameraHeight} centreOffsetX=${shellPortrait.cameraCentredX} top=${shellPortrait.cameraTopOffset}`,
     )
-    const hitsPortrait = await cdp.evaluate(sessionId, READ_HITS)
+    const overlayPortrait = await cdp.evaluate(sessionId, overlayScript(stick))
     check(
-      '6d. the camera never steals a virtual key press after rotation',
-      hitsPortrait.rows.every(row => row.hitKey === row.code) && hitsPortrait.intrusions.length === 0,
-      `wrong owners=${hitsPortrait.rows.filter(row => row.hitKey !== row.code).length}`,
+      '6d. nothing is painted over the game after rotation',
+      overlayPortrait.length === 6 && overlayPortrait.every(point => point.onGame),
+      `${overlayPortrait.filter(point => point.onGame).length}/6 points reach the active frame`,
     )
     const landscapeSwitch = await cdp.evaluate(sessionId, SET_ORIENTATION('landscape'))
     await sleep(200)

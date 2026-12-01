@@ -17,6 +17,7 @@
 import { describeReclaim, reclaimEngines } from '../reclaim.js'
 import type { Gate } from '../gating/gate.js'
 import { workspaceKey } from '../gating/store.js'
+import { getPreviewManager } from '../preview/manager.js'
 import {
   defineRoute,
   readBody,
@@ -143,6 +144,10 @@ export function registerToolsRoutes(ctx: WebServerContext, gate: Gate): () => vo
       }
 
       gate.setWorkspaceEnabled(workspace.key, enabled)
+      // 关掉开关的同时收掉预览（进程内的 HTTP 服务，便宜）：关闭态不再画预览，留着就是
+      // 一个面板看不见、资源一变还自动重建的孤儿。只靠面板自己收不够——面板刷新后不记得
+      // 有这个预览。守护进程不在这里动，那仍是 `POST /engine/stop` 的事。
+      if (!enabled) await getPreviewManager()?.stop()
       // 响应就是新的 `/state`：面板拿到即可画，不必再拉一次。
       return { ok: true as const, data: await statePayload(ctx, gate, sid) }
     },

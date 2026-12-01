@@ -13,8 +13,8 @@
  *      with title "Cocos 工作台", and the three controls (参数, 资源, live toggle) are visible.
  *   4. Pressing ▶ 运行 starts preview; an iframe with the game loads and the
  *      engine canvas becomes non-zero.
- *   5. The live preview's five virtual keys (W/A/S/D/Space) exist and respond
- *      to real pointer events; /__device/events records the taps.
+ *   5. The live phone shell draws no on-screen keys; pressing W is mapped into a
+ *      joystick drag that arrives at the game canvas as synthetic mouse events.
  *   Screenshots are written to .qa-artifacts/right-tab-*.png.
  */
 import { spawn } from 'node:child_process'
@@ -285,7 +285,7 @@ try {
   }
   // DOM click is used for the app action: real pointer events on the run button
   // were observed to be swallowed by the sidebar frame, and the RTL under test
-  // is the tab registration / preview wiring. Virtual keys below use real input.
+  // is the tab registration / preview wiring. 下面的输入映射用的是真实按键。
   const runBtn = await cdp.eval(`(() => { const b=Array.from(document.querySelectorAll('.cw-root button')).find(n=>/▶ 运行|重新运行/.test(n.textContent||'')); if(!b) return null; const label=b.textContent.trim(); b.click(); return {text:label} })()`)
   check('run button is available', !!runBtn, runBtn?.text || 'none')
   await sleep(1500)
@@ -351,26 +351,33 @@ try {
     const canvas = await waitFor(dev, canvasExpr, 60000, 'game canvas in device shell')
     check('game canvas has non-zero size', canvas.w > 0 && canvas.h > 0, `${canvas.w}x${canvas.h} (${canvas.src})`)
 
-    // five virtual keys in the shell document.
-    await waitFor(dev, `document.querySelectorAll('[data-k]').length >= 5`, 30000, 'virtual keys')
+    await waitFor(dev, `document.querySelector('.cw-screen') !== null && document.querySelectorAll('[data-k]').length === 0`, 30000, 'phone shell without on-screen keys')
     const keys = await dev.eval(`Array.from(document.querySelectorAll('[data-k]')).map(n => n.getAttribute('data-k'))`)
-    check('five virtual keys W/A/S/D/Space are present', ['KeyW','KeyA','KeyS','KeyD','Space'].every(k => keys.includes(k)), keys.join(','))
+    check('the phone shell draws no on-screen keys', keys.length === 0, keys.join(','))
 
-    // real pointer input on W: pointerdown sets data-held, pointerup clears it.
-    const keyRect = await dev.eval(`(() => { const k=document.querySelector('[data-k="KeyW"]'); k.scrollIntoView({block:'center'}); const r=k.getBoundingClientRect(); return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2),w:r.width,h:r.height} })()`)
-    console.log('KeyW rect', JSON.stringify(keyRect))
-    // Send pointerdown/up directly at the button via CDP with the correct
-    // pointer coordinates; pointerdown sets data-held=true and pointerup clears.
-    await dev.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: keyRect.x, y: keyRect.y })
-    await dev.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: keyRect.x, y: keyRect.y, button: 'left', buttons: 1, clickCount: 1 })
-    await sleep(500)
-    const held = await dev.eval(`document.querySelector('[data-k="KeyW"]')?.getAttribute('data-held') === 'true'`).catch(() => false)
-    check('virtual key W responds to a real pointer press (data-held)', held === true, `data-held=${held}; rect=${JSON.stringify(keyRect)}`)
-    await dev.shot('right-tab-5-virtual-key.png')
-    await dev.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: keyRect.x, y: keyRect.y, button: 'left', buttons: 0, clickCount: 1 })
+    // WASD → 摇杆：先在游戏画布上挂监听记录到达的合成鼠标事件，再用真实按键按 W。
+    await dev.eval(`(() => {
+      const inner = Array.from(document.querySelectorAll('iframe')).find(f => /\\/game\\//.test(f.getAttribute('src') || ''));
+      const c = inner?.contentDocument?.getElementById('GameCanvas');
+      window.__cwMouse = [];
+      for (const type of ['mousedown', 'mousemove', 'mouseup']) {
+        c.addEventListener(type, e => window.__cwMouse.push(type + '@' + e.clientX + ',' + e.clientY), true);
+      }
+      window.__cwCanvas = { w: c.clientWidth, h: c.clientHeight };
+    })()`)
+    await dev.send('Input.dispatchKeyEvent', { type: 'keyDown', code: 'KeyW', key: 'w', windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 })
     await sleep(300)
-    const released = await dev.eval(`document.querySelector('[data-k="KeyW"]')?.getAttribute('data-held') !== 'true'`).catch(() => false)
-    check('virtual key W releases after pointerup', released === true, `released=${released}`)
+    await dev.send('Input.dispatchKeyEvent', { type: 'keyUp', code: 'KeyW', key: 'w', windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 })
+    await sleep(200)
+    const mouse = await dev.eval(`window.__cwMouse`)
+    const size = await dev.eval(`window.__cwCanvas`)
+    const rows = (mouse ?? []).map(row => { const [type, at] = row.split('@'); const [x, y] = at.split(',').map(Number); return { type, x, y } })
+    check('pressing W drags a virtual stick up from the lower-left of the game canvas',
+      rows.length === 3 && rows[0].type === 'mousedown' && rows[1].type === 'mousemove' && rows[2].type === 'mouseup'
+        && Math.abs(rows[0].x - 0.17 * size.w) < 2 && Math.abs(rows[0].y - 0.78 * size.h) < 2
+        && Math.abs(rows[1].x - rows[0].x) < 2 && rows[1].y < rows[0].y - 0.2 * Math.min(size.w, size.h),
+      JSON.stringify(mouse))
+    await dev.shot('right-tab-5-input-mapping.png')
   } finally {
     if (devCdp) devCdp.close()
   }

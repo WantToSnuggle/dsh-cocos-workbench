@@ -16,6 +16,7 @@
  * @module dsh-cocos-workbench/env/toolchain
  */
 
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDirectory, isFile, readJsonFile, asRecord } from './fs-util.js'
 import type { ToolchainCheck } from './types.js'
@@ -63,12 +64,24 @@ export function essentialTools(): string[] {
 }
 
 /**
- * Probe `<cliRoot>/static/tools`.
+ * Whether one tool counts as installed.
  *
- * A tool counts as installed when its entry exists as a directory *or* a file:
- * `unzip.exe` is a bare file, and packaged builds have historically shipped
- * both shapes.
+ * A file counts (`unzip.exe` is a bare file, and packaged builds have
+ * historically shipped both shapes). A directory only counts when it is not
+ * empty: `download-tools` creates the directory before it extracts, so an
+ * interrupted run leaves a bare folder behind and must not read as complete.
  */
+function toolPresent(path: string): boolean {
+  if (isFile(path)) return true
+  if (!isDirectory(path)) return false
+  try {
+    return readdirSync(path).length > 0
+  } catch {
+    return false
+  }
+}
+
+/** Probe `<cliRoot>/static/tools`. */
 export function resolveToolchain(cliRoot: string): ToolchainCheck {
   const root = join(cliRoot, 'static', 'tools')
   const manifestPath = join(root, 'manifest.json')
@@ -79,12 +92,12 @@ export function resolveToolchain(cliRoot: string): ToolchainCheck {
 
   for (const tool of essential) {
     const path = join(root, tool)
-    if (isDirectory(path) || isFile(path)) installed.push(tool)
+    if (toolPresent(path)) installed.push(tool)
     else missing.push(tool)
   }
   for (const tool of OPTIONAL) {
     const path = join(root, tool)
-    if (isDirectory(path) || isFile(path)) extras.push(tool)
+    if (toolPresent(path)) extras.push(tool)
   }
 
   const manifestPresent = isFile(manifestPath)

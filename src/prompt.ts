@@ -92,11 +92,13 @@ export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
   },
   {
     id: 'toolchain-missing',
-    symptom: '`static/tools` is incomplete, or a build fails late on a missing executable',
-    cause: 'The CLI toolchain download never ran, or was interrupted halfway.',
-    fix: 'run `npm run setup:cli` in the cocos-cli checkout (it downloads the toolchain too), or '
-      + '`npm run download-tools` to refresh `static/tools` alone',
-    automatic: '`cocos_doctor` names the missing tools and suggests `download-tools`.',
+    symptom: 'a build fails late on a missing executable (texture compression or lightmap baking)',
+    cause: 'The CLI toolchain download never ran, or was interrupted halfway. It is optional: builds that '
+      + 'use neither feature run without it.',
+    fix: 'ask the user first, then run `npm run download-tools` in the cocos-cli checkout (roughly 500 MB); '
+      + '`npm run setup:cli` downloads it too',
+    automatic: '`cocos_doctor` names the missing tools and marks the repair optional: an incomplete '
+      + '`static/tools` alone is a warning, not something to fix unasked.',
   },
   {
     id: 'empty-project',

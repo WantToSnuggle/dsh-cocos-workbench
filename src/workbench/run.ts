@@ -22,7 +22,7 @@ import { join, resolve, sep } from 'node:path'
 
 import { DEFAULT_BUILD_TIMEOUT_MS, getBuildManager, requireBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
-import { requirePreviewManager } from '../preview/manager.js'
+import { isPlatformId, requirePreviewManager } from '../preview/manager.js'
 import { resolveProjectPath } from '../tools/project.js'
 import { getSessionState } from './routes.js'
 import { WB_CODES } from './types.js'
@@ -201,16 +201,18 @@ async function fileMtime(path: string): Promise<number | null> {
  */
 export async function checkFreshness(projectPath: string, platform: string): Promise<FreshnessVerdict> {
   const indexMtimeMs = await fileMtime(join(projectPath, 'build', platform, 'index.html'))
+  const assetsMtimeMs = await newestMtime(join(projectPath, 'assets'))
   if (indexMtimeMs === null) {
+    // `assetsMtimeMs` 照常算出来：没有产物时 anti-loop 规则要靠它判断「失败之后资源
+    // 改过没有」。以前这里直接给 0，上一次失败的 finishedAt 恒大于它，新项目首建
+    // 失败后无论怎么改资源，点「运行」都只回那次旧失败，永远不会重建。
     return {
       needsBuild: true,
       reason: `no build output at build/${platform}/index.html`,
       indexMtimeMs: null,
-      assetsMtimeMs: 0,
+      assetsMtimeMs,
     }
   }
-
-  const assetsMtimeMs = await newestMtime(join(projectPath, 'assets'))
   if (assetsMtimeMs > indexMtimeMs) {
     return {
       needsBuild: true,
@@ -245,7 +247,17 @@ export function resolveRunProject(requested: string | undefined): string {
 export function resolveRunPlatform(requested: string | undefined): string {
   const candidate = requested ?? getSessionState().platform
   const trimmed = candidate.trim()
-  return trimmed === '' ? DEFAULT_RUN_PLATFORM : trimmed
+  const platform = trimmed === '' ? DEFAULT_RUN_PLATFORM : trimmed
+  // 平台会被直接拼成 build/<platform>（产物目录、构建日志名都用它）：带分隔符或以点
+  // 开头的值不是平台，而是一条通往项目之外的路径。
+  if (!isPlatformId(platform)) {
+    throw new RunRejectedError(
+      WB_CODES.settingsInvalid,
+      `"${platform}" is not a platform id. A platform names one directory under build/ `
+      + '(letters, digits, "-", "_" and "."), for example "web-mobile".',
+    )
+  }
+  return platform
 }
 
 /**

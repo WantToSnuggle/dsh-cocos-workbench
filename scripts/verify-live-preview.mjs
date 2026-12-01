@@ -357,8 +357,9 @@ async function httpPost(url, body = {}) {
  *
  * The device page itself uses `EventSource`; here the same stream is consumed
  * with `fetch` so the test can timestamp arrivals. Both the bare `data:` frame
- * (which `onmessage` sees) and the named `event:` frame are parsed, because the
- * server sends both on purpose.
+ * (which `onmessage` sees) and the named `event:` frame are parsed, so the test
+ * keeps working whichever shape the server sends; it sends only the named one,
+ * because the shell listens both ways and a bare frame made every event count twice.
  */
 async function openSse(url) {
   const controller = new AbortController()
@@ -534,42 +535,27 @@ const READ_SHELL = `(() => {
     statusState: document.getElementById('cw-status') === null
       ? null
       : document.getElementById('cw-status').getAttribute('data-state'),
-    keys: Array.from(document.querySelectorAll('[data-k]')).map(node => node.getAttribute('data-k')),
   };
 })()`
 
-/** Press or release one virtual key by driving a real pointer event at it. */
-function pointerScript(code, phase) {
+/**
+ * 按 / 松一个键：事件派发在壳自己的 window 上，走的是「壳有焦点时转发按键」那条路。
+ */
+function keyScript(type, code, key) {
   return `(() => {
-    const button = document.querySelector('[data-k="${code}"]');
-    if (button === null) return { ok: false, why: 'no button' };
-    const rect = button.getBoundingClientRect();
-    const type = ${JSON.stringify(phase)};
-    const event = new PointerEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      pointerId: 1,
-      pointerType: 'mouse',
-      isPrimary: true,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
-      buttons: type === 'pointerup' ? 0 : 1,
-    });
-    const returned = button.dispatchEvent(event);
-    return { ok: true, returned, defaultPrevented: event.defaultPrevented };
+    window.dispatchEvent(new KeyboardEvent(${JSON.stringify(type)}, {
+      code: ${JSON.stringify(code)}, key: ${JSON.stringify(key)}, bubbles: true, cancelable: true,
+    }));
+    return { ok: true };
   })()`
 }
 
 /**
- * Dispatch a synthetic `touchstart` at the frame's canvas.
+ * 向游戏画布派发一个合成 touchstart，并报告壳的触屏桥接做了什么。
  *
- * This is §10.5: the engine must consume the event, which it only does when the
- * touch input source was registered — and that registration depends on
- * `document.documentElement.ontouchstart` being defined before module init, which
- * is exactly what the injected polyfill provides. `defaultPrevented` is the
- * signal; `dispatchEvent`'s own return value is not (a listener calling
- * `preventDefault` makes it `false`, but so do other things).
+ * 这是 §10.5：第一根手指会被壳翻译成鼠标，不再按触摸交给引擎。所以先在画布上挂一个
+ * 捕获监听数 mousedown，再派发触摸；触摸被取消（`defaultPrevented`）且画布收到恰好一个
+ * mousedown，说明桥接在工作。只看 `defaultPrevented` 不够——引擎自己的触摸监听也会取消事件。
  */
 const TOUCH_PROBE = `(() => {
   ${FRAME_WINDOW}
@@ -601,11 +587,16 @@ const TOUCH_PROBE = `(() => {
     targetTouches: [touch],
     changedTouches: [touch],
   });
+  const mouse = [];
+  const onMouse = event => mouse.push({ x: event.clientX, y: event.clientY });
+  canvas.addEventListener('mousedown', onMouse, true);
   const returned = canvas.dispatchEvent(event);
+  canvas.removeEventListener('mousedown', onMouse, true);
   return {
     ok: true,
     defaultPrevented: event.defaultPrevented,
     dispatchReturned: returned,
+    mouse,
     htmlTouch: String(typeof doc.documentElement.ontouchstart),
   };
 })()`
@@ -716,13 +707,14 @@ async function main() {
       }
     }
 
-    // ------------------------------------------------- §10.1 shell page + keys
+    // ------------------------------------------------- §10.1 shell page + input mapping
 
     const shell = await httpGet(deviceUrl)
-    const keyCodes = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space']
-    const missingKeys = keyCodes.filter(code => !shell.text.includes(`data-key="${code}"`))
     check('1: /__device/ returns the shell page', shell.status === 200 && shell.text.includes('cw-shell'), `${shell.status} ${shell.text.length} bytes`)
-    check('1: the shell carries all five virtual keys', missingKeys.length === 0, missingKeys.length === 0 ? keyCodes.join(',') : `missing ${missingKeys.join(',')}`)
+    check('1: the shell draws no on-screen keys and carries the input mapping',
+      !shell.text.includes('data-k="') && !shell.text.includes('class="cw-pad"')
+        && shell.text.includes('function updateStick(') && shell.text.includes('function onTouch('),
+      `${(shell.text.match(/data-key="/g) ?? []).length} data-key attributes`)
     check('1: the shell points its frames at the device game route', shell.text.includes('/__device/game/'), '/__device/game/')
     check('1: the shell subscribes to the device event stream', shell.text.includes('/__device/events'), '/__device/events')
 
@@ -787,16 +779,17 @@ async function main() {
 
     // ------------------------------------------------- §10.4 keys drive the game
 
+    // 按键派发在壳自己的 window 上：走的是「壳有焦点时转发按键」那条路。
     const beforeHold = await cdp.evaluate(sessionId, READ_STATE)
-    await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerdown'))
+    await cdp.evaluate(sessionId, keyScript('keydown', 'KeyW', 'w'))
     await sleep(700)
-    await cdp.evaluate(sessionId, pointerScript('KeyW', 'pointerup'))
+    await cdp.evaluate(sessionId, keyScript('keyup', 'KeyW', 'w'))
     await sleep(120)
     const afterHold = await cdp.evaluate(sessionId, READ_STATE)
     const moved = beforeHold?.playerY !== null && afterHold?.playerY !== null
       ? afterHold.playerY - beforeHold.playerY
       : null
-    check('4: holding the up key moves the player', moved !== null && moved > 0, `y ${beforeHold?.playerY} → ${afterHold?.playerY} (Δ ${moved})`)
+    check('4: holding W with the shell focused moves the player', moved !== null && moved > 0, `y ${beforeHold?.playerY} → ${afterHold?.playerY} (Δ ${moved})`)
     check('4: the game is found in the live scene', afterHold?.found === true, `found=${afterHold?.found} scene=${afterHold?.scene}`)
 
     const framesBefore = afterHold?.totalFrames ?? null
@@ -807,7 +800,7 @@ async function main() {
     // ------------------------------------------------------- §10.5 touch consumed
 
     const touch = await cdp.evaluate(sessionId, TOUCH_PROBE)
-    check('5: the engine consumes a synthetic touch', touch?.defaultPrevented === true, JSON.stringify(touch))
+    check('5: the first finger is consumed by the shell and reaches the game as one mouse press', touch?.defaultPrevented === true && touch?.mouse?.length === 1, JSON.stringify(touch))
 
     // --------------------------------------------------- §10.6/7 watcher → build
 

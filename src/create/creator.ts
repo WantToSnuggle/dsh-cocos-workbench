@@ -39,7 +39,8 @@ import { isAbsolute, resolve } from 'node:path'
 
 import { resolveLaunchFromEnvironment } from '../env/resolver.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
-import { isCocosProject, packageJsonOf, runScaffold } from './scaffold.js'
+import { getPreviewManager } from '../preview/manager.js'
+import { assetSkeletonDirs, ensureAssetSkeleton, isCocosProject, packageJsonOf, runScaffold } from './scaffold.js'
 import { openScene, runScene, sceneFileOf } from './scene.js'
 import type { CreateOutcome, CreateRequest, ProjectType, SceneTemplate } from './types.js'
 
@@ -78,7 +79,24 @@ export function validateSceneName(name: string): string | undefined {
 
 /** Resolve the target directory to an absolute path. */
 export function absoluteProjectPath(projectPath: string): string {
-  return isAbsolute(projectPath) ? resolve(projectPath) : resolve(projectPath)
+  return resolve(projectPath)
+}
+
+/**
+ * Why a relative `projectPath` is refused, as the message the model reads.
+ *
+ * A relative path resolves against the DSH process directory, not the session
+ * workspace: the model believes it created `<workspace>/Game` and then cannot
+ * find it anywhere the tools look.
+ */
+const RELATIVE_PROJECT_REASON = 'projectPath must be an absolute path'
+
+function relativeProjectRefusal(projectPath: string): string {
+  return [
+    `cocos_create needs an absolute projectPath; "${projectPath}" is relative.`,
+    'A relative path would be created under the DSH process directory rather than the session workspace.',
+    'Pass the full path, for example `<workspace>\\MyGame`.',
+  ].join('\n')
 }
 
 /**
@@ -91,7 +109,7 @@ export function absoluteProjectPath(projectPath: string): string {
 export async function createProject(request: CreateRequest): Promise<CreateOutcome> {
   const startedAt = Date.now()
   const warnings: string[] = []
-  const projectPath = absoluteProjectPath(request.projectPath)
+  const projectPath = resolve(request.projectPath)
 
   const base: CreateOutcome = {
     ok: false,
@@ -104,6 +122,11 @@ export async function createProject(request: CreateRequest): Promise<CreateOutco
     sceneOpened: false,
     durationMs: 0,
     warnings,
+  }
+
+  // 相对路径会落到 DSH 进程的 cwd 而不是会话工作区，模型却以为建在了工作区下
+  if (!isAbsolute(request.projectPath)) {
+    return { ...base, reason: RELATIVE_PROJECT_REASON, message: relativeProjectRefusal(request.projectPath) }
   }
 
   // ── Step 0: the toolchain ────────────────────────────────────────────────
@@ -193,8 +216,23 @@ export async function createProject(request: CreateRequest): Promise<CreateOutco
   // The project exists from here on, so it becomes the session default even if
   // the scene step fails: the model can then fix the scene and keep going.
   if (hasMcpService()) getMcpService().setDefaultProjectPath(projectPath)
+  // 会话默认项目换了，工作台跟着换：上一个项目的预览收掉，和在工作台里切项目同一规则。
+  await getPreviewManager()?.stopExcept(projectPath)
 
   const scaffolded: CreateOutcome = { ...base, created: !existedBefore }
+
+  // ── Step 1b: the `assets/` skeleton ──────────────────────────────────────
+  // 只给刚建的项目补骨架，且必须在场景步骤之前：已存在的项目布局是别人的，不碰；
+  // 而场景步骤一启动资源库，就会给这些空目录补上 `.meta`。
+  if (!existedBefore) {
+    const missing = ensureAssetSkeleton(projectPath, request.type)
+    if (missing.length > 0) {
+      warnings.push(
+        `Could not create these assets/ folders: ${missing.join(', ')}. The project is still buildable; `
+        + 'create them when you add assets.',
+      )
+    }
+  }
 
   // ── Step 2: the initial scene ────────────────────────────────────────────
   if (request.skipScene) {
@@ -293,6 +331,12 @@ function renderMessage(outcome: CreateOutcome): string {
     )
   }
   if (outcome.sceneFile !== undefined) lines.push(`scene file: ${outcome.sceneFile}`)
+  // 约定每次都写：新建的项目骨架已经在盘上，已有项目则照着它补目录。
+  lines.push(
+    `assets layout: ${assetSkeletonDirs(outcome.type).join(', ')} under assets/. Put each new asset in the `
+    + 'folder for its kind (scripts = code, textures = images, resources = assets code loads by path at '
+    + 'runtime) and create the folder if it is missing.',
+  )
   lines.push(`buildable: ${outcome.buildable ? 'yes' : 'no'}`)
   lines.push(
     outcome.sceneOpened

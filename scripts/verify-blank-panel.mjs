@@ -59,7 +59,7 @@
  * The bundle cannot be imported: it calls `window.__ModuleLoader__.load` at
  * module scope and `require('react')` only resolves inside a booted page. This
  * script therefore supplies a small React stand-in (the bundle uses only
- * `createElement`, `useState`, `useEffect`, `useCallback` and `Component`) plus
+ * `createElement`, `useState`, `useEffect`, `useCallback`, `useRef` and `Component`) plus
  * a `fetch` that answers with the real `/state` envelope. Nothing here touches
  * the network, the filesystem outside the repo, or a GUI.
  *
@@ -164,6 +164,19 @@ function useCallback(fn, deps) {
   return fn
 }
 
+// 面板用 useRef 记「在途启动的代数」和「/state 请求的序号」：跨渲染保持同一个对象。
+function useRef(initial) {
+  const instance = currentFunctionInstance('useRef')
+  const index = instance.hookIndex
+  instance.hookIndex += 1
+  let slot = instance.hooks[index]
+  if (slot === undefined) {
+    slot = { kind: 'ref', value: { current: initial } }
+    instance.hooks[index] = slot
+  }
+  return slot.value
+}
+
 class Component {
   constructor(props) {
     this.props = props
@@ -192,7 +205,7 @@ function createElement(type, props, ...children) {
   return { $$element: true, type, props: next }
 }
 
-const ReactStub = { createElement, useState, useEffect, useCallback, Component }
+const ReactStub = { createElement, useState, useEffect, useCallback, useRef, Component }
 
 /**
  * The real DSH contract, made strict on purpose:

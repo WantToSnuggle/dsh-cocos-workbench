@@ -337,13 +337,14 @@ const expected = [
 for (const path of expected) {
   check(`the exact route ${path} is registered`, paths.includes(path), path)
 }
-// `installWorkbenchRoutes` registers five route modules (state, project, run,
-// settings, assets) and only then hands their disposers to `ctx.effect`. If any
-// module throws midway the routes it already added stay registered forever, so
-// the count is asserted as well: a short table means the workbench
-// half-installed and disposal cannot clean up. 12 = state 1 + project 2 +
-// run 6 + settings 1 + assets 2.
-check('the whole workbench route table is installed', paths.length === 12, `${paths.length} routes`)
+// `installWorkbenchRoutes` registers every route module and only then hands
+// their disposers to `ctx.effect`. If any module throws midway the routes it
+// already added stay registered forever, so the count is asserted as well: a
+// short table means the workbench half-installed and disposal cannot clean up.
+// 15 = state 1 + project 2 + tools 2 (/tools, /engine/stop) + run 7
+// (/run, /build, /build/status, /build/log, /build/cancel, /preview,
+// /preview/stop) + settings 1 + assets 2.
+check('the whole workbench route table is installed', paths.length === 15, `${paths.length} routes`)
 check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)),
   paths.join(', '))
 
@@ -563,6 +564,22 @@ check('the failed state carries the log path',
 check('the anti-loop rule avoided a second build',
   brokenRerun.elapsedMs < 2_000, `${brokenRerun.elapsedMs}ms`)
 
+// 修好资源之后必须能重建。以前没有 index.html 时 freshness 把 assetsMtime 当 0，失败的
+// finishedAt 恒大于它：新项目首建失败后，无论怎么改资源，点「运行」都只回那次旧失败。
+const touchedAsset = join(BROKEN_PROJECT, 'assets', 'after-fix.ts')
+writeFileSync(touchedAsset, 'export const afterFix = 1\n')
+const brokenThird = await post(port, `${ROUTE_PREFIX}/run`, { project: BROKEN_PROJECT })
+const brokenThirdView = brokenThird.body?.data ?? {}
+console.log(`\nPOST ${ROUTE_PREFIX}/run (no scene, after an asset edit) -> ${brokenThird.status} in ${brokenThird.elapsedMs}ms\n${JSON.stringify(brokenThirdView, null, 2)}\n`)
+check('re-running a failing project after an asset edit starts a rebuild',
+  brokenThirdView.phase === 'building' && typeof brokenThirdView.taskId === 'string',
+  `${String(brokenThirdView.phase)} ${String(brokenThirdView.taskId)}`)
+if (brokenThirdView.phase === 'building') {
+  const third = await waitForTask(port, brokenThirdView.taskId, BUILD_WAIT_MS)
+  check('that rebuild settles (still failing: the scene is still missing)',
+    third.timedOut === false && third.task?.phase === 'failed', String(third.task?.phase))
+}
+
 // --- the method gate --------------------------------------------------------
 
 const wrongMethod = await post(port, `${ROUTE_PREFIX}/build/status`, {})
@@ -576,6 +593,23 @@ const foreign = await request(port, `${ROUTE_PREFIX}/run`, {
   body: '{}',
 })
 check('a foreign Host header answers 403', foreign.status === 403, String(foreign.status))
+
+// 平台 id 会被直接拼成 build/<platform>：带分隔符的值不是平台，而是一条通往项目之外的路径。
+for (const [label, platform] of [
+  ['a backslash traversal', '..\\..\\..'],
+  ['a slash traversal', '../../elsewhere'],
+  ['a leading dot', '.hidden'],
+]) {
+  const badPlatform = await post(port, `${ROUTE_PREFIX}/preview`, { project: PROJECT, platform })
+  check(`POST /preview refuses ${label} as a platform`,
+    badPlatform.status === 400 && badPlatform.body?.ok === false
+    && badPlatform.body?.code === WB_CODES.settingsInvalid,
+    `status ${badPlatform.status} code ${String(badPlatform.body?.code)}`)
+}
+const badSetting = await post(port, `${ROUTE_PREFIX}/settings`, { project: PROJECT, platform: '../../x' })
+check('POST /settings refuses a platform that is not a directory name',
+  badSetting.status === 400 && badSetting.body?.code === WB_CODES.settingsInvalid,
+  `status ${badSetting.status} code ${String(badSetting.body?.code)}`)
 
 // --- disposal ---------------------------------------------------------------
 

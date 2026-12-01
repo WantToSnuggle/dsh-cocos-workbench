@@ -316,19 +316,24 @@ export function resolveCli(
   const attempts: Attempt[] = []
   const warnings: string[] = []
 
-  // ── 1. Explicit overrides ────────────────────────────────────────────────
-  const overrideHit = probeDirect(overrideCandidates(cliPath), attempts)
-  if (overrideHit !== null) return outcomeFor(overrideHit, { attempts, warnings })
-
-  // ── 1.5. The profile-local override ──────────────────────────────────────
+  // ── 1. The profile-local override ────────────────────────────────────────
   // Written by `cocos_configure_env` alongside the patch row so a new answer
   // takes effect in this session. Only usable while the row still matches the
   // shadow it recorded, so a hand-edited row beats it.
+  //
+  // 排在 config / 环境变量之前：它是操作者最近一次明确的决定，shadow 规则已经保证
+  // 「行被手改过」时这份文件自动作废。放在它们后面时，行里已有 cliPath 的安装（上次
+  // 配置后重载过 DSH）再调 cocos_configure_env 换路径就不生效：文件都写对了，重探
+  // 命中的仍是旧路径，工具却报「已配置」。
   const localCandidate = localOverrideCandidate(warnings)
   if (localCandidate !== null) {
     const localHit = probeDirect([localCandidate], attempts)
     if (localHit !== null) return outcomeFor(localHit, { attempts, warnings })
   }
+
+  // ── 1.5. Explicit overrides ──────────────────────────────────────────────
+  const overrideHit = probeDirect(overrideCandidates(cliPath), attempts)
+  if (overrideHit !== null) return outcomeFor(overrideHit, { attempts, warnings })
 
   // ── 2. The fixed install root ────────────────────────────────────────────
   // `installRootPath()` never looks inside a drive, so this is one `stat` on a path

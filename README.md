@@ -39,7 +39,7 @@ schema 塞进常驻上下文，而一次任务通常只用到两三个。插件�
 
 | 工具 | 作用 |
 | --- | --- |
-| `cocos_create` | 建项目并**立刻给一个可构建的初始场景**。参数：`project`（必填，目标目录）/ `type`（`2d`\|`3d`，默认 `3d`）/ `sceneName`（默认 `Main`）/ `templateType`（`2d`\|`3d`\|`quality`，默认同项目类型）/ `skipScene` / `timeoutMs`（默认 120s）/ `sceneTimeoutMs`（默认 300s）。返回 `{projectPath, sceneUrl, sceneUuid, buildable}`。 |
+| `cocos_create` | 建项目并**立刻给一个可构建的初始场景**。参数：`project`（必填，目标目录）/ `type`（`2d`\|`3d`，默认 `3d`）/ `sceneName`（默认 `Main`）/ `templateType`（`2d`\|`3d`\|`quality`，默认同项目类型）/ `skipScene` / `timeoutMs`（默认 120s）/ `sceneTimeoutMs`（默认 300s）。返回 `{projectPath, sceneUrl, sceneUuid, buildable}`。新项目会预建 `assets/` 骨架（`scripts`、`prefabs`、`textures`、`ui`、`audio`、`resources`，3d 再加 `models`、`materials`），返回信息里用一行 `assets layout:` 重复这份约定，后续素材按类放进去。 |
 
 **为什么它不是 `cocos create` 的薄包装。** 实测 `cocos create -j <path> -t 2d` 只写
 `package.json`、`settings/v2/packages/`、`library/`、`temp/`——**不建 `assets/`，也不建场景**。
@@ -55,6 +55,10 @@ schema 塞进常驻上下文，而一次任务通常只用到两三个。插件�
   堆栈 + `✗ Failed to create project.` + exit 1，白等 2.5 秒），只跑场景步骤，并回一条
   warning 说明「没覆盖任何东西」。这正是「CLI 已经建过、但 build 死在 startScene」的修复路径：
   再调一次 `cocos_create` 就把场景补上。
+- **预建 `assets/` 骨架。** CLI 不建 `assets/`，场景步骤只在根下留一个 `Main.scene`，所以脚手架
+  成功后、场景步骤之前会预建 `assets/scripts`、`prefabs`、`textures`、`ui`、`audio`、`resources`
+  （3d 再加 `models`、`materials`）。目录留空，资源库在场景步骤启动时给它们补 `.meta`；返回信息里
+  一行 `assets layout:` 重复这份约定，后续素材按类放进去。**已存在的项目不补建**（同「不覆盖」原则）。
 - **成功后接管 session 默认项目。** 调用 `McpService.setDefaultProjectPath()`，之后的
   `cocos_scene_*` / `cocos_build` 不用再传 `project`。**这一步在场景步骤之前**：场景失败时
   模型仍然指向刚建的项目，可以自己修。
@@ -214,7 +218,7 @@ cocos_create  →  cocos_build  →  cocos_preview
 | --- | --- | --- |
 | `system-node` | `NODE_MODULE_VERSION 137 vs 141` | 探测层直接拒绝 ABI 不匹配的 Node，`cocos_doctor` 报错并要求移除 `nodePath` |
 | `engine-uncompiled` | `requiredFiles` 缺 `bin/*.js` 或 `.declarations/` | `cocos_doctor` 同时给出两条命令：CLI 根 `npm run compiler:engine`、引擎根 `npm run build:declaration` |
-| `toolchain-missing` | `static/tools` 不完整 / 构建末期找不到可执行文件 | `cocos_doctor` 点名缺失工具，给出的是 `npm run download-tools`（cwd = CLI 根；`setup:cli` 末尾也会跑到它，但 doctor 给的是这一条）；已存在的条目不重下，要重下得先删 `static/tools` 下对应目录——它没有 `--force` |
+| `toolchain-missing` | 构建晚期报缺可执行文件（纹理压缩 / 光照烘焙） | 先问用户，再在 CLI 根跑 `npm run download-tools`（约 500 MB；`setup:cli` 末尾也会跑到它，但 doctor 给的是这一条）。这是可选项：`static/tools` 不全本身只是 warning，doctor 会在 `fix:` 下标明 optional，不要自行去跑；已存在的条目不重下，要重下得先删 `static/tools` 下对应目录——它没有 `--force` |
 | `empty-project` | `Build parameter startScene("") validation failed`（exit 34） | `cocos_create` 建骨架时顺手建启动场景；`cocos_build` 的失败文案会提示补 `cocos_scene_create` |
 | `port-conflict` | `EADDRINUSE` 或握手超时 | 拉起前先挑空闲端口（9527 → 随机 10000-60000），`cocos_mcp_status` 回报实际端口 |
 | `daemon-crash` | `cocos_mcp_call` 传输错误 / 握手超时 | 每个失败预算自动重启 1 次；用尽后构建降级到冷路径，`cocos_mcp_status { restart: true }` 可手动重置 |
@@ -690,11 +694,11 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | 脚本 | 断言数 | 耗时量级 | 说明 |
 | --- | --- | --- | --- |
 | `verify-load.mjs` | 40 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
-| `verify-prompt.mjs` | 41 | 秒 | 系统提示 section 与 10 条失败模式 |
+| `verify-prompt.mjs` | 42 | 秒 | 系统提示 section 与 10 条失败模式（含工具链修复必须先问用户） |
 | `verify-gating.mjs` | 75 | 秒 | 工作区级开关：默认关闭、经真实 `POST /tools` 开关、两个工作区隔离、持久化往返、路径键归一、父子一致、提示同步、路由校验与三道闸门、无 profile 目录的降级 |
-| `verify-doctor.mjs` | 96 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
+| `verify-doctor.mjs` | 100 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状（含可选修复在 `fix:` 行下的 optional 说明）、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
 | `verify-install-root.mjs` | 33 | 毫秒 | 安装根选盘的全部规则：A 组 10 条用注入探针穷举 `pickInstallDrive()`（首选盘在 / 只有 C / C+E / 只有 E / 全缺→退回首选 / 短路顺序与调用次数），B 组 8 条钉住真实主机上的描述式接口（路径、`exists` 是真 stat 而非常量、`drive` 从最终路径反推、`DSH_DATA_ROOT` 作用域一个盘根都不碰），C 组 10 条在**虚拟盘树**上钉住换盘结果、既有安装根仍能被找到、`drive` 与 `path` 永远一致、以及记忆化返回同一对象，**D 组 5 条负控**证明同一条断言在假盘上会真的变红（把 `preferredPath` 短路回 `PREFERRED_DRIVE` 立刻 29/33 exit 1） |
-| `verify-create.mjs` | 65 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景，以及「配置里的 `enginePath` 已失效」的回归（daemon 必须固定解析后的引擎，而不是把失效路径交给 CLI） |
+| `verify-create.mjs` | 72 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景、「配置里的 `enginePath` 已失效」的回归（daemon 必须固定解析后的引擎，而不是把失效路径交给 CLI），以及 `assets/` 骨架（2d/3d 目录齐全、资源库给空目录补了 `.meta`、已有项目不补建、返回信息写明约定） |
 | `verify-dsh-boot.mjs` | 22 | 数十秒 | 真实 `boot()` 加载整棵插件树；含工作区开关在真实 Loader、真实 `tools` 服务下生效，且记录文件取自 `profileContext.dir` |
 | `verify-daemon.mjs` | 87 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s），以及 `resolveLaunchPaths` 对失效 / 有效 `enginePath` 的处理 |
 | `verify-build.mjs` | 100 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
@@ -711,20 +715,20 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 | `verify-live-inject.mjs` | 44 | 秒 | 触摸 polyfill 注入：只注入 `/__device/game/`、原始 `/` 不动、幂等、ASCII 安全 |
 | `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
-| `verify-live-device.mjs` | 44 + 44 | 约 1 分钟 | 手机壳：真实 Edge 44 条（含 `elementFromPoint` 命中测试、玩家真位移、帧数推进、失败不换帧、真机面板 P1–P13，t3 起新增横/竖屏摄像头位置与命中、letterbox 居中、壳比/stage 比断言）；另有静态 44 条（含键位布局、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N4 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
+| `verify-live-device.mjs` | 54 + 43 | 约 1 分钟 | 手机壳：真实 Edge 54 条（真实按键驱动玩家位移与开火、WASD → 摇杆拖动到达画布并被引擎转成触摸、触屏 → 鼠标序列与双指不被拦、画面六个采样点无覆盖、帧数推进、失败不换帧、真机面板 P1–P13、横/竖屏摄像头位置、letterbox 居中、壳比/stage 比断言）；另有静态 43 条（含输入映射机制、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N5 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
 | **`verify:all` 合计** | **688** | **约 7-9 分钟**（实测 344-429 s） | 上面十一条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s）。0.1.0 因 `verify-gating` 71→75、`verify-dsh-boot` 17→22、`verify-reclaim` 15→17 由 677 变为 688 |
 | **`verify` 合计** | **952** | 约 3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-install-root.mjs` 的 33 条、`verify-blank-panel.mjs` 的 15 条 H 组、`verify-doctor.mjs` 的换盘场景（+13）后由 862 变为 923，再因 `verify-prompt.mjs` 从 38 条增到 41 条（十条失败模式 + 六步流水线逐条钉编号）而变为 926，0.0.3 又因 `verify-load.mjs` 增加「构建通知的 source kind 是 producer-owned 的冻结常量」一条而变为 927；0.1.0 因工作区级开关（gating +4、dsh-boot +5、blank-panel I 组 +16）变为 952 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 688 + 69 + 584 + 233 = **约 1574 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收、工作台与实时预览）= 688 + 69 + 584 + 243 = **约 1584 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
 > 注意 `verify:all` 与 `verify` 有 8 条重叠（`build` / load / prompt / gating / install-root / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1574 是「`verify:all` 十一条 + 验收 + 七条工作台 +
+> 所以「全部跑一遍」不等于两个合计相加；上面 1584 是「`verify:all` 十一条 + 验收 + 七条工作台 +
 > 实时预览五条」的去重总和（七条工作台与实时预览五条都不在 `verify:all` 里，所以直接相加不会重复）。
-> 七条工作台脚本合计 93 + 67 + 31 + 145 + 82 + 83 + 83 = **584**；实时预览五条合计 61 + 44 + 35 + 49 + 44 = **233**
-> （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 44 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1574 + 44 = 1618）。
+> 七条工作台脚本合计 93 + 67 + 31 + 145 + 82 + 83 + 83 = **584**；实时预览五条合计 61 + 54 + 35 + 49 + 44 = **243**
+> （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 43 条，链里不跑，需要时单独
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1584 + 43 = 1627）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -1406,7 +1410,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 | --- | --- | --- | --- |
 | `system-node` | `NODE_MODULE_VERSION 137 vs 141` | Cocos 原生模块按 ABI 137（Node 24）编译，系统 Node 25 是 ABI 141；全局 `cocos` 命令或显式 `nodePath` 指向了它 | 去掉插件配置里的 `nodePath`（用 DSH 内置 Node 24），并删掉全局 `cocos` shim |
 | `engine-uncompiled` | `cocos_doctor` 的 requiredFiles 里缺 `bin/*.js` | 引擎 checkout 存在但没编译过，没有 loader / 没有 TS 声明 | 在 cocos-cli 里 `npm run compiler:engine`，再在引擎里 `npm run build:declaration` |
-| `toolchain-missing` | `static/tools` 不完整，或构建晚期报缺可执行文件 | 工具链下载没跑过，或中途断了 | 在 cocos-cli 里 `npm run setup:cli`（含工具链），或 `npm run download-tools` 单独刷 `static/tools` |
+| `toolchain-missing` | 构建晚期报缺可执行文件（`static/tools` 不全本身只是 warning） | 工具链下载没跑过，或中途断了 | 可选项，先问用户：在 cocos-cli 里 `npm run download-tools` 单独刷 `static/tools`（约 500 MB），或 `npm run setup:cli`（含工具链） |
 | `empty-project` | `Build parameter startScene("") validation failed`（exit 34） | 脚手架建出来的项目没有场景，builder 的默认 `startScene` 是空串 | `cocos_scene_create { baseName: "Main" }` 后重新构建；或用 `cocos_create` 建项目（它顺手建场景） |
 | `port-conflict` | `cocos start-mcp-server` 报 `EADDRINUSE`，或握手超时 | 9527 被占（上一个 daemon 或编辑器） | 无需修：`cocos_mcp_status` 报实际端口；插件 `port` 配置只用来固定 base |
 | `daemon-crash` | `cocos_mcp_call` 报 transport error 或握手超时 | `start-mcp-server` 子进程死了（引擎初始化失败 / OOM / 被杀） | 先修根因，再 `cocos_mcp_status { restart: true }` |
@@ -1500,7 +1504,7 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
    │
    ├─ 预览服务器起在 127.0.0.1:7456
    │     ├─ /            原始产物（原样伺服，不做任何注入）
-   │     └─ /__device/   手机壳页面（注入触摸 polyfill + 虚拟按键）
+   │     └─ /__device/   手机壳页面（注入触摸 polyfill + 输入映射）
    │
    ├─ 工作台 iframe 默认加载 /__device/（「实时 开」）
    │
@@ -1528,24 +1532,30 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
 上下/左右黑边是**游戏设计设置的结果**，插件不旋转游戏、不裁切画面：默认横屏 1.5 游戏画面
 放进 2.1667 壳里，左右留黑边；切到竖屏后同一横屏游戏画面上下留黑边（这是预期外观，不是 bug）。
 比例切换由工具栏「横屏 / 竖屏」按钮控制：`applyOrientation()` 改 `data-orientation` 与
-`--cw-ratio`，摄像头同步从横屏右侧纵药丸变到竖屏顶部靠左的横刘海，`ResizeObserver` / `resize` /
+`--cw-ratio`，摄像头同步从横屏左侧纵药丸变到竖屏顶部居中的横刘海，`ResizeObserver` / `resize` /
 `requestAnimationFrame` 会重新 `fitStage()`，无需重建或刷新页面。
 
 1. **两个 iframe 交叉淡入**（`data-slot="a"` / `"b"`，180 ms）。换帧时先把新帧加载好，
    等它 `load` 完成再淡入，旧的淡出后**才**清 `src`——所以任何时刻最多只有一个帧持有文档，
    不会「每保存一次就多一个在跑的游戏实例」。
-2. **五个虚拟按键**：`▲ ◀ ▼ ▶` 映射 `KeyW/KeyA/KeyS/KeyD`，`●` 映射 `Space`。
-   按下时向**游戏 iframe 的 canvas** 派发真实 `KeyboardEvent`（`bubbles/cancelable/composed` 全开），
-   不是向自己派发——后者引擎收不到。
-3. **按住连发**：`pointerdown` 起 100 ms 定时器，重复发 `repeat: true` 的 `keydown`；
-   `pointerup`/`pointercancel` 先清定时器再发 `keyup`。所以「按住前进」比「点一下」走得远得多
-   （实测 105.20 px vs 28.76 px）。
+2. **键盘转发**：壳有焦点时（比如刚点过「刷新」）收到的按键原样重新派发到**游戏 iframe 的 canvas**
+   （`new KeyboardEvent`，`code` / `repeat` 原样带过去），纯键盘游戏不必先点进画面；游戏自己有焦点时
+   引擎照常原生收到按键。带 Ctrl / Meta / Alt 的组合键不转。
+3. **输入映射**（摇杆和按钮是游戏自己的事，壳一个都不画，桌面和手机上都不画）：
+   - **WASD → 摇杆**：按住的方向键被合成成游戏画布左下方约定锚点（横向 17%、纵向距顶 78%）上的一次
+     鼠标拖动——在锚点 `mousedown`，朝该方向移动画布短边的 25%，最后一个键松开时 `mouseup`。
+     引擎的 `Input` 会把每个鼠标事件转成触摸事件再派发（不分平台），所以触摸摇杆和鼠标摇杆都会被推动；
+     桌面上的真实鼠标不经过壳，直接拖摇杆就行。
+   - **触屏 → 鼠标**：引擎的触摸回调会 `preventDefault`，浏览器因此不补发鼠标事件，按鼠标写的游戏逻辑
+     在手机上收不到点击。壳把第一根手指翻译成 `mousedown` / `mousemove` / `mouseup`，几乎没移动的抬起
+     补 `click`，300 ms 内原地连点两次再补 `dblclick`；后面的手指不拦，照常作为触摸交给引擎，
+     双指「摇杆 + 开火键」仍然成立。
 4. **SSE 订阅** `/__device/events`：收到 `rebuilt` 就换帧，收到失败就变红并显示错误行，
    **失败不换帧**（保留上一个能跑的画面，而不是给用户一片白）。
 5. **前置摄像头（药丸 / 灵动岛）**：`.cw-camera` 是纯装饰层（`z-index: 4`、`pointer-events: none`），
-   横屏时在屏幕右侧中部呈纵向药丸（22px 宽），切到竖屏后移到**顶部靠左**呈横向刘海药丸
-   （`clamp(72px, 40%, 140px)` 宽 × 26px 高，距上/左各 10px）；内含一颗小镜头点。
-   它不接收点击、不遮挡虚拟键或 canvas 输入（浏览器断言用 `elementFromPoint` 验命中）。
+   横屏时在屏幕左侧中部呈纵向药丸（22px 宽），切到竖屏后移到**顶部居中**呈横向刘海药丸
+   （`clamp(72px, 40%, 140px)` 宽 × 26px 高，距上 10px）；内含一颗小镜头点。
+   它不接收点击、不遮挡画面输入（浏览器断言用 `elementFromPoint` 验命中）。
 6. **「真机」按钮 → 二维码面板**：点一下 `POST /__device/lan`，把返回的 `url` 显示成可点链接、
    把 `qr`（SVG path 字符串）用 `createElementNS` 建成真正的 `<svg><path>` 插进面板；
    再点一下（或点面板里的「关闭真机链路」）`POST /__device/lan/stop` 收起。
@@ -1553,17 +1563,16 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
    （「Connect this machine to the same Wi-Fi…」），而不是一句「失败了」——这个状态用户能自己修。
    `verify-live-device.mjs` 的 P1–P13 十三条覆盖这条链路的每个可观察状态，包括 409 分支。
 
-**按键布局必须保持「两个独立块」**——这不是样式偏好，是一个已修复缺陷的回归约束：
+**输入映射的两条硬约束**——不是实现偏好，是会直接坏掉的东西：
 
-- `.cw-pad` 是 flex 容器，`.cw-dpad`（132×132，内含 4 个方向键）和 `.cw-fire`（72×72 圆）是它的
-  **两个并列 flex item**。
-- 曾经的写法是 fire 也在 `.cw-dpad` 内部、用 `left/top` 绝对定位，结果 72×72 的圆盖住了
-  132 盒子的右上角：**点 `▲` 的中心会命中 `●`（开火）**，实测 9 个采样点里 6 个命中 `Space`，
-  只有最右一列能按到「上」。
-- 现在 `.cw-fire` 是 `position: relative; flex: 0 0 auto; margin-bottom: 30px`，不参与 d-pad 的定位盒。
-  `verify-live-device.mjs` 用 `elementFromPoint` 逐个键断言「每个键的中心点命中的必须是它自己」，
-  并断言「没有任何键的中心落进别的键」——**改 CSS 时这条会立刻变红**，别用 `dispatchEvent` 绕过它
-  （那样测不出遮挡：`dispatchEvent` 不做命中测试，这正是缺陷当初能活下来的原因）。
+- **触屏桥接必须在引擎之前拦下第一根手指。** 引擎把鼠标事件转成 id 为 0 的触摸；如果这根手指的真实触摸
+  也进了引擎，凡是「锁定最新触点」的摇杆都会锁到模拟触点上，再也不理会手指的移动。所以桥接挂在画布
+  父节点的捕获阶段，对主触点 `preventDefault()` + `stopImmediatePropagation()`。
+  `verify-live-device.mjs` 的 5g 断言「第一根手指到不了画布级触摸监听、第二根照常到达」；
+  N5 负向对照：删掉 stop 必翻红。
+- **没有文档的那个 iframe 不能参与命中测试。** 它是透明的（`opacity: 0`）但照样盖在活动帧上面，
+  真实鼠标会点到它而不是游戏。`.cw-frame:not([data-active="true"]) { pointer-events: none; }` 守住这条
+  （1b 断言画面中心、四角、摇杆锚点六个采样点最上层都是活动帧）。
 
 ### 三、手机壳页面的 HTTP 路由（挂在**预览服务器**，不是工作台）
 
@@ -1631,7 +1640,7 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
 
 | | iframe src | 你看到的 |
 | --- | --- | --- |
-| 实时 **开**（默认） | `<preview>/__device/` | 手机壳 + 虚拟按键 + 自动换帧 |
+| 实时 **开**（默认） | `<preview>/__device/` | 手机壳 + 输入映射 + 自动换帧 |
 | 实时 **关** | `<preview>/` | 原始产物，无注入、无按键，手动刷新才更新 |
 
 两种模式共用同一个预览服务器、同一个端口、同一份产物。切回去不需要重启任何东西。
@@ -1701,9 +1710,10 @@ fd1f61723b692108d65ac2a2433e27e68a8a4d564ed1d9a56cb1f8e19675214b   37527 B   840
 2. **`▶ 运行` 后一直是「构建中…」** → 看 `/build/status` 与 `/build/log`；
    构建失败会**先清空 `build/<platform>/` 再编译**，所以失败后 `index.html` 会消失，
    之后所有预览都是「nothing to preview」。重新点运行即可（这条是 Cocos CLI 的真实行为，不是插件 bug）。
-3. **虚拟键按了没反应** → 在手机壳页控制台看 `dispatchKey` 是否真的派发到
-   `frame.contentDocument.getElementById('GameCanvas')`；再看游戏的按键处理是否读 `event.code`。
-   如果是「按上却开火」，那是键位遮挡——见上面第二节的布局约束。
+3. **按 WASD 游戏里的摇杆不动** → 摇杆的感应区要覆盖画布左下方的锚点（横向 17%、纵向距顶 78%）；
+   固定摇杆放在别处时，要么把感应区画大一点，要么直接用鼠标拖。在手机壳页控制台看 `updateStick` 是否向
+   `frame.contentDocument.getElementById('GameCanvas')` 派发了 `mousedown` / `mousemove`。
+   **纯键盘游戏按了没反应** → 焦点既不在壳也不在游戏帧里（比如在对话框），点一下画面或「刷新」再按。
 4. **手机扫码 403** → 链接里的 `?k=` 被截断/改写过。重新 `POST /__device/lan` 拿新链接；
    旧链接在 `lan/stop` 后立即失效。
 5. **手机能打开页面但没画面** → 手机和电脑不在同一网段，或防火墙挡了那个随机端口
@@ -2399,6 +2409,11 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 - **不覆盖已有项目，但要能修它。** 目标目录已有 `package.json` 时跳过 `cocos create`
   （CLI 会打堆栈 + exit 1），只跑场景步骤并回 warning——这是「CLI 建过但 build 死在
   startScene」的修复路径。真正的「拒绝」只发生在场景名非法这种本地校验上。
+- **新项目预建 `assets/` 骨架。** `ensureAssetSkeleton()` 在脚手架之后、场景步骤之前建
+  `scripts/prefabs/textures/ui/audio/resources`（3d 加 `models/materials`）；放在这个位置是因为
+  资源库随后启动时会顺手给空目录补 `.meta`。只对刚建的项目做（`existedBefore` 为假），建不出来
+  只回 warning——项目仍然可构建。清单只有一处（`assetSkeletonDirs()`），返回信息里的
+  `assets layout:` 行也从它生成。
 - **session 默认项目在场景步骤之前设置。** 场景失败时模型仍指向刚建的项目，可以自己补场景；
   反过来则会让模型拿着一个「不知道在哪儿」的失败。
 - **`buildable` 以磁盘为准。** 场景步骤用 `isFile()` 验证 `.scene` 真的存在，不信 MCP 信封
@@ -2548,11 +2563,11 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   与 `CONFIG.design.w/h` 解耦；`.cw-stage` 用 `fitStage()` 按设计比等比居中，黑边来自游戏设置。
   旧断言「壳比 = 设计比」已反转，`verify-live-device.mjs` 的 S12a–f 与 `verify-live-preview.mjs`
   第 9 组双断言一起守住这条（`NC1/NC2` 负向对照：改回 1.5 壳比或拉伸 stage 必翻红）。
-- **虚拟按键必须让「每个键的中心点命中它自己」。** `.cw-dpad`（132×132，4 个方向键）与
-  `.cw-fire`（72×72 圆）是 `.cw-pad` 下的两个**并列 flex item**，fire 绝不能是 dpad 的子元素
-  并用 `left/top` 定位——那样它会盖住 dpad 右上角，点 `▲` 中心会开火（本机实测 9 个采样点
-  6 个命中 `Space`，已修）。回归断言用 `elementFromPoint` 逐个键验，**不要用 `dispatchEvent`
-  代替**：它不做命中测试，遮挡缺陷正是这样活下来的。
+- **摇杆和按钮是游戏自己的事，壳只做输入映射。** 屏幕按键（d-pad + 开火）已整体移除，桌面和手机上
+  都不画。壳提供键盘转发、WASD → 摇杆拖动、触屏 → 鼠标三件事（见第二节）。两条会直接坏掉的约束：
+  触屏桥接必须在引擎之前拦下第一根手指，否则摇杆锁错触点；透明的备用 iframe 必须
+  `pointer-events: none`，否则真实鼠标点不到游戏。`verify-live-device.mjs` 的 1b / 4b–4g / 5b–5g
+  守住这些。
 - **局域网默认关闭。** 不调 `POST /__device/lan` 之前只绑 `127.0.0.1`；开启后口令只认
   `?k=<128 hex>` 或它换来的 `dshcocos` cookie，错口令 403 且响应体不泄漏真口令与 cookie 名；
   30 分钟无请求自动关闭。
@@ -2568,8 +2583,8 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 | `cocos_doctor` 报 `Cannot find the DSH-bundled Node 24 runtime` | 探测不到内置 runtime | 检查 `DSH_NODE_EXECUTABLE` / `DSH_INSTALL_DIR` 是否指向真实安装；或在插件配置里显式给 `nodePath` |
 | `cocos_doctor` 报 `reports NODE_MODULE_VERSION 141, but ... 137` | 插件配置的 `nodePath` 指到了系统 Node | 删掉配置里的 `nodePath`，用内置 runtime |
 | `cocos_doctor` 说 `required files: MISSING` | 引擎源码没编译 | 按 `fix` 行给的命令跑（`compiler:engine` 在 CLI 仓库、`build:declaration` 在引擎仓库） |
-| `cocos_doctor` 说 `toolchain: incomplete` | `static/tools` 缺 essential 工具 | 在 cocos-cli 仓库跑 `npm run download-tools` |
-| `cocos_doctor` 警告 `engine-sdk.json is absent` | 引擎是源码树，未打包 SDK | 想消除警告就在 cocos-cli 仓库跑 `npm run pack:engine-sdk`；不跑也能构建 |
+| `cocos_doctor` 说 `toolchain: incomplete` | `static/tools` 缺 essential 工具 | 可选项，不影响不用纹理压缩 / 光照烘焙的构建；确有需要再问用户，然后在 cocos-cli 仓库跑 `npm run download-tools`（约 500 MB） |
+| `cocos_doctor` 警告 `engine-sdk.json is absent` | 引擎是源码树，未打包 SDK | 不跑也能构建。想消除警告：在 cocos-cli 仓库跑 `npm run pack:engine-sdk`，它把引擎复制到新目录（默认 `.publish/sdk/cocos-engine-sdk-<版本>-<平台>-<架构>/`）并在那里生成 `engine-sdk.json`，源码树本身不会有这个文件；再用 `cocos_configure_env` 把 `enginePath` 指向那个目录 |
 | 会话里看不到 Cocos 提示段 | 插件没加载，或 `inject` 缺 `systemPrompt` | 先 `cocos_ping`；插件活着时 section 会在**下一个模型步**出现（本会话已实测，无需重启）；`verify:prompt` 可独立验证 section 是否注册 |
 | 提示里的 `Project:` / `Engine:` 仍是 `not probed yet` | 本会话还没调过 `cocos_doctor` | 正常：section 的 `text` 是 provider，首轮 doctor 之后自动补上版本与路径，无需重装 |
 | `pending (waiting for service: tools)` | 插件树里没有 tools 服务 | `dsh-base` 没作为 bundle 挂上；检查 profile 的 `bundles` |
@@ -2603,7 +2618,7 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 | 参数页点保存报 `settings.write-failed` | 写盘失败（本机实测过一次 `EPERM: rename ...tmp -> project.json`） | **已自动回滚**，`message` 里有备份路径；再点一次通常就成功（瞬时冲突）。要手工恢复就 `cp <file>.bak-<ts> <file>` |
 | `▶ 运行` 后 iframe 一片白，但直连 `http://127.0.0.1:7456/` 是好的 | 产物没问题，问题在手机壳 | 看 `GET /__device/state` 的 `ready` 与 `lastError`；再确认 iframe 高度不是 150 px（`.cw-body` 必须是 flex column） |
 | 预览提示「nothing to preview」/ 404 | **构建失败会先清空 `build/<platform>/` 再编译**，失败后 `index.html` 一起没了 | 这是 Cocos CLI 的真实行为，不是插件 bug。重新点运行（或 `cocos_build { action: "start" }`）重建 |
-| 点虚拟 `▲` 却在开火 | 键位遮挡：`.cw-fire` 曾是 `.cw-dpad` 子元素，72×72 圆盖住 132 盒右上角 | 已修（fire 改为并列 flex item）。回归断言在 `verify-live-device.mjs` 的 1b/1c，用 `elementFromPoint` 验，别用 `dispatchEvent` |
+| 点虚拟 `▲` 却在开火 | 键位遮挡：`.cw-fire` 曾是 `.cw-dpad` 子元素，72×72 圆盖住 132 盒右上角 | 已修（fire 改为并列 flex item）。屏幕按键后来整体移除，由 1b「画面上没有任何覆盖层」接替 |
 | 手机扫码 403 | 链接里的 `?k=` 被截断/改写，或 `lan/stop` 后旧链接失效 | 重新 `POST /__device/lan` 拿新链接 |
 | 手机能打开页面但没画面 | 不在同一网段，或防火墙挡了随机端口 | 端口是 `POST /__device/lan` 返回的 `port`（**不是 7456**），放行它 |
 | 改资源后不自动重建 | `实时 关`，或改的路径在忽略列表里（`library/` `temp/` `build/` `profiles/`） | 点「实时 开」；只改 `assets/` 下的文件才会触发 |

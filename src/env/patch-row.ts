@@ -251,6 +251,9 @@ export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
     }
   }
   const row = effectiveProfileRow()
+  // 按文件原有的行尾拼回去：CRLF 文件若统一成 LF，下面的「内容没变」短路永远不成立，
+  // 同值调用也会整份重写并留一个 .bak。
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
   const lines = text.split(/\r?\n/)
   const block = findRowBlock(lines, row.id, row.name)
   if (block === null) {
@@ -274,7 +277,7 @@ export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
   }
   if (update.cliPath !== undefined) applyScalar(lines, block, config, 'cliPath', update.cliPath)
   if (update.enginePath !== undefined) applyScalar(lines, block, config, 'enginePath', update.enginePath)
-  const next = lines.join('\n')
+  const next = lines.join(eol)
   if (next === text) {
     return { written: true, path, backupPath: null, row: before }
   }

@@ -175,6 +175,18 @@ check(
   FAILURE_PLAYBOOK.every((mode) => text.includes(mode.fix)),
   `${FAILURE_PLAYBOOK.length} fixes`,
 )
+// 工具链是可选项：只有构建真的因缺可执行文件失败才提这条，而且要先问用户。
+{
+  const mode = FAILURE_PLAYBOOK.find((entry) => entry.id === 'toolchain-missing')
+  check(
+    'the toolchain repair is gated on a real build failure and asks the user first',
+    mode !== undefined
+      && mode.symptom.startsWith('a build fails')
+      && !mode.symptom.includes('`static/tools` is incomplete')
+      && mode.fix.includes('ask the user first'),
+    `${mode?.symptom} → ${mode?.fix}`,
+  )
+}
 
 // 6. Recognition: the playbook can be applied to a real error string.
 const NODE_ABI_ERROR = "Error: The module was compiled against a different Node.js version using "

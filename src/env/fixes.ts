@@ -183,6 +183,7 @@ function fix(
   cwd: string,
   script: string,
   note?: string,
+  hint?: string,
 ): FixSuggestion {
   const command = `npm run ${script}`
   return {
@@ -191,6 +192,7 @@ function fix(
     command,
     argv: ['npm', 'run', script],
     ...(note === undefined ? {} : { note }),
+    ...(hint === undefined ? {} : { hint }),
   }
 }
 
@@ -459,8 +461,16 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
       + 'tell two source trees of the same version apart, and doctor reports a warning on every run.',
       cliRoot,
       'pack:engine-sdk',
-      `${NPM_NOTE} This writes <engine>/engine-sdk.json with a content hash. It is required only for `
-      + 'prepared-SDK installs and for reproducible diagnostics.',
+      `${NPM_NOTE} Optional: builds do not read engine-sdk.json, so a source checkout never has it. `
+      + 'The script needs the compiled engine and room for a second copy of the tree, and it refuses an '
+      + 'existing output directory.',
+      // 可选修复：清单从哪来、为什么跑完警告还在，都要写在命令旁边（按 workflow/pack-sdk.js 的实际行为）。
+      'optional — skip unless the user wants a reproducible engine identity. `pack:engine-sdk` copies the '
+      + 'engine the CLI itself resolves (config.local.json#enginePath, else packages/engine) into a NEW '
+      + 'directory, by default <cli>/.publish/sdk/cocos-engine-sdk-<version>-<platform>-<arch>/, and writes '
+      + 'engine-sdk.json there (engineVersion plus a sha256 revision over the file list). A source checkout '
+      + 'never gets the file, so the warning stays until that directory is the engine in use: '
+      + 'cocos_configure_env { "enginePath": "<that directory>" }.',
     ))
   }
 
@@ -501,9 +511,13 @@ export function suggestFixes(snapshot: Omit<EnvironmentSnapshot, 'fixes'>): FixS
       + 'bake lightmaps will fail late with a missing-executable error.',
       cliRoot,
       'download-tools',
-      `${NPM_NOTE} Downloads roughly 500 MB on a cold cache. Entries that already exist are skipped: `
-      + 'delete the offending directory under `static/tools` (or its `manifest.json` entry) to force a '
-      + 're-download — `download-tools` does not accept a --force flag.',
+      `${NPM_NOTE} Optional: only texture compression and lightmap baking need these tools. Ask the user `
+      + 'before downloading.',
+      // 可选修复：约 500 MB 的下载不能成为默认动作（按 workflow/download-tools.js 的实际行为）。
+      'optional — skip unless the project needs texture compression or lightmap baking, and ask the user '
+      + 'before downloading. `download-tools` fetches the missing entries from download.cocos.com into '
+      + '<cli>/static/tools, roughly 500 MB in total. An entry whose directory already exists is skipped, '
+      + 'so delete that directory to force a re-download — there is no --force flag.',
     ))
   }
 

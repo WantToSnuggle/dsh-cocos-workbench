@@ -199,6 +199,7 @@ export class McpClient {
     const composed = signal === undefined ? timeout : AbortSignal.any([timeout, signal])
 
     let response: Response
+    let text: string
     try {
       response = await fetch(this.url, {
         method: 'POST',
@@ -206,6 +207,9 @@ export class McpClient {
         body: JSON.stringify(body),
         signal: composed,
       })
+      // 读正文也放在同一个保护里：超时或取消恰好落在这一段时，抛出的仍是同一种
+      // transport 错误，调用方不用再区分「等响应头时超时」和「读正文时超时」。
+      text = await response.text()
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       throw new McpTransportError(
@@ -214,8 +218,6 @@ export class McpClient {
         error,
       )
     }
-
-    const text = await response.text()
 
     if (!response.ok) {
       throw new McpHttpError(response.status, text, { url: this.url })

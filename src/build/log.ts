@@ -15,7 +15,7 @@
  * @module dsh-cocos-workbench/build/log
  */
 
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { stripAnsi } from '../daemon/process-tree.js'
@@ -220,9 +220,16 @@ export function readLogDiagnosis(
     if (!stat.isFile()) return undefined
     if (stat.size > maxBytes) {
       // Keep the tail: the failure reason lives at the end for long logs, and
-      // the head only carries the parameter echo.
-      const handle = readFileSync(logPath)
-      text = handle.subarray(handle.length - maxBytes).toString('utf8')
+      // the head only carries the parameter echo. Only those bytes are read —
+      // reading the whole file first would defeat the cap on a runaway log.
+      const fd = openSync(logPath, 'r')
+      try {
+        const buffer = Buffer.allocUnsafe(maxBytes)
+        const read = readSync(fd, buffer, 0, maxBytes, stat.size - maxBytes)
+        text = buffer.subarray(0, read).toString('utf8')
+      } finally {
+        closeSync(fd)
+      }
     } else {
       text = readFileSync(logPath, 'utf8')
     }

@@ -111,6 +111,8 @@ const createTool = defineTool({
     + 'The scene is created AND opened, so cocos_scene_node and cocos_scene_query (target "current") work '
     + 'immediately; `sceneOpened` reports whether that succeeded, and an open failure is a warning, not a failed '
     + 'create (the project is still buildable). '
+    + 'A new project also gets the `assets/` skeleton (scripts, prefabs, textures, ui, audio, resources; models '
+    + 'and materials for 3d), which is where later assets go; the summary repeats the layout. '
     + 'On success the project becomes the session default, so cocos_scene_* and cocos_build target it without a '
     + '`project` argument. No MCP restart is needed: the server for a project is started on first use. '
     + 'Returns {projectPath, sceneUrl, sceneUuid, sceneOpened, buildable} plus the toolchain actually used.',

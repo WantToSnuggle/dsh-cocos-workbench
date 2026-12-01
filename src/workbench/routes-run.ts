@@ -169,10 +169,11 @@ function registerBuildStart(ctx: WebServerContext): () => void {
         )
       }
 
-      const platform = resolveRunPlatform(stringField(body, 'platform'))
-      const options = objectField(body, 'options') ?? {}
-
       try {
+        // 平台解析放在 try 里：它拒绝的值是请求错误（settings.invalid → 400），落到外面会被当成 500。
+        const platform = resolveRunPlatform(stringField(body, 'platform'))
+        const options = objectField(body, 'options') ?? {}
+
         // The session's debug switch is merged under the caller's options so an
         // explicit `{ debug: false }` from the panel wins over the stored one.
         const task = requireBuildManager().start({
@@ -336,8 +337,9 @@ function registerPreviewStart(ctx: WebServerContext): () => void {
         )
       }
 
-      const platform = resolveRunPlatform(stringField(body, 'platform'))
+      // 平台解析放在 try 里：它拒绝的值是请求错误（settings.invalid → 400），落到外面会被当成 500。
       try {
+        const platform = resolveRunPlatform(stringField(body, 'platform'))
         const status = await requirePreviewManager().start({ projectPath, platform })
         return { ok: true as const, data: toPreviewView(status) }
       } catch (error) {

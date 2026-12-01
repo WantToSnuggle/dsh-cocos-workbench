@@ -90,6 +90,7 @@ interface FixView {
   command: string
   runnable: boolean
   note?: string
+  hint?: string
   agentAction?: {
     tool: 'cocos_configure_env'
     args: { cliPath?: string | null; enginePath?: string | null }
@@ -111,6 +112,7 @@ function toFixView(suggestion: FixSuggestion): FixView {
     command: suggestion.command,
     runnable: isRunnableFix(suggestion),
     ...(suggestion.note === undefined ? {} : { note: suggestion.note }),
+    ...(suggestion.hint === undefined ? {} : { hint: suggestion.hint }),
     ...(suggestion.agentAction === undefined ? {} : { agentAction: suggestion.agentAction }),
   }
 }
@@ -258,6 +260,8 @@ function buildValue(
     const [first, ...rest] = rendered.split('\n')
     lines.push(`fix: ${first}`)
     for (const line of rest) lines.push(line === '' ? '' : `     ${line}`)
+    // 可选修复的说明紧贴命令：文本里只有一行 `fix:` 时，模型会把它当成必做项。
+    if (suggestion.hint !== undefined) lines.push(`     ${suggestion.hint}`)
   }
 
   // The CLI rows must survive a failed CLI probe: `snapshot.cli` is null exactly
@@ -485,6 +489,11 @@ const doctorTool = defineTool({
               },
               runnable: { type: 'boolean', description: 'True when `command` is a shell command.' },
               note: { type: 'string', description: 'Caveats and follow-up steps.' },
+              hint: {
+                type: 'string',
+                description: 'Optional repair only: one line on what the command does and when it is worth '
+                  + 'running. It is also printed under the fix in `message`. Do not run an optional fix unasked.',
+              },
               agentAction: {
                 type: 'object',
                 additionalProperties: false,

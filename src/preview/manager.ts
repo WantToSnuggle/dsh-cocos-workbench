@@ -47,6 +47,20 @@ function previewKey(projectPath: string, platform: string): string {
   return `${normalised}::${platform.toLowerCase()}`
 }
 
+/** Platform ids name one directory under `build/`: no separators, no leading dot. */
+const PLATFORM_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+/**
+ * Whether `platform` is shaped like a platform id (`web-mobile`, `android`, …).
+ *
+ * The id is joined straight into `build/<platform>`, so a value with a path
+ * separator or a leading dot would name a directory outside the build output
+ * and turn the preview into a server for whatever sits there.
+ */
+export function isPlatformId(platform: string): boolean {
+  return PLATFORM_ID.test(platform)
+}
+
 /**
  * Verify that a build output exists and looks like a servable site.
  *
@@ -110,6 +124,13 @@ export class PreviewManager {
       throw new PreviewRejectedError(
         'preview.disposed',
         'The dsh-cocos-workbench preview manager has been disposed; the plugin was unloaded.',
+      )
+    }
+    if (!isPlatformId(request.platform)) {
+      throw new PreviewRejectedError(
+        'preview.bad-platform',
+        `"${request.platform}" is not a platform id. A platform names one directory under build/ `
+        + '(letters, digits, "-", "_" and "."), for example "web-mobile".',
       )
     }
 
@@ -199,7 +220,9 @@ export class PreviewManager {
 
     const offFinish = manager.on('finish', (task: BuildTask) => {
       if (!matches(task)) return
-      this.#watchers.get(key)?.resume()
+      // 先把这次结果告诉壳，再恢复 watcher。顺序不能反：resume() 会同步补发暂停期间
+      // 积压的变更，可能当场起下一次构建——那一次自己会广播 building。反过来的话，壳会
+      // 在新构建进行中才收到「已重建」，把正在重写的产物切成活动帧，状态也停在「就绪」。
       if (task.phase === 'success') {
         server.broadcast({ type: 'rebuilt', at: task.finishedAt ?? Date.now(), sizeBytes: task.sizeBytes })
       } else {
@@ -207,6 +230,7 @@ export class PreviewManager {
         // status changes, so a typo in a script does not blank the screen.
         server.broadcast({ type: 'failed', errorLine: task.errorLine ?? task.reason ?? 'Build failed.' })
       }
+      this.#watchers.get(key)?.resume()
     })
 
     return () => {
@@ -254,28 +278,19 @@ export class PreviewManager {
   }
 
   /**
-   * Stop one server, or every server when no pair is named.
+   * 等在途的启动落地，再关掉 `wants` 选中的服务器。
    *
-   * Idempotent: stopping an unknown pair is a no-op that reports `false`.
+   * 先等 `#starting` 是必须的：否则 stop 看不到还在监听中的那一个、报 `stopped: 0`，
+   * 随后它监听成功，而调用方（面板）已经回到空闲——这个服务器就再没人去关了。
    */
-  async stop(projectPath?: string, platform?: string): Promise<number> {
-    const targets: PreviewServer[] = []
-    if (projectPath === undefined) {
-      targets.push(...this.#servers.values())
-    } else {
-      const keys = platform === undefined
-        ? [...this.#servers.keys()].filter(key => key.startsWith(
-          `${resolve(projectPath).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}::`,
-        ))
-        : [previewKey(projectPath, platform)]
-      for (const key of keys) {
-        const server = this.#servers.get(key)
-        if (server !== undefined) targets.push(server)
-      }
+  async #stopMatching(wants: (key: string) => boolean): Promise<number> {
+    for (const [key, pending] of [...this.#starting]) {
+      if (wants(key)) await pending.catch(() => undefined)
     }
 
     let stopped = 0
-    for (const server of targets) {
+    for (const [key, server] of [...this.#servers]) {
+      if (!wants(key)) continue
       const wasListening = server.status().state === 'listening'
       await server.stop()
       if (wasListening) stopped += 1
@@ -286,8 +301,34 @@ export class PreviewManager {
         this.#servers.delete(key)
       }
     }
-    if (projectPath === undefined) this.#stopLive()
     return stopped
+  }
+
+  /**
+   * Stop one server, or every server when no pair is named.
+   *
+   * Idempotent: stopping an unknown pair is a no-op that reports `false`.
+   */
+  async stop(projectPath?: string, platform?: string): Promise<number> {
+    if (projectPath === undefined) {
+      const stopped = await this.#stopMatching(() => true)
+      this.#stopLive()
+      return stopped
+    }
+    const scope = previewKey(projectPath, platform ?? '')
+    return this.#stopMatching((key) => (platform === undefined ? key.startsWith(scope) : key === scope))
+  }
+
+  /**
+   * Stop every server that is not serving `projectPath`.
+   *
+   * The workbench shows one project at a time. When that project changes, the
+   * previous project's preview would otherwise keep listening with nobody
+   * looking, and its asset watcher would keep rebuilding it on every edit.
+   */
+  async stopExcept(projectPath: string): Promise<number> {
+    const keep = previewKey(projectPath, '')
+    return this.#stopMatching((key) => !key.startsWith(keep))
   }
 
   /** Close every server and refuse further starts. */

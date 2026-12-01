@@ -40,7 +40,7 @@ import { describeInstallRoot } from '../env/install-root.js'
 import { peekEnvironment, resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
 import type { Gate } from '../gating/gate.js'
-import { getPreviewManager, previewRootOf } from '../preview/manager.js'
+import { getPreviewManager, isPlatformId, previewRootOf } from '../preview/manager.js'
 import type { PreviewStatus } from '../preview/types.js'
 import { resolveProjectPath } from '../tools/project.js'
 import { registerAssetsRoutes } from './routes-assets.js'
@@ -139,7 +139,17 @@ export function getSessionState(): WorkbenchSessionState {
  */
 export function setSessionState(patch: Partial<WorkbenchSessionState>): WorkbenchSessionState {
   if (patch.platform !== undefined && patch.platform.trim() !== '') {
-    sessionState.platform = patch.platform.trim()
+    const platform = patch.platform.trim()
+    // 平台会被直接拼成 build/<platform>，并且每次 /state 都对那个目录做同步统计：
+    // 带分隔符或以点开头的值不是平台，存进来之后轮询会反复占住宿主的事件循环。
+    if (!isPlatformId(platform)) {
+      throw new WorkbenchHttpError(
+        WB_CODES.settingsInvalid,
+        `"${platform}" is not a platform id (letters, digits, "-", "_" and "."), for example "web-mobile".`,
+        { hint: 'Pick one of the platforms the panel offers.', status: 400 },
+      )
+    }
+    sessionState.platform = platform
   }
   if (patch.debug !== undefined) sessionState.debug = patch.debug
   return getSessionState()

@@ -303,6 +303,21 @@ try {
     && commandsOf(healthy.value).some((command) => command.includes('pack:engine-sdk')),
     commandsOf(healthy.value).join(' ; '),
   )
+  // 可选修复必须在命令旁边写明“为什么可以不做”：文本里每条修复只有一行 `fix:`，模型会照着跑。
+  const engineSdkFix = (healthy.value?.fixes ?? []).find((fix) => fix.command.includes('pack:engine-sdk'))
+  check(
+    'healthy: the engine-sdk.json repair is marked optional and says where the manifest comes from',
+    typeof engineSdkFix?.hint === 'string'
+      && engineSdkFix.hint.startsWith('optional')
+      && engineSdkFix.hint.includes('.publish/sdk/cocos-engine-sdk-')
+      && engineSdkFix.hint.includes('cocos_configure_env'),
+    engineSdkFix?.hint?.slice(0, 120),
+  )
+  check(
+    'healthy: the optional hint is printed right under the fix line in the message',
+    typeof healthy.value?.message === 'string'
+      && /\nfix: [^\n]*npm run pack:engine-sdk\n\s+optional[^\n]*engine-sdk\.json/.test(healthy.value.message),
+  )
   check(
     'healthy: probe history is exposed for debugging',
     Array.isArray(healthy.value?.probes) && healthy.value.probes.some((probe) => probe.ok === true),
@@ -483,6 +498,21 @@ try {
     'half-cli: a missing static/tools suggests download-tools in the CLI checkout',
     runsIn(bareCli.value, fakeCli, 'download-tools'),
     commandsOf(bareCli.value).find((command) => command.includes('download-tools')),
+  )
+  // 工具链是可选项：约 500 MB 的下载不能成为 agent 的默认动作。
+  const toolsFix = (bareCli.value?.fixes ?? []).find((fix) => fix.command.includes('download-tools'))
+  check(
+    'half-cli: the toolchain repair is optional and tells the agent to ask before downloading',
+    typeof toolsFix?.hint === 'string'
+      && toolsFix.hint.startsWith('optional')
+      && toolsFix.hint.includes('download.cocos.com')
+      && toolsFix.hint.includes('ask the user'),
+    toolsFix?.hint?.slice(0, 120),
+  )
+  check(
+    'half-cli: the toolchain gap never becomes an error',
+    (bareCli.value?.errors ?? []).every((error) => !/toolchain|static\/tools/i.test(error)),
+    (bareCli.value?.errors ?? []).join(' ; '),
   )
   check(
     'half-cli: the toolchain gap is a warning, not a blocker',

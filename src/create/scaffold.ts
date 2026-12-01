@@ -188,3 +188,46 @@ export async function runScaffold(input: ScaffoldInput): Promise<ScaffoldResult>
 
   return { ...base, ok: true, packageJson }
 }
+
+// ---------------------------------------------------------------------------
+// `assets/` 骨架。
+// ---------------------------------------------------------------------------
+
+/** 每个新项目 `assets/` 下预建的目录，按列出顺序。 */
+export const ASSET_SKELETON_DIRS: readonly string[] = [
+  'scripts',
+  'prefabs',
+  'textures',
+  'ui',
+  'audio',
+  'resources',
+]
+
+/** 3d 项目额外预建的目录。 */
+export const ASSET_SKELETON_DIRS_3D: readonly string[] = ['models', 'materials']
+
+/** 某一类项目的完整骨架。 */
+export function assetSkeletonDirs(type: ProjectType): readonly string[] {
+  return type === '3d' ? [...ASSET_SKELETON_DIRS, ...ASSET_SKELETON_DIRS_3D] : ASSET_SKELETON_DIRS
+}
+
+/**
+ * 给刚建好的项目补 `assets/` 骨架，返回没建出来的目录名（全部成功时为空）。
+ *
+ * `cocos create` 不建 `assets/`，场景步骤只在根下留一个 `.scene`；没有约定时，
+ * 后续每个会话往里放素材都会自己起目录名。目录故意留空：场景步骤一启动资源库，
+ * 它就会像对待拖进编辑器的文件夹一样给每个目录补 `.meta`。
+ *
+ * 不抛错：`assets/` 建不出来只是少了几个空目录，项目仍然可构建，调用方只需要知道缺了哪些。
+ */
+export function ensureAssetSkeleton(projectPath: string, type: ProjectType): string[] {
+  const missing: string[] = []
+  for (const dir of assetSkeletonDirs(type)) {
+    try {
+      mkdirSync(join(projectPath, 'assets', dir), { recursive: true })
+    } catch {
+      missing.push(dir)
+    }
+  }
+  return missing
+}

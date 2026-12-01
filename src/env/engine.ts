@@ -348,7 +348,17 @@ export function resolveEngine(options: EngineProbeOptions = {}): EngineProbeOutc
   const cliRoot = options.cliRoot ?? null
   const direct: EngineCandidate[] = []
 
-  // ── 1-2. Explicit overrides and the project's own pointer ────────────────
+  // ── 1. The profile-local override ────────────────────────────────────────
+  // The operator's own answer, delivered through the file `cocos_configure_env`
+  // rewrites. It comes ahead of the config and env vars because it is the most
+  // recent explicit decision, and the shadow rule retires it as soon as the
+  // patch row is edited by hand. Behind them, an install whose row already names
+  // an enginePath could never be pointed at a new one without a reload: the tool
+  // wrote both files, re-probed the old path and reported success.
+  const localCandidate = localOverrideCandidate(warnings)
+  if (localCandidate !== null) direct.push(localCandidate)
+
+  // ── 1.5. Explicit overrides ──────────────────────────────────────────────
   if (options.enginePath !== undefined && options.enginePath.length > 0) {
     direct.push({ label: 'config.enginePath', path: resolve(options.enginePath), source: 'config', phase: 'override' })
   }
@@ -358,13 +368,7 @@ export function resolveEngine(options: EngineProbeOptions = {}): EngineProbeOutc
   if (fromEnv !== undefined && fromEnv.length > 0) {
     direct.push({ label: 'env.COCOS_ENGINE_PATH', path: resolve(fromEnv), source: 'config', phase: 'override' })
   }
-  // ── 1.5. The profile-local override ──────────────────────────────────────
-  // The operator's own answer, delivered through the file `cocos_configure_env`
-  // rewrites. Ahead of `project` for the same reason the config and env vars are:
-  // it is a statement about this machine, not a hint the project supplied.
-  const localCandidate = localOverrideCandidate(warnings)
-  if (localCandidate !== null) direct.push(localCandidate)
-
+  // ── 2. The project's own pointer ─────────────────────────────────────────
   const fromProject = projectEngineCandidate(options.projectPath)
   if (fromProject !== undefined) {
     direct.push({ label: fromProject.label, path: fromProject.path, source: 'project-settings', phase: 'project' })
@@ -490,7 +494,9 @@ export function matchEngineVersion(version: string, policy: CompatibilityPolicy)
     const stable = /^~\s*(\d+)\.(\d+)\.(\d+)$/.exec(policy.stable.trim())
     if (stable === null) return true
     const [, sMajor, sMinor, sPatch] = stable
-    return major === sMajor && minor === sMinor && patch === sPatch
+    // `~x.y.z` 是 semver 范围（同 major.minor 内 patch 不低于它），不是精确版本：
+    // 按全等比较会把 4.0.1 对 `~4.0.0` 判成不兼容，而 CLI 自己用的是 satisfies。
+    return major === sMajor && minor === sMinor && Number(patch) >= Number(sPatch)
   }
   const parts = prerelease.split('.')
   if (parts.length !== 2) return false

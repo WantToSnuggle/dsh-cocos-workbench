@@ -196,6 +196,8 @@ export class CocosDaemon {
   #running: Running | undefined
   #starting: Promise<Running> | undefined
   #stopping: Promise<void> | undefined
+  /** 每次 stop() 自增；一次启动据此判断自己是否已经被 stop() 取消。 */
+  #generation = 0
   #restarts = 0
   #lastError: string | undefined
   #inflight = 0
@@ -266,10 +268,21 @@ export class CocosDaemon {
    * @param reason — short label recorded in diagnostics ("tool call", "restart").
    */
   async ensureRunning(reason = 'call'): Promise<McpClient> {
-    if (this.#running !== undefined && (this.#state === 'ready' || this.#state === 'busy')) {
-      return this.#running.client
+    for (;;) {
+      if (this.#running !== undefined && (this.#state === 'ready' || this.#state === 'busy')) {
+        return this.#running.client
+      }
+      if (this.#starting !== undefined) return (await this.#starting).client
+      const stopping = this.#stopping
+      if (stopping === undefined) break
+      // 正在停止时先等它停完。否则旧进程的收尾（清空 #running、状态置 idle）会落在新进程
+      // 启动之后，把新进程的句柄清掉：那个进程从此没人停得掉，下一次调用还会再拉一个。
+      try {
+        await stopping
+      } catch {
+        // 停止失败也要继续启动，下面会拉起一个新进程。
+      }
     }
-    if (this.#starting !== undefined) return (await this.#starting).client
 
     if (this.#state === 'failed') {
       const budget = this.#options.maxRestarts ?? 1
@@ -324,10 +337,13 @@ export class CocosDaemon {
       } catch (error) {
         // A transport failure means the process is gone: mark failed so the next
         // call can use the restart budget, but let the caller see the real error.
-        if (error instanceof McpTransportError) this.#fail(error.message)
+        // 只针对仍是当前实例的 client：被 stop() 杀掉的是旧进程，它的失败不该把
+        // 刚重启的新实例（或用户主动停掉后的 idle）改判成 failed。
+        if (error instanceof McpTransportError && this.#running?.client === client) this.#fail(error.message)
         throw error
       } finally {
-        this.#inflight -= 1
+        // stop() 会把计数直接归零，之后这次在途调用再减一次就是负数，状态会卡在 busy。
+        this.#inflight = Math.max(0, this.#inflight - 1)
         if (this.#state === 'busy' && this.#inflight === 0) this.#setState('ready')
       }
     }
@@ -402,6 +418,7 @@ export class CocosDaemon {
 
   /** Spawn the child, poll the handshake, probe readiness, and go `ready`. */
   async #start(reason: string): Promise<Running> {
+    const generation = this.#generation
     this.#setState('starting')
     this.#logTail = []
     this.#readyProbeAttempts = 0
@@ -435,6 +452,11 @@ export class CocosDaemon {
       running = { child, client, port }
       this.#running = running
 
+      // 选端口期间来了 stop()：那次 stop 看到的还没有进程，直接返回了，这里补上，不把它拉起来。
+      if (generation !== this.#generation) {
+        throw new DaemonStartError('The start was cancelled by a stop().', { projectPath: this.projectPath })
+      }
+
       await this.#waitForHandshake(child, client, url, reason)
       this.#handshakeMs = Date.now() - spawnedAt
 
@@ -446,7 +468,8 @@ export class CocosDaemon {
       this.#running = undefined
       if (running !== undefined) await killProcessTree(running.child)
       const message = error instanceof Error ? error.message : String(error)
-      this.#fail(message)
+      // 被 stop() 打断的启动不算失败：状态已由 stop() 置为 idle，下一次启动也不该占用重启预算。
+      if (generation === this.#generation) this.#fail(message)
       if (error instanceof DaemonStartError) throw error
       throw new DaemonStartError(message, { projectPath: this.projectPath }, error)
     }
@@ -625,6 +648,8 @@ export class CocosDaemon {
       this.#lastError = `spawn failed: ${error.message}`
     })
     child.once('exit', (code, signal) => {
+      // #fail() 是异步杀进程的，被丢弃的旧进程晚到的 exit 不能影响已经换过的新实例。
+      if (this.#running?.child !== child) return
       // Unexpected exit while serving: the process is gone, so future calls must restart.
       if (this.#state === 'ready' || this.#state === 'busy' || this.#state === 'starting') {
         this.#fail(`the MCP server exited unexpectedly (code ${String(code)}, signal ${String(signal)})`)
@@ -635,7 +660,13 @@ export class CocosDaemon {
   /** Transition to `failed`, recording the reason and refunding a long uptime's budget. */
   #fail(message: string): void {
     this.#lastError = message
+    const running = this.#running
     this.#running = undefined
+    // 调用超时或被取消也会走到这里，但进程还活着、还在跑那次构建：不杀掉它，下一次调用
+    // 就会在同一个项目上再拉起一个编辑器，两个实例抢同一份 temp/ 和 library/。
+    if (running !== undefined && running.child.exitCode === null && running.child.signalCode === null) {
+      void killProcessTree(running.child)
+    }
     // A server that served fine for a while and then died is a fresh incident.
     if (this.#readySince !== 0 && Date.now() - this.#readySince > HEALTHY_RESET_MS) {
       this.#restarts = 0
@@ -658,6 +689,7 @@ export class CocosDaemon {
    * uses `taskkill /T /F` because the CLI leaves a scene worker behind otherwise.
    */
   async stop(): Promise<void> {
+    this.#generation += 1
     const inProgress = this.#stopping
     if (inProgress !== undefined) return inProgress
 
@@ -695,6 +727,18 @@ export class CocosDaemon {
 }
 
 /**
+ * 注册表的键：分隔符、尾斜杠、大小写都不影响身份（与 `gating/store.ts` 的
+ * `workspaceKey` 同一条规则），相对路径按进程 cwd 补全。
+ *
+ * 不规范化的后果是同一个项目起两个 `start-mcp-server`：`cocos_create` 回填的是
+ * `E:\x\MyGame`，模型按示例传 `e:/x/MyGame/` 时就多出一个 daemon，
+ * `cocos_mcp_status` 还报 "0 daemon(s) known"。
+ */
+function registryKey(projectPath: string): string {
+  return resolvePath(projectPath).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/**
  * Registry of daemons keyed by absolute project path.
  *
  * The plugin holds one registry; tools resolve their daemon from the project
@@ -710,11 +754,17 @@ export class DaemonRegistry {
 
   /** Get or create the daemon for a project path. */
   get(projectPath: string, overrides: Partial<Omit<DaemonOptions, 'projectPath'>> = {}): CocosDaemon {
-    const existing = this.#daemons.get(projectPath)
+    const key = registryKey(projectPath)
+    const existing = this.#daemons.get(key)
     if (existing !== undefined) return existing
     const daemon = new CocosDaemon({ ...this.#defaults, ...overrides, projectPath })
-    this.#daemons.set(projectPath, daemon)
+    this.#daemons.set(key, daemon)
     return daemon
+  }
+
+  /** The daemon registered for a project path, when one exists; creates nothing. */
+  find(projectPath: string): CocosDaemon | undefined {
+    return this.#daemons.get(registryKey(projectPath))
   }
 
   /** Every daemon this registry created. */

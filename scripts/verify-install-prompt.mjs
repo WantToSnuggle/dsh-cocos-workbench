@@ -142,6 +142,11 @@ const REQUIRED = [
   ['占用只统计一次', '占用空间只统计一次'],
   ['五个产物仍在', 'bin/.declarations/cc.editor.d.ts'],
   ['平台资产检查仍在', 'dist/core/builder/platforms/web-mobile/package.json'],
+  // 工具链与 engine-sdk.json 是可选项：没有特别需求就跳过，不让 agent 默认去下载。
+  ['两条 warning 是正常的', 'warning 里有两条是正常的'],
+  ['static/tools 不全也在正常之列', 'static/tools 不全'],
+  ['不自行下载', '不要自行下载'],
+  ['点名跳过的两条命令', '跳过 npm run download-tools 和 npm run pack:engine-sdk'],
 ]
 for (const [label, needle] of REQUIRED) {
   check(`写明了：${label}`, text.includes(needle), needle)
@@ -157,6 +162,8 @@ const BANNED = [
   ['codeload 直连作为唯一方式', '用 codeload 下载 zip：更快'],
   // `/cocos` 命令在 0.1.0 被移除（开关迁到了工作台）：让用户发它是一条死路。
   ['/cocos on（命令已移除，开关在工作台）', '/cocos on'],
+  // 旧说法只把 engine-sdk.json 一条算作正常，会把 static/tools 的 warning 当成要修的问题。
+  ['只有一条 warning 正常（已改为两条）', '只有 warning 里出现 engine-sdk.json 缺失是正常的'],
 ]
 for (const [label, needle] of BANNED) {
   check(`不再出现：${label}`, !text.includes(needle), needle)

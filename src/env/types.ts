@@ -193,6 +193,13 @@ export interface FixSuggestion {
   /** Extra context: why this command, or what to do afterwards. */
   note?: string
   /**
+   * 紧跟在文本摘要 `fix:` 行后面的一行说明：这条命令做什么、什么时候才值得做。
+   *
+   * 只给可选修复用。文本里每条修复默认只有一行命令，模型看到 `fix:` 就会照着跑；
+   * 可选项必须把“为什么可以不做”写在命令旁边，否则 agent 会自行去下载或重打包。
+   */
+  hint?: string
+  /**
    * The tool call that performs this repair, when one exists.
    *
    * A suggestion that only prints YAML asks the user to leave the conversation,

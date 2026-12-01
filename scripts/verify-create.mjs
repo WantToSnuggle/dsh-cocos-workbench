@@ -54,6 +54,11 @@ const BUILD_TIMEOUT_MS = Number(process.env.COCOS_BUILD_TIMEOUT_MS ?? 600_000)
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-create-'))
 
+/** `cocos_create` 给新项目预建的 `assets/` 骨架（与 `src/create/scaffold.ts` 保持一致）。 */
+const SKELETON_COMMON = ['scripts', 'prefabs', 'textures', 'ui', 'audio', 'resources']
+/** 仅 3d 项目预建的目录。 */
+const SKELETON_3D_ONLY = ['models', 'materials']
+
 /** Normalise a Windows or POSIX path for comparison. */
 function samePath(left, right) {
   return String(left).replaceAll('\\', '/').toLowerCase() === String(right).replaceAll('\\', '/').toLowerCase()
@@ -197,6 +202,28 @@ try {
       samePath(created.value?.sceneFile, join(freshProject, 'assets', 'Main.scene')),
       created.value?.sceneFile,
     )
+    const missingDirs = SKELETON_COMMON.filter((dir) => !existsSync(join(freshProject, 'assets', dir)))
+    check(
+      'fresh: the assets/ skeleton exists',
+      missingDirs.length === 0,
+      missingDirs.length === 0 ? SKELETON_COMMON.join(', ') : `missing: ${missingDirs.join(', ')}`,
+    )
+    check(
+      'fresh: a 2d project does not get the 3d-only folders',
+      !SKELETON_3D_ONLY.some((dir) => existsSync(join(freshProject, 'assets', dir))),
+    )
+    // 场景步骤启动资源库后，空目录也要被导入：资源页靠 .meta 显示 uuid，没有就是没导入。
+    const unimported = SKELETON_COMMON.filter((dir) => !existsSync(join(freshProject, 'assets', `${dir}.meta`)))
+    check(
+      'fresh: the asset database imported every skeleton folder',
+      unimported.length === 0,
+      unimported.length === 0 ? 'every folder has a .meta' : `no .meta: ${unimported.join(', ')}`,
+    )
+    check(
+      'fresh: the summary states the assets layout',
+      created.text.includes('assets layout:') && SKELETON_COMMON.every((dir) => created.text.includes(dir)),
+      created.text.split('\n').find((line) => line.startsWith('assets layout:'))?.slice(0, 160),
+    )
     check(
       'fresh: the CLI wrote package.json',
       existsSync(join(freshProject, 'package.json'))
@@ -287,6 +314,8 @@ try {
     )
 
     // ── B. The same call again: repair, never overwrite ───────────────────
+    // 已有项目不补骨架：修旧项目时不能动别人的布局。先删掉一个骨架目录，重复调用后它必须仍然不在。
+    rmSync(join(freshProject, 'assets', 'ui'), { recursive: true, force: true })
     const again = await runTool(ctx, 'cocos_create', { project: freshProject, type: '2d' })
     console.log(`\n--- cocos_create (repeat) ---\n${again.text}\n`)
     check('repeat: the call still succeeds', again.value?.ok === true, `ok=${again.value?.ok}`)
@@ -312,6 +341,10 @@ try {
       existsSync(join(freshProject, 'assets', 'Main.scene'))
         && readJson(join(freshProject, 'assets', 'Main.scene.meta')).uuid === created.value?.sceneUuid,
     )
+    check(
+      'repeat: an existing project is not given missing skeleton folders',
+      !existsSync(join(freshProject, 'assets', 'ui')),
+    )
 
     // ── C. skipScene, then the plain call ────────────────────────────────
     const scaffoldOnly = join(scratch, 'ScaffoldOnly')
@@ -333,6 +366,18 @@ try {
     check(
       'skipScene: no scene was created',
       !existsSync(join(scaffoldOnly, 'assets', 'Main.scene')),
+    )
+    const skeleton3d = [...SKELETON_COMMON, ...SKELETON_3D_ONLY]
+    const missing3d = skeleton3d.filter((dir) => !existsSync(join(scaffoldOnly, 'assets', dir)))
+    check(
+      'skipScene: the 3d skeleton is there even without a scene',
+      missing3d.length === 0,
+      missing3d.length === 0 ? skeleton3d.join(', ') : `missing: ${missing3d.join(', ')}`,
+    )
+    check(
+      'skipScene: the summary states the assets layout, 3d-only folders included',
+      skipped.text.includes('assets layout:') && skipped.text.includes('models') && skipped.text.includes('materials'),
+      skipped.text.split('\n').find((line) => line.startsWith('assets layout:'))?.slice(0, 160),
     )
     check(
       'skipScene: it does not pretend a scene is open',

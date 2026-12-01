@@ -158,10 +158,13 @@ export function runProcess(
     })
 
     if (timeoutMs !== undefined && timeoutMs > 0) {
+      // setTimeout 对超过 2^31-1 的延时不会等待，而是立即触发：不钳住的话，
+      // 一个超大 timeoutMs 会让子进程刚起来就被当成「超时」杀掉。
+      const delay = Math.min(timeoutMs, 2 ** 31 - 1)
       timer = setTimeout(() => {
         timedOut = true
         child?.kill('SIGKILL')
-      }, timeoutMs)
+      }, delay)
       // Do not keep the host process alive just for the watchdog.
       timer.unref?.()
     }

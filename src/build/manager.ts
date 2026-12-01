@@ -252,6 +252,13 @@ export class BuildManager {
       task.notes.push('No MCP daemon is configured; using the cold CLI path.')
     }
 
+    // 请求已被取消时不再回退：CLI 路径拿到的是同一个已中止的 signal，只会再报一次
+    // aborted，却要先跑一遍环境探测、写一个临时构建配置。
+    if (signal?.aborted === true) {
+      this.#applyVerdict(task, { ok: false, code: 'build.aborted', reason: 'The build was cancelled.' })
+      return
+    }
+
     const attempt = await runCliBuild(shared)
     this.#applyVerdict(task, attempt.verdict)
     if (!attempt.verdict.ok) {

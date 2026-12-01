@@ -41,6 +41,7 @@ import { normalize, resolve } from 'node:path'
 import type { Gate } from '../gating/gate.js'
 import { configureEnvironmentDefaults, environmentDefaults } from '../env/resolver.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
+import { getPreviewManager } from '../preview/manager.js'
 import { scanWorkspaceProjects, isCocosProjectDir, type ProjectCandidate } from './project-scan.js'
 import {
   defineRoute,
@@ -429,6 +430,10 @@ export function registerProjectRoutes(ctx: WebServerContext, gate: Gate): () => 
       // `cliPath` and `enginePath` and every later tool call would fail to find
       // the interpreter. `verify-project-picker.mjs` (4.7) asserts this.
       configureEnvironmentDefaults({ ...environmentDefaults(), projectPath: absolute })
+
+      // 换了项目，旧项目的预览就没人看了：不在这里收掉，它会一直监听，资源一变还自动
+      // 重建。放在服务端而不是只靠面板：面板刷新后不记得有这个预览，就不会去停它。
+      await getPreviewManager()?.stopExcept(absolute)
 
       return { ok: true as const, data: await statePayload(ctx, gate, sidFromQuery(req)) }
     },

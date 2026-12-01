@@ -554,9 +554,8 @@ window.__ModuleLoader__.load({
     /**
      * The URL the preview iframe should load.
      *
-     * Live mode points at the phone shell (`/__device/`), which wraps the game in
-     * two alternating frames, adds virtual keys and rebuilds itself when assets
-     * change. Plain mode keeps the raw build output, which is what someone
+     * 实时模式指向手机壳（`/__device/`）：它把游戏包在两个交替的 iframe 里，负责输入映射，
+     * 并在资源变化时自动重建。Plain mode keeps the raw build output, which is what someone
      * checking "did the build really produce this?" wants. Both live on the same
      * origin as the preview server, so nothing here is cross-origin.
      */
@@ -576,9 +575,8 @@ window.__ModuleLoader__.load({
       const [run, setRun] = useState(idleRun)
       const [runError, setRunError] = useState(null)
       const [now, setNow] = useState(Date.now())
-      // Live mode swaps the iframe onto the phone shell, which adds virtual keys
-      // and rebuilds itself when assets change. Off means the plain game page —
-      // the escape hatch when someone wants to check the raw build output.
+      // 实时模式把 iframe 切到手机壳：它负责输入映射，并在资源变化时自动重建。
+      // 关掉就是纯游戏页面——想核对原始构建产物时的逃生口。
       const [live, setLive] = useState(true)
       // -- project picker: candidates listed from this session's workspace --
       // `projects` stays null until the first /projects answer, so the UI can
@@ -604,20 +602,60 @@ window.__ModuleLoader__.load({
       const toolsBlocked = tools !== null && tools.workspace === null
       const toolsReason = tools !== null && typeof tools.reason === 'string' ? tools.reason : ''
 
+      // 在途的「起预览 / 起任务」请求的代数。切项目、关开关、停引擎时自增：请求返回后
+      // 发现代数变了，说明它起的是旧项目的预览，而面板已经不等它了——刚起出来就收掉。
+      const startEpoch = React.useRef(0)
+      // /state 请求的序号。轮询、focus 刷新、切项目后的刷新会并发，只采用最新一次的响应：
+      // 旧响应晚到会把面板拉回上一个项目或上一个状态。
+      const stateSeq = React.useRef(0)
+
+      // -- 把 Host 报的在途预览接回来 ----------------------------------------
+      // 面板不是预览的唯一入口，页面重载、侧栏 tab 重挂载之后它也不记得自己起过的预览。
+      // Host 还在跑的预览由 /state.preview 说话：run 空闲时接回来，状态条才会显示
+      // 「运行中」并给出「停止」；关着开关时预览本来就该收掉，不接。
+      const adoptRun = useCallback((data) => {
+        setRun((previous) => {
+          if (previous.phase !== 'idle') return previous
+          if (data.tools === undefined || data.tools === null || data.tools.enabled !== true) return previous
+          const preview = data.preview
+          if (preview === null || preview === undefined || typeof preview.url !== 'string' || preview.url === '') return previous
+          return Object.assign(idleRun(), {
+            phase: 'ready',
+            mode: 'run',
+            platform: data.platform,
+            startedAt: Date.now(),
+            url: preview.url,
+            port: preview.port,
+          })
+        })
+      }, [])
+
       // -- /state: the chrome, and the fallback source of truth for preview --
       // 带 `sid`：工具开关是工作区级的，而它属于哪个工作区只有 Host 能从会话头上
       // 解析出来。tab 跨会话保活，换了会话往往就是换了工作区，所以 `sid` 一变就要重拉。
       const loadState = useCallback(async () => {
+        const seq = ++stateSeq.current
         try {
           const data = await api('/state' + (sid === null ? '' : '?sid=' + encodeURIComponent(sid)))
+          if (seq !== stateSeq.current) return null
           setState(data)
           setStateError(null)
+          adoptRun(data)
           return data
         } catch (error) {
+          if (seq !== stateSeq.current) return null
           setStateError(error)
           return null
         }
-      }, [sid])
+      }, [sid, adoptRun])
+
+      /** 采用一份由 POST 直接带回的 /state（`/project`、`/tools` 的响应就是它），并作废更早发出的 GET。 */
+      const applyState = useCallback((data) => {
+        stateSeq.current += 1
+        setState(data)
+        setStateError(null)
+        adoptRun(data)
+      }, [adoptRun])
 
       useEffect(() => {
         installStyles()
@@ -686,14 +724,19 @@ window.__ModuleLoader__.load({
       // 面板回到空闲；在途的构建不取消，让它跑完。
       const chooseProject = useCallback(async (path, session) => {
         if (!path) return null
+        // 等响应期间在途的启动都属于旧项目，返回后作废（见 startEpoch）。
+        startEpoch.current += 1
         setPicking(true)
         try {
-          const data = await api('/project', { method: 'POST', body: { path } })
+          // 带 `sid`：这条路由的响应就是一份 /state，而工具开关是工作区级的——不带 sid
+          // 解析不出工作区，`tools` 为 null，面板会先整个闪成关闭态，再由下一次 /state 拉回来。
+          const data = await api('/project' + (session ? '?sid=' + encodeURIComponent(session) : ''), { method: 'POST', body: { path } })
+          stateSeq.current += 1
           setState(data)
           setStateError(null)
+          adoptRun(data)
           setProjectsError(null)
-          // Collapse the 切换 strip: the choice is made, so the candidates go
-          // away and the panel shows the pages for the new project.
+          // Collapse the 切换 strip: the choice is made, so the candidates go away.
           setSwitching(false)
           if (run.phase !== 'idle') void stopPreview()
           loadState()
@@ -705,7 +748,7 @@ window.__ModuleLoader__.load({
         } finally {
           setPicking(false)
         }
-      }, [loadProjects, loadState, run.phase, stopPreview])
+      }, [adoptRun, loadProjects, loadState, run.phase, stopPreview])
 
       // -- the Host-native folder picker, then the same POST /project -------
       // `pickDirectory()` resolves to null when the user cancels — that is a
@@ -748,8 +791,13 @@ window.__ModuleLoader__.load({
       }, [run.phase])
 
       // -- serve the fresh build, then switch to the preview ----------------
-      const openPreview = useCallback(async platform => {
+      const openPreview = useCallback(async (platform, epoch) => {
         const data = await api('/preview', { method: 'POST', body: { platform } })
+        if (epoch !== startEpoch.current) {
+          // 等响应期间切了项目、关了开关或停了引擎：这是旧项目的预览，面板已经不等它了。
+          await api('/preview/stop', { method: 'POST', body: {} }).catch(() => undefined)
+          return null
+        }
         setRun(previous => Object.assign({}, previous, {
           phase: 'ready',
           url: data.url,
@@ -757,6 +805,7 @@ window.__ModuleLoader__.load({
         }))
         setView('preview')
         loadState()
+        return data
       }, [loadState])
 
       // -- POST /run | /build: start a task; neither route ever blocks --------
@@ -775,21 +824,30 @@ window.__ModuleLoader__.load({
           setRunError(new Error('请先打开一个会话'))
           return
         }
+        const epoch = startEpoch.current
         setRun(idleRun())
         setCancelledId(null)
         setView('panel')
         try {
           if (kind === 'build') {
             const started = await api('/build', { method: 'POST', body: {} })
-            setRun(buildingRun('build', started.taskId, started.platform, Date.now()))
+            if (epoch !== startEpoch.current) return
+            setRun(Object.assign(buildingRun('build', started.taskId, started.platform, Date.now()), { epoch }))
             loadState()
             return
           }
           const data = await api('/run', { method: 'POST', body: force === true ? { force: true } : {} })
+          if (epoch !== startEpoch.current) {
+            // 等响应期间切了项目、关了开关或停了引擎：这次运行属于旧项目，面板不再认它。
+            // 起出来的预览收掉；构建不取消，但也不当作本项目的进度显示。
+            if (data.phase === 'ready') await api('/preview/stop', { method: 'POST', body: {} }).catch(() => undefined)
+            return
+          }
           if (data.phase === 'ready') {
             setRun(Object.assign(idleRun(), {
               phase: 'ready',
               mode: 'run',
+              epoch,
               platform: data.platform,
               startedAt: Date.now(),
               url: data.url,
@@ -800,7 +858,7 @@ window.__ModuleLoader__.load({
             return
           }
           if (data.phase === 'building') {
-            setRun(buildingRun('run', data.taskId, data.platform, Date.now()))
+            setRun(Object.assign(buildingRun('run', data.taskId, data.platform, Date.now()), { epoch }))
             loadState()
             return
           }
@@ -813,6 +871,7 @@ window.__ModuleLoader__.load({
           }))
           loadState()
         } catch (error) {
+          if (epoch !== startEpoch.current) return
           setRun(idleRun())
           setRunError(error)
         }
@@ -839,6 +898,8 @@ window.__ModuleLoader__.load({
       // 正在显示的预览 iframe 指向一个已经不存在的服务，所以状态要回到 idle，
       // 与 `stopPreview` 收尾时做的三件事完全一样。
       const afterEngineStop = useCallback(() => {
+        // 停引擎前发出的启动请求回来后不该再把预览立起来
+        startEpoch.current += 1
         setRun(idleRun())
         setView('panel')
         loadState()
@@ -849,6 +910,8 @@ window.__ModuleLoader__.load({
       // 构建产物还在，重新开启后点「运行」是秒开。构建不跟着取消，让它跑完，重新开启
       // 时由下面的对账把它接回来。
       const afterTurnedOff = useCallback(() => {
+        // 关开关前发出的启动请求回来后不该再把预览立起来
+        startEpoch.current += 1
         if (run.phase === 'ready') {
           void stopPreview()
           return
@@ -862,9 +925,8 @@ window.__ModuleLoader__.load({
       // 后面，所以这个按钮先翻开关。响应就是新的 /state，面板据此直接画成开启态。
       const enableTools = useCallback(async () => {
         const next = await api('/tools', { method: 'POST', body: { sid, enabled: true } })
-        setState(next)
-        setStateError(null)
-      }, [sid])
+        applyState(next)
+      }, [applyState, sid])
 
       // -- 平台选择 -----------------------------------------------------------
       // 平台是会话级设置（不写进项目文件），所以它和构建、运行放在同一行，选了即生效。
@@ -888,6 +950,8 @@ window.__ModuleLoader__.load({
         if (run.phase !== 'building' || run.taskId === null) return undefined
         const taskId = run.taskId
         const mode = run.mode
+        // 任务是在哪一代启动的：轮询期间切了项目，构建成功后就不该再起预览
+        const epoch = typeof run.epoch === 'number' ? run.epoch : startEpoch.current
         let stopped = false
         let timer = null
 
@@ -926,7 +990,7 @@ window.__ModuleLoader__.load({
               return
             }
             try {
-              await openPreview(task.platform)
+              await openPreview(task.platform, epoch)
             } catch (error) {
               if (stopped) return
               setRun(previous => Object.assign({}, previous, { phase: 'failed', exitCode: task.exitCode }))
@@ -1071,7 +1135,7 @@ window.__ModuleLoader__.load({
             tools: tools,
             sid: sid,
             t: props.t,
-            onState: setState,
+            onState: applyState,
             onTurnedOff: afterTurnedOff,
             onStopped: afterEngineStop,
           })
@@ -1173,11 +1237,14 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'cw-body' },
               h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
               h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
+              // `key` 跟着项目走：换项目时这两页整体重挂载。参数页只在挂载时读一次
+              // /settings，资源页缓存着各目录的列表；不重挂载的话，页面上留的还是上一个
+              // 项目的值——点「保存」就写进了另一个项目的 project.json。
               tab === 'params'
-                ? h(ParamsPage, { state, onChanged: loadState })
+                ? h(ParamsPage, { key: state.project, state, onChanged: loadState })
                 : null,
               tab === 'assets'
-                ? h(AssetsPage, { state })
+                ? h(AssetsPage, { key: state.project, state })
                 : null,
               run.phase === 'failed'
                 ? h(RunFailure, { run })
@@ -1741,7 +1808,8 @@ window.__ModuleLoader__.load({
         '',
         '## 步骤 8：复验',
         '调 cocos_doctor，确认这四项：ok = true、cliSource / engineSource 不为 null、requiredFilesPass = true、compatibilityPassed = true。',
-        '只有 warning 里出现 engine-sdk.json 缺失是正常的（引擎 checkout 不带这个文件）。',
+        'warning 里有两条是正常的：engine-sdk.json 缺失（引擎 checkout 不带这个文件）、static/tools 不全（纹理压缩和光照烘焙才用得到）。',
+        '没有特别需求就跳过 npm run download-tools 和 npm run pack:engine-sdk：不要自行下载，在报告里列出这两条 warning 即可。',
         '',
         '## 端到端验证（建议做）',
         '用 cocos_create 在 ' + root + '/smoke-test 建临时项目，再 cocos_build web-mobile（首次约 2 分钟）。',
