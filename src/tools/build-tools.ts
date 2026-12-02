@@ -297,7 +297,8 @@ const buildTool = defineTool({
     + `Known platforms: ${KNOWN_PLATFORMS.join(', ')} (default "${DEFAULT_PLATFORM}"); other Cocos platform ids pass through.\n`
     + 'Use `options` for Cocos build options such as {"debug":true,"md5Cache":false,"skipCheck":false} '
     + 'or {"packages":{"web-mobile":{"useSplashScreen":false}}}. The build reuses the resident MCP '
-    + 'daemon when it is up and falls back to the cold `cocos build` CLI otherwise.',
+    + 'daemon when it is up and falls back to the cold `cocos build` CLI when it cannot be used. '
+    + 'A build that runs out of its time budget is reported as a timeout and is not retried on the CLI.',
   parameters: {
     action: {
       type: 'string',

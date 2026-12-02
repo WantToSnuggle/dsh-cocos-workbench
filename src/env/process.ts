@@ -16,6 +16,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { killProcessTree } from '../daemon/process-tree.js'
 
 /** Options for {@link runProcess}. */
 export interface RunProcessOptions {
@@ -86,9 +87,14 @@ export function runProcess(
     let outChars = 0
     let errChars = 0
 
+    // 超时和取消都杀整棵进程树，不只是直接子进程：`cocos build` 会再拉一个 scene worker，
+    // 只杀父进程时它留了下来，占着项目的 temp/，下一次构建就是 EPERM。
+    const killTree = (): void => {
+      if (child !== undefined && child.pid !== undefined) void killProcessTree(child, 2_000)
+    }
     const onAbort = (): void => {
       aborted = true
-      child?.kill('SIGKILL')
+      killTree()
     }
 
     const finish = (exit: {
@@ -163,7 +169,7 @@ export function runProcess(
       const delay = Math.min(timeoutMs, 2 ** 31 - 1)
       timer = setTimeout(() => {
         timedOut = true
-        child?.kill('SIGKILL')
+        killTree()
       }, delay)
       // Do not keep the host process alive just for the watchdog.
       timer.unref?.()

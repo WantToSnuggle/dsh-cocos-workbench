@@ -33,9 +33,9 @@
  */
 
 import { createServer } from 'node:http'
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { basename, dirname, join, resolve } from 'node:path'
 
@@ -44,6 +44,8 @@ import { Session, SessionStore } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
+import { Cdp } from './shared/cdp.mjs'
+import { launchBrowser, killTree } from './shared/browser.mjs'
 import * as plugin from '../lib/index.js'
 import { environmentDefaults } from '../lib/env/resolver.js'
 import { isCocosProjectDir, scanWorkspaceProjects } from '../lib/workbench/project-scan.js'
@@ -1017,9 +1019,11 @@ function occurrences(haystack, needle) {
   check('5.8 the commit refreshes the workbench state',
     /setState\(data\)[\s\S]{0,400}loadProjects\(session\)/.test(clientSource), null)
 
-  // 选了项目之后才能从标题行切换；选择器在无项目时只画一次（顶部那一条已经去掉）。
-  check('5.9 one picker component serves both entry points',
-    occurrences(clientSource, 'h(ProjectPicker') === 2, String(occurrences(clientSource, 'h(ProjectPicker')))
+  // 没选项目时候选选择器（ProjectPicker）只在无项目卡里画一次；已选项目后换项目走顶栏的
+  // 项目下拉框（ProjectSelect），候选条和「切换」按钮都没有了。
+  check('5.9 one picker for the empty state, one dropdown for the top bar',
+    occurrences(clientSource, 'h(ProjectPicker') === 1 && occurrences(clientSource, 'h(ProjectSelect') === 1,
+    `picker=${occurrences(clientSource, 'h(ProjectPicker')} select=${occurrences(clientSource, 'h(ProjectSelect')}`)
   // 无项目卡的静态说明：两条手动路径折叠在「手动指定」里；建项目是一个按钮，不再是一句
   // 「让模型调用 cocos_create」。
   check('5.10 the empty state keeps its static instructions',
@@ -1029,8 +1033,10 @@ function occurrences(haystack, needle) {
       && clientSource.includes("'＋ 创建项目'"), null)
   check('5.11 the picker offers a folder button', occurrences(clientSource, '选择文件夹…') >= 2,
     String(occurrences(clientSource, '选择文件夹…')))
-  check('5.12 a chosen project can be switched from the top bar',
-    clientSource.includes("switching ? '收起' : '切换'"), null)
+  // 顶栏的项目下拉框：最后一项固定是「选择文件夹…」，值是不会和真实路径撞上的哨兵。
+  check('5.12 a chosen project can be switched from the top bar dropdown',
+    clientSource.includes("'aria-label': '项目'") && clientSource.includes("h('option', { value: PICK_FOLDER }")
+      && !clientSource.includes("'切换'") && !clientSource.includes("'收起'"), null)
   check('5.13 the candidate row carries its path for the GUI probe',
     clientSource.includes("'data-project-path': candidate.path"), null)
 
@@ -1100,68 +1106,14 @@ function argValue(name, fallback) {
 const EDGE = process.env.COCOS_DEVICE_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
-/** One CDP page session: enough of the protocol for a scripted click-through. */
-class Cdp {
-  #socket
-  #nextId = 1
-  #pending = new Map()
-
-  constructor(socket) {
-    this.#socket = socket
-    socket.addEventListener('message', (event) => {
-      const payload = JSON.parse(event.data)
-      if (payload.id === undefined) return
-      const entry = this.#pending.get(payload.id)
-      if (entry === undefined) return
-      this.#pending.delete(payload.id)
-      if (payload.error !== undefined) entry.reject(new Error(payload.error.message))
-      else entry.resolve(payload.result)
-    })
-  }
-
-  static async attach(url) {
-    const socket = new WebSocket(url)
-    await new Promise((resolveOpen, rejectOpen) => {
-      socket.addEventListener('open', resolveOpen, { once: true })
-      socket.addEventListener('error', () => rejectOpen(new Error('websocket failed: ' + url)), { once: true })
-    })
-    return new Cdp(socket)
-  }
-
-  send(method, params = {}) {
-    const id = this.#nextId++
-    return new Promise((resolveSend, rejectSend) => {
-      this.#pending.set(id, { resolve: resolveSend, reject: rejectSend })
-      this.#socket.send(JSON.stringify({ id, method, params }))
-    })
-  }
-
-  async eval(expression) {
-    const result = await this.send('Runtime.evaluate',
-      { expression, awaitPromise: true, returnByValue: true, userGesture: true })
-    if (result.exceptionDetails !== undefined) {
-      const described = result.exceptionDetails.exception
-      throw new Error('eval failed: ' + (described?.description ?? result.exceptionDetails.text))
-    }
-    return result.result.value
-  }
-
-  async shot(name) {
-    const shot = await this.send('Page.captureScreenshot', { format: 'png' })
-    const bytes = Buffer.from(shot.data, 'base64')
-    const target = join(pluginRoot, '.qa-artifacts', name)
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, bytes)
-    return { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
-  }
-
-  close() {
-    try {
-      this.#socket.close()
-    } catch {
-      // A closed socket needs no second close.
-    }
-  }
+/** 写一张截图到 .qa-artifacts/，带上字节数和 sha256（日志里引用的就是这两个数）。 */
+async function shot(cdp, name) {
+  const captured = await cdp.send('Page.captureScreenshot', { format: 'png' })
+  const bytes = Buffer.from(captured.data, 'base64')
+  const target = join(pluginRoot, '.qa-artifacts', name)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, bytes)
+  return { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
 
 async function waitFor(cdp, expression, ms, label) {
@@ -1182,17 +1134,24 @@ async function waitFor(cdp, expression, ms, label) {
 {
   const guiPort = Number(argValue('gui-port', '0'))
   const guiToken = argValue('gui-token', '')
-  const cdpPort = Number(argValue('gui-cdp-port', '9350'))
   const missing = guiPort <= 0 || guiToken === ''
   const guiOrigin = `http://127.0.0.1:${guiPort}`
 
   // Is this Host actually serving the routes this task added? A Host started
   // before the change answers 404 here, and the GUI would then be testing the
   // old bundle no matter what this repo contains.
+  // 宿主的插件路由要认证：先用 GUI token 打开一次入口，拿到它种的 dsh-auth cookie（浏览器
+  // 走的就是这条路），后面的探针带着这个 cookie。不带的话一律 401，探针测不到任何东西。
+  const authedFetch = async (path) => {
+    const entry = await fetch(`${guiOrigin}/?token=${encodeURIComponent(guiToken)}`, { redirect: 'manual' })
+    const setCookies = typeof entry.headers.getSetCookie === 'function' ? entry.headers.getSetCookie() : []
+    const cookie = setCookies.map((line) => line.split(';')[0]).filter((part) => part.startsWith('dsh-auth-')).join('; ')
+    return fetch(`${guiOrigin}${path}`, cookie === '' ? {} : { headers: { cookie } })
+  }
   let hostServesProjects = false
   if (!missing) {
     try {
-      const probe = await fetch(`${guiOrigin}${ROUTE_PREFIX}/projects?sid=verify-gui`)
+      const probe = await authedFetch(`${ROUTE_PREFIX}/projects?sid=verify-gui`)
       hostServesProjects = probe.status === 200
       check('6.0 the GUI Host serves GET /projects', hostServesProjects, `status ${probe.status}`)
     } catch (error) {
@@ -1207,32 +1166,22 @@ async function waitFor(cdp, expression, ms, label) {
   } else if (hostServesProjects) {
     // A persisted profile restores the previous session, which changes what the
     // workspace list looks like on a second run. Start from an empty one so the
-    // script drives the same first-visit path every time.
-    const profile = join(pluginRoot, '.qa-artifacts', 'pick-profile')
-    rmSync(profile, { recursive: true, force: true })
-    mkdirSync(profile, { recursive: true })
-    const child = spawn(EDGE, [
-      '--headless=new', `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`,
-      '--no-first-run', '--no-default-browser-check', '--disable-gpu',
-      '--autoplay-policy=no-user-gesture-required', '--window-size=1440,900', 'about:blank',
-    ], { stdio: 'ignore' })
-
+    // script drives the same first-visit path every time. 它是一次性的（%TEMP% 下），
+    // 跑完删掉；以前固定用 .qa-artifacts/pick-profile。
+    const profile = mkdtempSync(join(tmpdir(), 'dsh-pick-profile-'))
+    let browser = null
     let cdp = null
+    /** 脚本改动之前用户的工作台设置（开关、已选项目），收尾时放回去。 */
+    let guiBefore = null
     try {
-      let browser = ''
-      for (let attempt = 0; attempt < 80; attempt++) {
-        try {
-          const info = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json()
-          browser = String(info.Browser ?? '')
-          if (browser !== '') break
-        } catch {
-          // Edge has not opened the port yet.
-        }
-        await sleep(300)
-      }
+      // 浏览器自己挑调试端口：固定端口会被上一个脚本留下的无头浏览器占住，连上去的就是别人的页面。
+      browser = await launchBrowser(EDGE, profile, { windowSize: '1440,900', extraArgs: ['--autoplay-policy=no-user-gesture-required'] })
+      const cdpPort = Number(new URL(browser.wsUrl).port)
+      const info = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json()
+      const browserName = String(info.Browser ?? '')
       check('6.1 the CDP endpoint is Edge, not a cocos-cli node.js scene worker',
-        /Edg\//.test(browser), browser)
-      if (!/Edg\//.test(browser)) throw new Error('refusing to drive a non-Edge CDP endpoint')
+        /Edg\//.test(browserName), browserName)
+      if (!/Edg\//.test(browserName)) throw new Error('refusing to drive a non-Edge CDP endpoint')
 
       const opened = await (await fetch(
         `http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(`${guiOrigin}/?token=${encodeURIComponent(guiToken)}`)}`,
@@ -1306,35 +1255,48 @@ async function waitFor(cdp, expression, ms, label) {
       }
       await waitFor(cdp, `document.querySelector('.cw-root') !== null`, 25000, 'Cocos tab body')
       await sleep(2500)
-      check('6.2 the Cocos tab opens from the right-sidebar guide card', true, null)
+      // 断言的是「标签页真的开在右侧栏里」。上面那句 waitFor 超时会抛，所以走得到这里只说明面板
+      // 挂上了，不说明它开在了哪儿——以前这里是一条恒真的检查。
+      const tabOpened = await cdp.eval(`(() => {
+        const root = document.querySelector('.cw-root');
+        const sidebar = document.querySelector('[data-slot="rightbar"]');
+        return root !== null && sidebar !== null && sidebar.contains(root);
+      })()`)
+      check('6.2 the Cocos tab opens from the right-sidebar guide card', tabOpened === true, `insideRightbar=${String(tabOpened)}`)
 
       // 工作区级开关默认关闭，而关闭态只画环境卡。下面每一步都要看到项目相关的界面，
       // 所以先把开关打开：它是面板最上面那一条，点它只发 POST /tools；已经开着就不动。
       await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools]') !== null`, 25000, 'the switch bar')
+      // 改动之前先记下用户的设置（开关此刻的开/关；项目等下面从 /state 读）。
+      guiBefore = {
+        toolsOn: await cdp.eval(`document.querySelector('.cw-root [data-cw-tools]').getAttribute('data-cw-tools') === 'on'`),
+        project: null,
+      }
       await cdp.eval(`(() => {
         const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="false"]');
         if (toggle !== null && toggle.disabled === false) toggle.click();
       })()`)
       await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools="on"]') !== null`, 25000, 'the switch turned on')
 
-      // The folder button and the candidates must sit in the same picker. Where
-      // that picker lives depends on /state: with no project it is the project card
-      // itself (`.cw-pick`) — the only place the picker is drawn in that state, the
-      // old strip under the top bar is gone; with a remembered project it is the
-      // 切换 strip (`.cw-pick-strip`), which starts collapsed and has to be opened.
+      // 「选择文件夹…」和候选必须在同一处。它在哪取决于 /state：没选项目时是无项目卡里的
+      // 选择器（`.cw-pick`）——这时唯一画选择器的地方；已经记着项目时是顶栏右端的项目下拉框
+      // （`select[aria-label="项目"]`），没有「切换」按钮，也不再有候选条。
       //
       // Either way, wait for `/state` to be reflected in the DOM first: a probe
       // that reads before `/state` lands measures a node that is about to be
       // replaced — which is exactly the 3-in-6 flake this block used to have.
-      const listed = await (await fetch(`${guiOrigin}${ROUTE_PREFIX}/state`)).json()
+      const listed = await (await authedFetch(`${ROUTE_PREFIX}/state`)).json()
       const stateBefore = listed?.data?.project ?? null
-      const stateNameBefore = listed?.data?.projectName ?? null
+      if (guiBefore !== null) guiBefore.project = stateBefore
+      // 已选项目时标题行没有了：项目名是顶栏下拉框当前项的文字，下拉框的 value 和 title
+      // 都是项目路径。没选项目时标题仍是「未选择项目」。
       const titleSettled = stateBefore === null
         ? `(document.querySelector('.cw-title')?.textContent || '') === '未选择项目'`
-        : `(document.querySelector('.cw-title')?.textContent || '') === ${JSON.stringify(String(stateNameBefore))}`
+        : `(document.querySelector('.cw-tools select[aria-label="项目"]')?.value || '') === ${JSON.stringify(String(stateBefore))}`
       await waitFor(cdp, titleSettled, 25000, 'title reflects /state')
 
-      const pickerSelector = stateBefore === null ? '.cw-pick' : '.cw-pick-strip'
+      const dropdownSelector = '.cw-tools select.cw-proj-select[aria-label="项目"]'
+      const pickerSelector = stateBefore === null ? '.cw-pick' : dropdownSelector
 
       // The picker's settle predicate, defined once and reused by every wait
       // below. It requires the element to BE in the document *and* to have
@@ -1346,29 +1308,21 @@ async function waitFor(cdp, expression, ms, label) {
       // 3-in-6 flake this block had: red 6.3/6.5 on a correct panel, and because
       // 6.6–6.11 sit behind `targetPath !== null`, the flake also silently
       // dropped six checks from the run (150 → 144).
+      // 已选项目时下拉框里没有占位文字可看：候选清单没到之前只有当前项目和「选择文件夹…」
+      // 两项，所以“列出来了”的标准是出现了一个既不是当前项目、也不是哨兵值的选项。
       const stripSettled = `(() => {
         const strip = document.querySelector(${JSON.stringify(pickerSelector)});
         if (strip === null) return false;
-        if (/正在列出工作区里的项目/.test(strip.textContent || '')) return false;
-        return strip.querySelectorAll('.cw-pick-row').length > 0;
+        ${stateBefore === null
+          ? `if (/正在列出工作区里的项目/.test(strip.textContent || '')) return false;
+        return strip.querySelectorAll('.cw-pick-row').length > 0;`
+          : `if (strip.disabled) return false;
+        return Array.from(strip.options).some((option) => option.value !== strip.value && option.value !== '__pick_folder__');`}
       })()`
 
-      // With a remembered project the strip starts collapsed, so open it through
-      // the second entry point. Decide on *presence* here, not on "settled": a
-      // strip that is present but still loading must be waited for, not toggled
-      // shut. `waitFor` throws on timeout, which lands in the catch below as a
-      // failed 6.99 — a strip that never appears is a red run, not a skipped one.
-      if (stateBefore !== null && await cdp.eval(`document.querySelector('.cw-pick-strip') === null`)) {
-        const clicked = await cdp.eval(`(() => {
-          const button = Array.from(document.querySelectorAll('.cw-topbar button'))
-            .find((node) => /^(切换|收起)$/.test((node.textContent || '').trim()));
-          if (!button) return false;
-          button.click();
-          return true;
-        })()`)
-        if (clicked !== true) throw new Error('no 切换 button to open the picker strip')
-        await waitFor(cdp, `document.querySelector('.cw-pick-strip') !== null`, 15000, 'picker strip from 切换')
-      }
+      // 旧结构里已选项目时候选条是收起的，要先点「切换」；新结构里下拉框一直在，没有这一步，
+      // 换项目的入口由 6.10 断言。`waitFor` throws on timeout, which lands in the catch
+      // below as a failed 6.99 — a dropdown that never appears is a red run, not a skipped one.
       await waitFor(cdp, stripSettled, 25000, 'picker is present and its listing settled')
 
       // Guard: exactly one picker, right now. A count of 0 means the element is
@@ -1378,9 +1332,10 @@ async function waitFor(cdp, expression, ms, label) {
       const stripCount = await cdp.eval(`document.querySelectorAll(${JSON.stringify(pickerSelector)}).length`)
       check('6.3a the picker is in the document exactly once', stripCount === 1, `count=${stripCount}`)
 
+      // 出处说明（候选来自…）只有无项目卡里有；下拉框只放得下项目名和「选择文件夹…」。
       const stripText = String(await cdp.eval(`(document.querySelector(${JSON.stringify(pickerSelector)})?.textContent || '')`))
       check('6.3 the picker offers 选择文件夹… and its candidates in one place',
-        stripCount === 1 && stripText.includes('选择文件夹…') && stripText.includes('候选来自'),
+        stripCount === 1 && stripText.includes('选择文件夹…') && (stateBefore !== null || stripText.includes('候选来自')),
         `count=${stripCount} text=${stripText.slice(0, 80)}`)
       check('6.4 the Host answers /state before the pick',
         listed?.ok === true && (stateBefore === null || typeof stateBefore === 'string'),
@@ -1389,9 +1344,13 @@ async function waitFor(cdp, expression, ms, label) {
       // A strip that renders with an empty candidate list — the shape a broken
       // GET /projects produces — is a failure here, and the row count is part of
       // the evidence so a regression reads as "0 rows", not as a bare [].
-      const candidates = await cdp.eval(
-        `Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
-          .map((node) => node.getAttribute('data-project-path'))`)
+      // 已选项目时候选是下拉框的选项：当前项目和「选择文件夹…」各占一项，剩下的才是候选。
+      const candidates = await cdp.eval(stateBefore === null
+        ? `Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
+          .map((node) => node.getAttribute('data-project-path'))`
+        : `(() => { const picker = document.querySelector(${JSON.stringify(pickerSelector)});
+          return picker === null ? [] : Array.from(picker.options).map((node) => node.value)
+            .filter((value) => value !== picker.value && value !== '__pick_folder__'); })()`)
       check('6.5 the picker lists the workspace candidates',
         stripCount === 1 && Array.isArray(candidates) && candidates.length > 0,
         `count=${stripCount} rows=${JSON.stringify(candidates)}`)
@@ -1401,7 +1360,7 @@ async function waitFor(cdp, expression, ms, label) {
       const pickable = (candidates ?? []).filter((entry) => stateBefore === null || !samePath(entry, stateBefore))
       const targetPath = pickable.find((entry) => String(entry).endsWith('MyCocos4Game')) ?? pickable[0] ?? null
       const targetName = targetPath === null ? null : basename(targetPath)
-      const firstShot = await cdp.shot('pick-1-picker.png')
+      const firstShot = await shot(cdp, 'pick-1-picker.png')
 
       // 6.11 is asserted after the branch below, not inside it. It used to live
       // in the `else` arm, so whenever the strip failed to settle (and therefore
@@ -1413,54 +1372,80 @@ async function waitFor(cdp, expression, ms, label) {
       let switchShot = null
 
       if (targetPath === null) {
-        skip('6.6 clicking a candidate selects it', 'no candidate differs from the current project')
+        skip('6.6 choosing a candidate selects it', 'no candidate differs from the current project')
         skip('6.7 the Host state carries the selection', 'no candidate to select')
-        skip('6.8 the top bar shows the project name', 'no candidate to select')
-        skip('6.9 the parameter and asset pages are reachable after the pick', 'no candidate to select')
-        skip('6.10 切换 reopens the picker over the current project', 'no candidate to select')
+        skip('6.8 the top bar dropdown shows the project name', 'no candidate to select')
+        skip('6.9 the 游戏, 资源 and 参数 pages are reachable after the pick', 'no candidate to select')
+        skip('6.10 no 切换 button: the top-bar dropdown lists the candidates and ends with 选择文件夹…', 'no candidate to select')
       } else {
+        // 没选项目时点无项目卡里的候选行；已选项目时对顶栏下拉框设新值并触发 change，
+        // 换项目走的就是这条路（value 是候选的绝对路径）。
         const clicked = await cdp.eval(`(() => {
-          const row = Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
+          ${stateBefore === null
+            ? `const row = Array.from(document.querySelectorAll(${JSON.stringify(`${pickerSelector} .cw-pick-row`)}))
             .find((node) => (node.getAttribute('data-project-path') || '') === ${JSON.stringify(targetPath)});
           if (!row) return false;
           row.click();
-          return true;
+          return true;`
+            : `const picker = document.querySelector(${JSON.stringify(pickerSelector)});
+          if (picker === null || Array.from(picker.options).every((node) => node.value !== ${JSON.stringify(targetPath)})) return false;
+          picker.value = ${JSON.stringify(targetPath)};
+          picker.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;`}
         })()`)
-        check('6.6 clicking a candidate selects it', clicked === true, targetPath)
+        check('6.6 choosing a candidate selects it', clicked === true, targetPath)
 
+        // 等 /state 落到 DOM：下拉框当前项的文字带目标项目名（路径的比较交给下面的 6.7）。
         await waitFor(cdp,
-          `(document.querySelector('.cw-topbar')?.textContent || '').includes(${JSON.stringify(targetName)})`,
-          25000, 'top bar project name')
-        const after = await (await fetch(`${guiOrigin}${ROUTE_PREFIX}/state`)).json()
+          `(() => { const picker = document.querySelector(${JSON.stringify(dropdownSelector)});
+            return picker !== null && ((picker.options[picker.selectedIndex]?.textContent || '')).includes(${JSON.stringify(targetName)}); })()`,
+          25000, 'top bar dropdown shows the new project')
+        const after = await (await authedFetch(`${ROUTE_PREFIX}/state`)).json()
         const stateAfter = after?.data?.project ?? null
         check('6.7 the Host state carries the selection',
           stateAfter !== null && samePath(stateAfter, targetPath)
             && (stateBefore === null || !samePath(stateBefore, stateAfter)), String(stateAfter))
-        const topbarText = String(await cdp.eval(`(document.querySelector('.cw-topbar')?.textContent || '')`))
-        check('6.8 the top bar shows the project name',
-          topbarText.includes(targetName) && !topbarText.includes('未选择项目'), topbarText)
+        // 顶栏下拉框：当前项文字是项目名，value 和 title 都是项目路径（路径以 /state 的为准）。
+        const shown = await cdp.eval(`(() => { const picker = document.querySelector(${JSON.stringify(dropdownSelector)});
+          return picker === null ? null : { value: picker.value, title: picker.getAttribute('title'),
+            text: (picker.options[picker.selectedIndex]?.textContent || '').trim() }; })()`)
+        check('6.8 the top bar dropdown shows the project name',
+          shown !== null && shown.text.includes(targetName) && shown.value === stateAfter && shown.title === stateAfter,
+          JSON.stringify(shown))
 
+        // 标签行的顺序是「游戏」「资源」「参数」，已选项目后任何状态下都在。
         const tabs = await cdp.eval(
           `Array.from(document.querySelectorAll('.cw-tabs button')).map((node) => (node.textContent || '').trim())`)
-        check('6.9 the parameter and asset pages are reachable after the pick',
-          Array.isArray(tabs) && tabs.includes('参数') && tabs.includes('资源'), JSON.stringify(tabs))
-        chosenShot = await cdp.shot('pick-2-chosen.png')
-        // The switch entry point reuses the same picker, with the current project
-        // disabled so a no-op click cannot look like a change.
-        await cdp.eval(`(() => {
-          const button = Array.from(document.querySelectorAll('.cw-topbar button'))
-            .find((node) => /^切换$/.test((node.textContent || '').trim()));
-          button?.click();
+        check('6.9 the 游戏, 资源 and 参数 pages are reachable after the pick',
+          tabs.join(',') === '游戏,资源,参数', JSON.stringify(tabs))
+        chosenShot = await shot(cdp, 'pick-2-chosen.png')
+        // 换项目的入口就是顶栏的下拉框：没有「切换」「收起」按钮，也不再有候选条（无项目卡的
+        // 选择器也不在）。下拉框以当前项目为选中值——选它等于没选，Host 不会被惊动；列出候选，
+        // 每一项文字是项目名、value 和 title 都是路径；最后一项固定是「选择文件夹…」。
+        const dropdown = await cdp.eval(`(() => {
+          const root = document.querySelector('.cw-root');
+          const toggle = Array.from(root.querySelectorAll('button'))
+            .find((node) => /^(切换|收起)$/.test((node.textContent || '').trim()));
+          const picker = document.querySelector(${JSON.stringify(dropdownSelector)});
+          if (picker === null) return null;
+          const options = Array.from(picker.options)
+            .map((node) => ({ value: node.value, title: node.getAttribute('title'), text: (node.textContent || '').trim() }));
+          return {
+            toggle: toggle !== undefined,
+            card: root.querySelector('.cw-pick-strip, .cw-pick') !== null,
+            value: picker.value,
+            candidates: options.filter((node) => node.value !== picker.value && node.value !== '__pick_folder__'),
+            last: options[options.length - 1],
+          };
         })()`)
-        await sleep(1200)
-        const reopened = await cdp.eval(`document.querySelector('.cw-pick-strip') !== null`)
-        const disabled = await cdp.eval(
-          `Array.from(document.querySelectorAll('.cw-pick-strip .cw-pick-row'))
-            .filter((node) => node.disabled).map((node) => node.getAttribute('data-project-path'))`)
-        check('6.10 切换 reopens the picker over the current project',
-          reopened === true && Array.isArray(disabled) && disabled.some((entry) => samePath(entry, targetPath)),
-          JSON.stringify(disabled))
-        switchShot = await cdp.shot('pick-3-switch.png')
+        check('6.10 no 切换 button: the top-bar dropdown lists the candidates and ends with 选择文件夹…',
+          dropdown !== null && dropdown.toggle === false && dropdown.card === false
+            && samePath(dropdown.value, stateAfter)
+            && dropdown.candidates.length > 0
+            && dropdown.candidates.every((node) => node.text !== '' && node.title === node.value)
+            && dropdown.last.value === '__pick_folder__' && dropdown.last.text === '选择文件夹…',
+          JSON.stringify(dropdown))
+        switchShot = await shot(cdp, 'pick-3-switch.png')
 
         for (const shot of [firstShot, chosenShot, switchShot]) {
           console.log(`      screenshot .qa-artifacts/${shot.name} ${shot.bytes} bytes sha256=${shot.sha256}`)
@@ -1469,30 +1454,58 @@ async function waitFor(cdp, expression, ms, label) {
 
       // The narrow pane is a container query, so it only takes effect at a real
       // narrow width. Shrink the viewport, then read the computed style: a rule
-      // that never matches is not a rule. By now a project is selected and 6.10
-      // has reopened the 切换 strip, so the row to measure is the strip's. This
-      // runs outside the arm above so the check is always emitted: if the strip
-      // never settled there is no row to measure and 6.11 goes red with `null`,
-      // which is the honest answer.
+      // that never matches is not a rule. 已选项目后没有候选行可量（候选条没有了），量的
+      // 是同一条容器查询对顶栏的作用：`.cw-tools` 的左右内边距收到 8px，下拉框仍完整地
+      // 待在面板里。This runs outside the arm above so the check is always emitted:
+      // if there is no dropdown to measure, 6.11 goes red with `null`, which is
+      // the honest answer.
       await cdp.send('Emulation.setDeviceMetricsOverride',
         { width: 420, height: 900, deviceScaleFactor: 1, mobile: false })
       await sleep(900)
-      const stacked = await cdp.eval(`(() => {
-        const row = document.querySelector('.cw-pick-strip .cw-pick-row');
-        if (row === null) return null;
-        return getComputedStyle(row).flexDirection;
+      const narrow = await cdp.eval(`(() => {
+        const bar = document.querySelector('.cw-tools');
+        const picker = document.querySelector(${JSON.stringify(dropdownSelector)});
+        if (bar === null || picker === null) return null;
+        const box = picker.getBoundingClientRect();
+        const pane = document.querySelector('.cw-root').getBoundingClientRect();
+        return { padding: getComputedStyle(bar).paddingLeft, inside: box.width > 0 && box.left >= pane.left - 0.5 && box.right <= pane.right + 0.5 };
       })()`)
-      const narrowShot = await cdp.shot('pick-4-narrow.png')
+      const narrowShot = await shot(cdp, 'pick-4-narrow.png')
       await cdp.send('Emulation.setDeviceMetricsOverride',
         { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-      check('6.11 the narrow pane really stacks the picker rows',
-        stacked === 'column', String(stacked))
+      check('6.11 the narrow pane really tightens the top bar and keeps the dropdown inside it',
+        narrow !== null && narrow.padding === '8px' && narrow.inside === true, JSON.stringify(narrow))
       console.log(`      screenshot .qa-artifacts/${narrowShot.name} ${narrowShot.bytes} bytes sha256=${narrowShot.sha256}`)
     } catch (error) {
       check('6.99 the GUI click-through completed', false, String(error.message ?? error))
     } finally {
+      // GUI 状态还原：脚本打开了开关、（6.6 起）换过项目，这两样都是用户的设置，跑完放回去；
+      // 必须在关掉 CDP 之前做。开关点的是面板自己的那一下（它知道会话 id）。原本没选项目时
+      // 没法「清掉」选择（/project 只接受一个存在的项目），如实记一笔。
+      if (cdp !== null && guiBefore !== null) {
+        const restored = await cdp.eval(`(async () => {
+          const post = (path, body) => fetch(${JSON.stringify(ROUTE_PREFIX)} + path, { method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(body) }).then((response) => response.status, () => -1);
+          const out = {};
+          const wanted = ${JSON.stringify(guiBefore.project)};
+          const current = document.querySelector('.cw-tools select[aria-label="项目"]')?.value || null;
+          if (wanted !== null && wanted !== current) out.project = await post('/project', { path: wanted });
+          if (wanted === null && current !== null) out.note = 'no project was selected before the run; the selection cannot be cleared';
+          if (${guiBefore.toolsOn ? 'false' : 'true'}) {
+            const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="true"]');
+            if (toggle !== null && toggle.disabled === false) { toggle.click(); out.switchedOff = true; }
+          }
+          return out;
+        })()`).catch((error) => ({ error: `GUI state was NOT restored: ${error instanceof Error ? error.message : String(error)}` }))
+        console.log('GUI state restore:', JSON.stringify(restored))
+        check('6.12 the GUI state (switch, project) is put back', restored?.error === undefined,
+          restored?.error ?? JSON.stringify(restored))
+      }
       if (cdp !== null) cdp.close()
-      child.kill()
+      // 整棵进程树一起收：只 kill 主进程会留下渲染子进程。
+      if (browser !== null && browser.child.exitCode === null) killTree(browser.child.pid)
+      // 浏览器是异步写 profile 的，进程刚收走就删会撞上还被占用的文件。
+      await sleep(800)
+      try { rmSync(profile, { recursive: true, force: true }) } catch { /* 还被占用：%TEMP% 里的一个目录无害 */ }
     }
   }
 }

@@ -235,8 +235,10 @@ const isRealDirectory = (path) => {
         layoutRoot.scope === 'env' && samePath(layoutRoot.path, layout),
         JSON.stringify(layoutRoot))
     } finally {
-      if (savedDataRoot === undefined) delete process.env.DSH_DATA_ROOT
-      else process.env.DSH_DATA_ROOT = savedDataRoot
+      // 这一段故意在「没有 DSH_DATA_ROOT」的前提下跑（见本节开头），收尾只回到那个前提，真正的
+      // 还原本节最外层的 finally 做。以前这里直接还原成进脚本时的值：在 DSH 的 shell 里跑时
+      // 环境里带着这个变量，B.8 就在带着变量的状态下读，和上面删掉变量时算的 `described` 对不上。
+      delete process.env.DSH_DATA_ROOT
       resetInstallRootCache()
       rmSync(scratch, { recursive: true, force: true })
     }
@@ -410,6 +412,9 @@ function withFakeDrives(entries, run) {
 
   const savedDataRoot = process.env.DSH_DATA_ROOT
   delete process.env.DSH_DATA_ROOT
+  // D.5 要在同一个前提下读（没有 DSH_DATA_ROOT）：在 DSH 的 shell 里跑时环境带着这个变量，
+  // 还原之后再读得到的是 env 分支，`scope !== 'env'` 就误红。
+  let restored
   try {
     const withoutPreferred = withFakeDrives([`C:/`], () => {
       resetInstallRootCache()
@@ -429,13 +434,15 @@ function withFakeDrives(entries, run) {
       samePath(withoutPreferred.path, `${PREFERRED_DRIVE}:/DSH-Data/cocos`) === false
       && withoutPreferred.enumerated === true,
       JSON.stringify(withoutPreferred))
+
+    resetInstallRootCache()
+    restored = describeInstallRoot()
   } finally {
     if (savedDataRoot === undefined) delete process.env.DSH_DATA_ROOT
     else process.env.DSH_DATA_ROOT = savedDataRoot
     resetInstallRootCache()
   }
 
-  const restored = describeInstallRoot()
   check('D.5 removing the fake restores the real host answer',
     restored.drive === letterOf(restored.path)
     && restored.scope !== 'env'

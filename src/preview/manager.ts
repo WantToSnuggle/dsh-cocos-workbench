@@ -105,6 +105,14 @@ export class PreviewManager {
     return this.#servers.get(previewKey(projectPath, platform))?.status()
   }
 
+  /**
+   * The server for one `(project, platform)` pair, for callers that need more
+   * than `status()` — `cocos_game` talks to the workbench shell through it.
+   */
+  serverFor(projectPath: string, platform: string): PreviewServer | undefined {
+    return this.#servers.get(previewKey(projectPath, platform))
+  }
+
   /** Status of the only server when exactly one is running, else `undefined`. */
   sole(): PreviewStatus | undefined {
     if (this.#servers.size !== 1) return undefined

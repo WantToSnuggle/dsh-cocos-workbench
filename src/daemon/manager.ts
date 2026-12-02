@@ -26,10 +26,17 @@ import { resolve as resolvePath } from 'node:path'
 import { McpClient } from './client.js'
 import { DaemonStartError, McpRpcError, McpTransportError } from './errors.js'
 import { pickFreePort } from './port.js'
-import { killProcessTree, stripAnsi } from './process-tree.js'
+import { killOrphanedDescendants, killProcessTree, stripAnsi } from './process-tree.js'
 import { resolveLaunchPaths } from './resolve.js'
 import type { ResolveHints } from './resolve.js'
+import { resolveNode } from '../env/node.js'
 import type { DaemonState, DaemonStatus, McpToolInfo, McpToolOutcome } from './types.js'
+
+/**
+ * 启动前校验 Node ABI 的预算（执行候选 Node 和 DSH 自带运行时各读一次 `process.versions.modules`）。
+ * 相对于动辄几十秒的冷启动，这一两百毫秒换来的是错配的 Node 在 spawn 之前就被拒绝。
+ */
+const NODE_PROBE_TIMEOUT_MS = 5_000
 
 /**
  * Readiness budget for the handshake. 常见冷启动实测 30-40 s，但全新安装后的第一次启动
@@ -428,6 +435,7 @@ export class CocosDaemon {
     let running: Running | undefined
     try {
       const paths = resolveLaunchPaths(this.#options)
+      const nodePath = await this.#verifiedNodePath()
       const port = await pickFreePort(this.#options.preferredPort)
       const url = `http://127.0.0.1:${port}/mcp`
 
@@ -437,7 +445,7 @@ export class CocosDaemon {
       const args = [paths.cliPath, 'start-mcp-server', '-j', this.projectPath, '-p', String(port)]
       if (paths.enginePath !== undefined) args.push('--engine-path', paths.enginePath)
       const spawnedAt = Date.now()
-      const child = spawn(paths.nodePath, args, {
+      const child = spawn(nodePath, args, {
         cwd: this.projectPath,
         windowsHide: true,
         // `detached` on POSIX lets us kill the whole process group; Windows uses taskkill /T.
@@ -446,7 +454,7 @@ export class CocosDaemon {
         env: { ...process.env, DSH_COCOS4_MCP: '1' },
       })
 
-      this.#attachLogs(child)
+      this.#attachLogs(child, spawnedAt)
 
       const client = new McpClient(url, this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS)
       running = { child, client, port }
@@ -478,6 +486,57 @@ export class CocosDaemon {
     this.#lastContact = Date.now()
     this.#setState('ready')
     return running
+  }
+
+  /**
+   * 启动前校验 ABI：实际要 spawn 的那个 Node 必须先执行一遍，读到的 `NODE_MODULE_VERSION` 要和
+   * DSH 自带运行时一致，否则拒绝启动。
+   *
+   * 以前这里只看二进制在不在。`nodePath` 一旦指向系统 Node，要等约 20 秒的冷启动之后才会看到
+   * 一句和 Node 版本毫无关系的原生模块崩溃（`NODE_MODULE_VERSION 137 vs 141`）。探测走 Env
+   * Resolver，和 `cocos_doctor` / `cocos_create` 同一套候选顺序，所以三者不会各说各话。
+   *
+   * 解析器找不到任何可当基准的 DSH 运行时（`abiMatch === null`）时同样拒绝：没有基准就无从确认
+   * ABI。这种环境里 `nodePath` 虽然是操作者显式给的，但「二进制能跑」和「原生模块加载得了」是
+   * 两回事，放过去就是把一句冷启动之后的崩溃留给用户。
+   *
+   * @throws {DaemonStartError} 没有可用的 Node，或 ABI 与 DSH 自带运行时不一致，或找不到基准。
+   */
+  async #verifiedNodePath(): Promise<string> {
+    const outcome = await resolveNode(this.#options.nodePath, NODE_PROBE_TIMEOUT_MS)
+    const resolution = outcome.resolution
+    if (resolution === null) {
+      throw new DaemonStartError(outcome.error ?? 'Cannot find a usable Node runtime for the Cocos MCP server.', {
+        projectPath: this.projectPath,
+      })
+    }
+    if (resolution.abiMatch === null) {
+      throw new DaemonStartError(
+        'The Cocos MCP server was not started: no DSH-bundled Node runtime was found to serve as the ABI baseline, '
+        + `so the ABI of ${resolution.path} (${resolution.abi ?? 'unknown'}) cannot be confirmed. `
+        + 'Cocos native modules are built for the DSH-bundled Node 24 runtime. Run inside DSH, or set '
+        + 'DSH_RUNTIME_DIR (or DSH_INSTALL_DIR) so its bundled Node can be located.',
+        {
+          projectPath: this.projectPath,
+          nodePath: resolution.path,
+          abi: resolution.abi,
+        },
+      )
+    }
+    if (resolution.abiMatch === false) {
+      throw new DaemonStartError(
+        `The Cocos MCP server was not started: Node at ${resolution.path} reports ABI ${resolution.abi}, `
+        + `but Cocos native modules are built for ABI ${resolution.expectedAbi ?? 'the DSH-bundled runtime'}. `
+        + 'Leave `nodePath` unset, or point it at the DSH-bundled Node 24 runtime.',
+        {
+          projectPath: this.projectPath,
+          nodePath: resolution.path,
+          abi: resolution.abi,
+          expectedAbi: resolution.expectedAbi,
+        },
+      )
+    }
+    return resolution.path
   }
 
   /**
@@ -592,26 +651,43 @@ export class CocosDaemon {
     const timeoutMs = this.#options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
     const deadline = Date.now() + timeoutMs
     let lastError: unknown
-    let exited: { code: number | null; signal: NodeJS.Signals | null } | undefined
 
+    // 进程没了要立刻知道，不能等正在进行的这一次 initialize 轮询自己超时（最长 15 秒）。
+    // spawn 失败（可执行文件跑不起来、工作目录不存在）只有 `error`，不一定有 `exit`：以前
+    // 只盯 `exit`，这种情况要空转到启动预算耗尽，最后报的还是「initialize 没应答」，操作系统
+    // 的真实原因被盖掉。
     const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-      exited = { code, signal }
+      rejectGone(new DaemonStartError(
+        `The Cocos MCP server exited before it was ready (code ${String(code)}, `
+        + `signal ${String(signal)}). Last output: ${this.#logTail.slice(-8).join(' | ') || '(none)'}`,
+        { projectPath: this.projectPath, url, exitCode: code, logTail: this.#logTail.slice(-40) },
+      ))
     }
+    const onError = (error: Error): void => {
+      rejectGone(new DaemonStartError(
+        `The Cocos MCP server could not be spawned: ${error.message} (working directory ${this.projectPath}). `
+        + 'Check that the project directory exists and that the configured `nodePath` is an executable.',
+        { projectPath: this.projectPath, url, spawnError: error.message, logTail: this.#logTail.slice(-40) },
+      ))
+    }
+    let rejectGone: (error: DaemonStartError) => void = () => undefined
+    const gone = new Promise<never>((_resolve, reject) => { rejectGone = reject })
+    // 握手成功之后进程才退出时，没人再等 `gone`；先接住，免得变成 unhandledRejection。
+    gone.catch(() => undefined)
     child.once('exit', onExit)
+    child.once('error', onError)
 
     try {
       while (Date.now() < deadline) {
-        if (exited !== undefined) {
-          throw new DaemonStartError(
-            `The Cocos MCP server exited before it was ready (code ${String(exited.code)}, `
-            + `signal ${String(exited.signal)}). Last output: ${this.#logTail.slice(-8).join(' | ') || '(none)'}`,
-            { projectPath: this.projectPath, url, exitCode: exited.code, logTail: this.#logTail.slice(-40) },
-          )
-        }
         try {
-          await client.initialize(Math.min(15_000, Math.max(1_000, deadline - Date.now())))
+          await Promise.race([
+            client.initialize(Math.min(15_000, Math.max(1_000, deadline - Date.now()))),
+            gone,
+          ])
           return
         } catch (error) {
+          // The process itself is gone: that is the reason, not a refused connection.
+          if (error instanceof DaemonStartError) throw error
           lastError = error
           // A refused connection is expected while the engine boots; keep polling.
           await new Promise<void>((resolve) => setTimeout(resolve, 750).unref())
@@ -626,11 +702,12 @@ export class CocosDaemon {
       )
     } finally {
       child.off('exit', onExit)
+      child.off('error', onError)
     }
   }
 
   /** Buffer the child's output, keeping only the last {@link LOG_TAIL_LINES} lines. */
-  #attachLogs(child: ChildProcess): void {
+  #attachLogs(child: ChildProcess, spawnedAt: number): void {
     const push = (chunk: Buffer): void => {
       const lines = stripAnsi(chunk.toString('utf8')).split(/\r?\n/)
       for (const line of lines) {
@@ -654,7 +731,24 @@ export class CocosDaemon {
       if (this.#state === 'ready' || this.#state === 'busy' || this.#state === 'starting') {
         this.#fail(`the MCP server exited unexpectedly (code ${String(code)}, signal ${String(signal)})`)
       }
+      // 父进程一退出，`taskkill /T` 就找不到它的子树了：按 ParentProcessId 把它留下的子孙收掉。
+      // 正常 stop() 走的是 taskkill /T，这里多半一个都找不到，代价只是一次 WMI 查询。
+      void this.#reapOrphans(child.pid, spawnedAt)
     })
+  }
+
+  /** daemon 退出后收掉它留下的子孙；结果只记进日志尾巴，不影响状态机，也不抛。 */
+  async #reapOrphans(pid: number | undefined, spawnedAt: number): Promise<void> {
+    if (pid === undefined) return
+    try {
+      const reaped = await killOrphanedDescendants(pid, spawnedAt)
+      if (reaped.killed.length > 0) {
+        this.#logTail.push(`[daemon] reaped ${reaped.killed.length} orphaned process(es) left by pid ${pid}: ${reaped.killed.join(', ')}`)
+      }
+      for (const failure of reaped.failed) this.#logTail.push(`[daemon] ${failure}`)
+    } catch (error) {
+      this.#logTail.push(`[daemon] could not reap the processes left by pid ${pid}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /** Transition to `failed`, recording the reason and refunding a long uptime's budget. */

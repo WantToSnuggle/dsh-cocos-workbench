@@ -136,6 +136,8 @@ export class FakeSessions extends Service {
 /** One HTTP request with full control over method, headers and body. */
 export async function request(port, path, options = {}) {
   const { request: httpRequest } = await import('node:http')
+  // 没有超时的话，一个永不应答的路由会让验证脚本永远挂着——不报错，也不退出。
+  const timeoutMs = options.timeoutMs ?? 60_000
   return new Promise((done, fail) => {
     const call = httpRequest({
       host: '127.0.0.1',
@@ -144,6 +146,7 @@ export async function request(port, path, options = {}) {
       method: options.method ?? 'GET',
       headers: options.headers ?? {},
       agent: false,
+      timeout: timeoutMs,
     }, (res) => {
       const chunks = []
       res.on('data', (chunk) => chunks.push(chunk))
@@ -157,6 +160,11 @@ export async function request(port, path, options = {}) {
         }
         done({ status: res.statusCode, headers: res.headers, body, text })
       })
+      res.on('error', fail)
+      res.on('aborted', () => fail(new Error(`response for ${options.method ?? 'GET'} ${path} was cut off`)))
+    })
+    call.on('timeout', () => {
+      call.destroy(new Error(`${options.method ?? 'GET'} ${path} did not answer within ${timeoutMs}ms`))
     })
     call.on('error', fail)
     if (options.body !== undefined) call.write(options.body)

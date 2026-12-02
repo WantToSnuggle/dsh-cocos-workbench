@@ -15,6 +15,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import { existsSync, readFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -83,6 +84,7 @@ async function main() {
   })
   const status = await server.start()
   const base = server.url
+  const lastPort = server.status().port
   console.log(`\nserving ${BUILD_ROOT} on ${base}\n`)
 
   try {
@@ -201,8 +203,9 @@ async function main() {
 
     controller.abort()
     await new Promise(resolve => setTimeout(resolve, 200))
-    check('an aborted subscriber is dropped from the stream set',
-      server.deviceState().ready === true, 'still listening')
+    // 订阅者断开后从流集合里摘掉这件事没有对外可见的字段，所以这里不再挂一条恒真的检查
+    // （以前断言的是 `ready === true`，和订阅者无关）。收尾时 `server.stop()` 能顺利返回，
+    // 说明断开的流没有拖住关闭。
 
     // --- POST /__device/rebuild
     const rebuild = await httpGet(`${base}${DEVICE_PREFIX.slice(1)}/rebuild`, { method: 'POST' })
@@ -328,8 +331,15 @@ async function main() {
     await server.stop()
   }
 
+  // 端口确实还回去了：在同一个端口上再监听一次。以前这条检查的前半句是
+  // `!existsSync(join(PROJECT, 'nope'))`，永远为真，什么也没证明。
+  const portReleased = await new Promise(resolvePort => {
+    const probe = createServer()
+    probe.once('error', () => resolvePort(false))
+    probe.listen(lastPort, '127.0.0.1', () => probe.close(() => resolvePort(true)))
+  })
   check('stopping the server releases the port',
-    !existsSync(join(PROJECT, 'nope')) && server.url === '', server.url)
+    portReleased === true && server.url === '', `port ${lastPort} free=${String(portReleased)}`)
   try {
     await fetch(`${base}`, { signal: AbortSignal.timeout(1_000) })
     check('the URL stops answering after stop', false, 'still answering')

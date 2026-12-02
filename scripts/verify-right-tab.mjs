@@ -4,29 +4,37 @@
  * field must be Edg/ (never a node.js/ scene worker).
  *
  * Usage (GUI on 127.0.0.1:9335 with a fresh token):
- *   node scripts/verify-right-tab.mjs --port 9335 --token <token> [--cdp-port 9350]
+ *   node scripts/verify-right-tab.mjs --port 9335 --token <token>
+ *
+ * The debugging port is chosen by the browser itself: a fixed port can still be
+ * held by a headless browser some earlier script left behind, and the script would
+ * then drive that browser's pages. The profile is a throw-away directory under
+ * %TEMP%, removed at the end.
+ *
+ * GUI state is put back before the script leaves: the workbench switch, the
+ * selected project and the preview all belong to the user, not to this run.
  *
  * Checks:
  *   1. GUI boots with the migrated client; no legacy sidebar.panellist entry.
  *   2. There is NO header utility "打开 Cocos 工作台" (entry lives only in the right sidebar).
  *   3. Opening the right sidebar and clicking its "Cocos 工作台" guide card opens the tab
- *      with title "Cocos 工作台", and the three controls (参数, 资源, live toggle) are visible.
+ *      with title "Cocos 工作台", and once a project is selected the three tabs (游戏, 资源, 参数) are visible.
  *   4. Pressing ▶ 运行 starts preview; an iframe with the game loads and the
  *      engine canvas becomes non-zero.
  *   5. The live phone shell draws no on-screen keys; pressing W is mapped into a
  *      joystick drag that arrives at the game canvas as synthetic mouse events.
  *   Screenshots are written to .qa-artifacts/right-tab-*.png.
  */
-import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { launchBrowser, killTree } from './shared/browser.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = dirname(here)
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i === -1 || i + 1 >= process.argv.length ? d : process.argv[i + 1] }
 const port = Number(arg('port', '3080'))
-const cdpPort = Number(arg('cdp-port', '9350'))
 const token = arg('token', '')
 if (!token) { console.error('verify-right-tab: --token is required (fresh GUI token)'); process.exit(1) }
 const EDGE = process.env.COCOS_DEVICE_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
@@ -37,8 +45,17 @@ const check = (label, ok, detail = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}
 class Cdp {
   #socket; #nextId = 1; #pending = new Map(); #handlers = new Map()
   contexts = new Map()
+  /** socket 关闭或出错后记下原因；之后的命令直接拒绝，不让任何 Promise 永远悬着。 */
+  #gone = null
   constructor(socket) {
     this.#socket = socket
+    const drop = reason => {
+      if (this.#gone !== null) return
+      this.#gone = reason
+      for (const [id, entry] of this.#pending) { this.#pending.delete(id); entry.rej(new Error(`CDP socket ${reason} before the command answered`)) }
+    }
+    socket.addEventListener('close', () => drop('closed'), { once: true })
+    socket.addEventListener('error', () => drop('errored'), { once: true })
     socket.addEventListener('message', ev => {
       const p = JSON.parse(typeof ev.data === 'string' ? ev.data : ev.data.toString())
       if (p.id !== undefined) {
@@ -70,7 +87,7 @@ class Cdp {
     return r.result.value
   }
   static async attach(url) { const s = new WebSocket(url); await new Promise((res, rej) => { s.addEventListener('open', res, { once: true }); s.addEventListener('error', () => rej(new Error('ws failed ' + url)), { once: true }) }); return new Cdp(s) }
-  send(method, params = {}) { const id = this.#nextId++; const p = new Promise((res, rej) => this.#pending.set(id, { res, rej })); this.#socket.send(JSON.stringify({ id, method, params })); return p }
+  send(method, params = {}) { if (this.#gone !== null) return Promise.reject(new Error(`CDP socket ${this.#gone}; "${method}" was not sent`)); const id = this.#nextId++; const p = new Promise((res, rej) => this.#pending.set(id, { res, rej })); this.#socket.send(JSON.stringify({ id, method, params })); return p }
   async eval(expression) { const r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ' ' + (r.exceptionDetails.exception?.description || '')); return r.result.value }
   async click(x, y, count = 1) { await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); for (let i = 0; i < count; i++) { await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: i + 1 }); await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: i + 1 }) } }
   async clickSelector(sel) { const r = await this.eval(`(() => { const n=document.querySelector(${JSON.stringify(sel)}); if(!n) return null; n.scrollIntoView({block:'center'}); const b=n.getBoundingClientRect(); return {x:Math.round(b.x+b.width/2),y:Math.round(b.y+b.height/2),text:(n.textContent||'').trim().slice(0,40)} })()`); if (!r) return null; await this.click(r.x, r.y); return r }
@@ -79,15 +96,20 @@ class Cdp {
 }
 async function waitFor(cdp, expr, ms, label) { const end = Date.now() + ms; let last; while (Date.now() < end) { last = await cdp.eval(expr); if (last) return last; await sleep(300) } throw new Error(`timeout ${label}; last=${JSON.stringify(last)}`) }
 
-const profile = join(root, '.qa-artifacts', 'right-tab-profile')
-mkdirSync(profile, { recursive: true })
+// 一次性的 profile（%TEMP% 下），跑完删掉；以前固定用 .qa-artifacts/right-tab-profile，带着上一次的登录 cookie 和缓存。
+const profile = mkdtempSync(join(tmpdir(), 'dsh-right-tab-profile-'))
 mkdirSync(join(root, '.qa-artifacts'), { recursive: true })
-const child = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--autoplay-policy=no-user-gesture-required', '--window-size=1440,900', 'about:blank'], { stdio: 'ignore' })
+let browser = null
 let cdp
+/** 工作台打开那一刻的开关和项目：脚本随后会把它们改掉，收尾时放回去。 */
+let guiBefore = null
 try {
+  // 浏览器自己挑调试端口：固定端口会被上一个脚本留下的无头浏览器占住，连上去的就是别人的页面。
+  browser = await launchBrowser(EDGE, profile, { windowSize: '1440,900', extraArgs: ['--autoplay-policy=no-user-gesture-required'] })
+  const cdpPort = Number(new URL(browser.wsUrl).port)
   // Port gate: never trust a scene worker's node.js/ endpoint.
-  let info; const end = Date.now() + 20000
-  while (Date.now() < end) { try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`); if (r.ok) { info = await r.json(); break } } catch {} await sleep(200) }
+  let info
+  try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`); if (r.ok) info = await r.json() } catch { /* reported below */ }
   if (!info) throw new Error('no CDP endpoint on port ' + cdpPort)
   console.log('CDP Browser field:', info.Browser)
   check('CDP endpoint is Edge, not a cocos-cli node.js scene worker', /Edg\//.test(info.Browser), info.Browser)
@@ -228,6 +250,12 @@ try {
   // 工作区级开关默认关闭，关闭态只画环境卡；下面每一步都要看到项目界面，所以先把它打开。
   // 已经开着时这一下是空操作。
   await waitFor(cdp, `document.querySelector('.cw-root [data-cw-tools]') !== null`, 20000, 'the switch bar')
+  // 改动之前先记下用户的设置：开关的开/关，和已选项目（没选就是 null）。
+  guiBefore = await cdp.eval(`(() => {
+    const root = document.querySelector('.cw-root');
+    const dropdown = root?.querySelector('.cw-tools select.cw-proj-select[aria-label="项目"]');
+    return { toolsOn: root.querySelector('[data-cw-tools]').getAttribute('data-cw-tools') === 'on', project: dropdown?.value || null };
+  })()`)
   await cdp.eval(`(() => {
     const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="false"]');
     if (toggle !== null && toggle.disabled === false) toggle.click();
@@ -237,31 +265,44 @@ try {
   const tab = await cdp.eval(`(() => {
     const root=document.querySelector('.cw-root'); if(!root) return null;
     const tabs=Array.from(root.querySelectorAll('.cw-tabs button')).map(n=>(n.textContent||'').trim());
+    // 没选项目时标题是「未选择项目」；已选项目后标题行没有了，项目显示在顶栏的下拉框里。
     const title=(root.querySelector('.cw-title')?.textContent||'').trim();
+    const dropdown=root.querySelectorAll('.cw-tools select.cw-proj-select[aria-label="项目"]').length;
     const sidebar=document.querySelector('[data-slot="rightbar"]');
-    return { tabs, title, insideRightbar: !!(sidebar && sidebar.contains(root)), bodyText: (root.textContent||'').slice(0,200) };
+    return { tabs, title, dropdown, insideRightbar: !!(sidebar && sidebar.contains(root)), bodyText: (root.textContent||'').slice(0,200) };
   })()`)
   console.log('TAB STATE', JSON.stringify(tab, null, 2))
   check('Cocos tab body appeared', !!tab)
   check('tab is inside the right sidebar', !!tab?.insideRightbar, `insideRightbar=${tab?.insideRightbar}`)
-  // 动作区和它下面的 tab 只在选了项目之后才画；没有项目时标题是「未选择项目」，此时不画。
-  check('tabs come with a project: shown when one is selected, absent otherwise',
-    !!tab && (tab.title === '未选择项目' ? tab.tabs.length === 0 : tab.tabs.includes('参数') && tab.tabs.includes('资源')),
-    `${tab?.title}: ${tab?.tabs?.join(', ') || ''}`)
+  // 标签行和顶栏的项目下拉框只在选了项目之后才画；没有项目时标题是「未选择项目」，此时都不画。
+  check('tabs and the project dropdown come with a project: shown when one is selected, absent otherwise',
+    !!tab && (tab.title === '未选择项目'
+      ? tab.tabs.length === 0 && tab.dropdown === 0
+      : tab.dropdown === 1 && tab.tabs.join(',') === '游戏,资源,参数'),
+    `${tab?.title}: ${tab?.tabs?.join(', ') || ''} dropdown=${tab?.dropdown}`)
   await cdp.shot('right-tab-3-tab-open.png')
 
   // 4. run the preview: click ▶ 运行, wait for iframe + canvas.
   // A fresh/installed profile deliberately does NOT persist the selected
   // project (design decision). If the tab still shows "未选择项目", pick
-  // MyCocos4Game from the workspace candidate strip first.
+  // MyCocos4Game from the candidate rows in the project card first.
   // The tab may already show a different project (e.g. HelloCocos). Explicitly
   // select MyCocos4Game — the tank game used by the virtual-key assertions below.
+  // 已选了别的项目时没有候选行可点：换项目走顶栏的下拉框（设新值 + 触发 change）。
   let picked = await cdp.eval(`(() => {
     const root=document.querySelector('.cw-root');
-    // Judge by the tab TITLE only — the candidate strip itself lists project
-    // names, so searching all of root.textContent would always match.
-    const title=(root?.querySelector('.cw-title')?.textContent||'').trim();
-    if(title==='MyCocos4Game') return 'already-selected';
+    // 已选项目：只看下拉框当前项的文字和 value — 下拉框的 textContent 列着所有候选的
+    // 名字，搜整块 root.textContent 永远会命中。
+    const dropdown=root?.querySelector('.cw-tools select.cw-proj-select[aria-label="项目"]');
+    if(dropdown){
+      const shown=(dropdown.options[dropdown.selectedIndex]?.textContent||'').trim();
+      if(shown==='MyCocos4Game'||(dropdown.value||'').includes('MyCocos4Game')) return 'already-selected';
+      const option=Array.from(dropdown.options).find(o=>(o.value||'').includes('MyCocos4Game'));
+      if(!option) return 'no-candidate';
+      dropdown.value=option.value;
+      dropdown.dispatchEvent(new Event('change',{bubbles:true}));
+      return 'dropdown';
+    }
     const row=Array.from(document.querySelectorAll('.cw-pick-row[data-project-path]'))
       .find(n=>(n.getAttribute('data-project-path')||'').includes('MyCocos4Game'));
     if(!row) return 'no-candidate';
@@ -271,8 +312,12 @@ try {
   if (picked === 'clicked') {
     await waitFor(cdp, `(() => { const r=document.querySelector('.cw-root'); return !!r && (r.textContent||'').includes('MyCocos4Game') && !(r.textContent||'').includes('未选择项目') })()`, 20000, 'project selected via candidate')
   }
-  // If MyCocos4Game was already selected, the candidate strip may be hidden;
-  // that's fine. If no candidate row was present, force one via POST /project.
+  if (picked === 'dropdown') {
+    await waitFor(cdp, `(() => { const d=document.querySelector('.cw-root .cw-tools select.cw-proj-select[aria-label="项目"]'); return !!d && ((d.options[d.selectedIndex]?.textContent||'').trim()==='MyCocos4Game' || (d.value||'').includes('MyCocos4Game')) })()`, 20000, 'project switched via dropdown')
+  }
+  // If MyCocos4Game was already selected there is no candidate row (the top-bar
+  // dropdown is the way to switch); that's fine. If it was in neither place,
+  // force one via POST /project.
   // The path is overridable so this runs against your own workspace layout.
   if (picked === 'no-candidate') {
     const forcedProject = process.env.RIGHT_TAB_PROJECT
@@ -286,16 +331,24 @@ try {
   // DOM click is used for the app action: real pointer events on the run button
   // were observed to be swallowed by the sidebar frame, and the RTL under test
   // is the tab registration / preview wiring. 下面的输入映射用的是真实按键。
+  // 「▶ 运行」只在「游戏」标签激活时才画：点之前先确认停在「游戏」上（默认就是）。
+  await cdp.eval(`(() => { const on=document.querySelector('.cw-root .cw-tab-on'); if(on && (on.textContent||'').trim()==='游戏') return; const t=Array.from(document.querySelectorAll('.cw-root .cw-tabs button')).find(n=>(n.textContent||'').trim()==='游戏'); if(t) t.click(); })()`)
+  // 「▶ 运行」要等 /state 报告了项目才画：刚选完就去读会读不到，然后被当成「没有运行按钮」。
+  try {
+    await waitFor(cdp, `Array.from(document.querySelectorAll('.cw-root button')).some(n => /▶ 运行|重新运行/.test(n.textContent || ''))`, 20000, 'the run button once a project is selected')
+  } catch (error) { console.error(String(error?.message ?? error)) }
   const runBtn = await cdp.eval(`(() => { const b=Array.from(document.querySelectorAll('.cw-root button')).find(n=>/▶ 运行|重新运行/.test(n.textContent||'')); if(!b) return null; const label=b.textContent.trim(); b.click(); return {text:label} })()`)
   check('run button is available', !!runBtn, runBtn?.text || 'none')
   await sleep(1500)
   // Wait for /state to report a project before running — a fresh session can
   // mount the tab before the profile-level /state fetch settles.
-  await waitFor(cdp, `(() => { const r=document.querySelector('.cw-root'); const t=(r?.querySelector('.cw-title')?.textContent||'').trim(); return t==='MyCocos4Game' })()`, 20000, 'project state loaded')
-  // 选了项目之后 tab 才出现（它们在动作区下面）；预览视图里让位给 iframe，所以在跑之前断言。
+  // 已选项目后标题行没有了：项目名是顶栏下拉框当前项的文字，value 是项目路径。
+  await waitFor(cdp, `(() => { const d=document.querySelector('.cw-root .cw-tools select.cw-proj-select[aria-label="项目"]'); return !!d && ((d.options[d.selectedIndex]?.textContent||'').trim()==='MyCocos4Game' || (d.value||'').includes('MyCocos4Game')) })()`, 20000, 'project state loaded')
+  // 选了项目之后标签行才出现，顺序是「游戏」「资源」「参数」。旧结构里预览视图会让位给
+  // iframe，所以要赶在跑之前断言；新结构里标签行一直在，跑起来之后下面还会再断言一次。
   const tabsPicked = await cdp.eval(`Array.from(document.querySelectorAll('.cw-root .cw-tabs button')).map(n=>(n.textContent||'').trim())`)
-  check('two workbench tabs are visible (参数, 资源) once a project is selected',
-    Array.isArray(tabsPicked) && tabsPicked.includes('参数') && tabsPicked.includes('资源'), Array.isArray(tabsPicked) ? tabsPicked.join(', ') : String(tabsPicked))
+  check('three workbench tabs are visible (游戏, 资源, 参数) in that order once a project is selected',
+    tabsPicked.join(',') === '游戏,资源,参数', Array.isArray(tabsPicked) ? tabsPicked.join(', ') : String(tabsPicked))
   const runBtn2 = await cdp.eval(`(() => { const b=Array.from(document.querySelectorAll('.cw-root button')).find(n=>/▶ 运行|重新运行/.test(n.textContent||'')); if(!b) return null; const label=b.textContent.trim(); b.click(); return {text:label} })()`)
   console.log('run re-click after state settle:', runBtn2?.text)
   await sleep(1500)
@@ -321,6 +374,9 @@ try {
   }
   check('preview iframe .cw-frame exists', previewReady)
   if (!previewReady) throw new Error('preview iframe did not appear within 120s')
+  // 预览住在「游戏」页里，运行时标签行仍在（不再是 iframe 接管整个面板的视图）。
+  const tabsRunning = await cdp.eval(`Array.from(document.querySelectorAll('.cw-root .cw-tabs button')).map(n=>(n.textContent||'').trim()).join(',')`)
+  check('the tab row is still there while the preview runs', tabsRunning === '游戏,资源,参数', tabsRunning)
   const frameInfo = await cdp.eval(`(() => { const f=document.querySelector('.cw-root iframe.cw-frame'); return { src:f?.getAttribute('src'), sandbox:f?.getAttribute('sandbox'), inFlush: !!f?.closest('.cw-body-flush') } })()`)
   console.log('FRAME', JSON.stringify(frameInfo))
   check('iframe src points to the live device shell', /\/__device\//.test(frameInfo.src || ''), frameInfo.src)
@@ -372,10 +428,13 @@ try {
     const mouse = await dev.eval(`window.__cwMouse`)
     const size = await dev.eval(`window.__cwCanvas`)
     const rows = (mouse ?? []).map(row => { const [type, at] = row.split('@'); const [x, y] = at.split(',').map(Number); return { type, x, y } })
+    // 断言的是「一次摇杆拖动」的形状：从锚点按下、至少一次向上挪、最后松开。鼠标事件的条数
+    // 由输入映射决定（它现在会多发一条 move），写死条数会让一次正确的拖动报红。
     check('pressing W drags a virtual stick up from the lower-left of the game canvas',
-      rows.length === 3 && rows[0].type === 'mousedown' && rows[1].type === 'mousemove' && rows[2].type === 'mouseup'
+      rows.length >= 3 && rows[0].type === 'mousedown' && rows[rows.length - 1].type === 'mouseup'
         && Math.abs(rows[0].x - 0.17 * size.w) < 2 && Math.abs(rows[0].y - 0.78 * size.h) < 2
-        && Math.abs(rows[1].x - rows[0].x) < 2 && rows[1].y < rows[0].y - 0.2 * Math.min(size.w, size.h),
+        && rows.some((row, index) => index > 0 && index < rows.length - 1 && row.type === 'mousemove'
+          && Math.abs(row.x - rows[0].x) < 2 && row.y < rows[0].y - 0.2 * Math.min(size.w, size.h)),
       JSON.stringify(mouse))
     await dev.shot('right-tab-5-input-mapping.png')
   } finally {
@@ -385,8 +444,33 @@ try {
   console.error('VERIFY ERROR', e.stack || e)
   failures++
 } finally {
+  // GUI 状态还原：脚本打开了开关、把项目换成 MyCocos4Game、起了预览。这些都是用户的设置，
+  // 跑完放回去；必须在关掉 CDP 之前做。开关走面板自己的那一下（它知道会话 id），裸 POST
+  // /tools 没有 sid 会被拒。原本没选项目时没法「清掉」选择（/project 只接受一个存在的项目），
+  // 如实记一笔。
+  if (cdp && guiBefore !== null) {
+    const restored = await cdp.eval(`(async () => {
+      const post = (path, body) => fetch('/plugins/dsh-cocos-workbench' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(body) }).then((response) => response.status, () => -1);
+      const out = { previewStop: await post('/preview/stop', {}) };
+      const wanted = ${JSON.stringify(guiBefore.project)};
+      const current = document.querySelector('.cw-root .cw-tools select.cw-proj-select[aria-label="项目"]')?.value || null;
+      if (wanted !== null && wanted !== current) out.project = await post('/project', { path: wanted });
+      if (wanted === null && current !== null) out.note = 'no project was selected before the run; the selection cannot be cleared';
+      if (${guiBefore.toolsOn ? 'false' : 'true'}) {
+        const toggle = document.querySelector('.cw-root [role="switch"][aria-checked="true"]');
+        if (toggle !== null && toggle.disabled === false) { toggle.click(); out.switchedOff = true; }
+      }
+      return out;
+    })()`).catch(error => ({ error: `GUI state was NOT restored: ${error instanceof Error ? error.message : String(error)}` }))
+    console.log('GUI state restore:', JSON.stringify(restored))
+    check('GUI state (switch, project, preview) is put back', restored?.error === undefined, restored?.error ?? JSON.stringify(restored))
+  }
   if (cdp) cdp.close()
-  child.kill()
+  // 整棵进程树一起收：只 kill 主进程会留下渲染子进程。
+  if (browser !== null && browser.child.exitCode === null) killTree(browser.child.pid)
+  // 浏览器是异步写 profile 的，进程刚收走就删会撞上还被占用的文件。
+  await sleep(800)
+  try { rmSync(profile, { recursive: true, force: true }) } catch { /* 还被占用：%TEMP% 里的一个目录无害 */ }
 }
 console.log(failures === 0 ? 'ALL RIGHT-TAB CHECKS PASSED' : `${failures} RIGHT-TAB CHECK(S) FAILED`)
 process.exitCode = failures === 0 ? 0 : 1

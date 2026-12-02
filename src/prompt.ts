@@ -5,8 +5,8 @@
  * Design §8.7 asks for a *short* section: the pipeline order, the traps that
  * cost the most time, and a pointer to `cocos_mcp_list` for everything else. It
  * deliberately does not list the server's ~105 MCP tools — that catalog is
- * discoverable at runtime and would bury the six tools that cover the common
- * path.
+ * discoverable at runtime and would bury the handful of tools that cover the
+ * common path.
  *
  * The failure modes below are the same ten rows as the failure-mode table in
  * `README.md`. They live here as {@link FAILURE_PLAYBOOK} so the prompt, the
@@ -219,6 +219,7 @@ export function buildCocosPromptText(): string {
     '5. cocos_build — asynchronous (web-mobile by default); returns a task id and pushes the result '
       + 'back into the conversation.',
     '6. cocos_preview — serve the build output at a local URL.',
+    '7. cocos_game — run the game in the Cocos workbench preview and play it (act/observe) to test what you built.',
     'Traps:',
     '- A scaffolded project has no scene, and the build then fails with '
       + '`Build parameter startScene("") validation failed` (exit 34). `cocos_create` creates one; if '
@@ -232,7 +233,7 @@ export function buildCocosPromptText(): string {
       + 'commands and their working directories:',
     ...FAILURE_PLAYBOOK.map((mode) => `- ${mode.symptom} → ${mode.fix}`),
     '',
-    'The MCP server exposes ~105 scene and asset tools that are NOT registered here. When the six '
+    'The MCP server exposes ~105 scene and asset tools that are NOT registered here. When the seven '
       + 'steps above are not enough, call `cocos_mcp_list` with a keyword (particle, animation, '
       + 'physics, asset, configuration), then `cocos_mcp_call` with the exact tool name.',
   ]

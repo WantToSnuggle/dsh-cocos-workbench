@@ -115,6 +115,8 @@ const createTool = defineTool({
     + 'and materials for 3d), which is where later assets go; the summary repeats the layout. '
     + 'On success the project becomes the session default, so cocos_scene_* and cocos_build target it without a '
     + '`project` argument. No MCP restart is needed: the server for a project is started on first use. '
+    + 'Making it the session default also closes the previews of every other project (the same rule as switching '
+    + 'projects in the workbench); start them again with cocos_preview if they are still needed. '
     + 'Returns {projectPath, sceneUrl, sceneUuid, sceneOpened, buildable} plus the toolchain actually used.',
   parameters: {
     project: {

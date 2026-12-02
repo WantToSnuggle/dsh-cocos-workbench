@@ -27,7 +27,7 @@ export type GateSource = 'workspace' | 'config'
  * 而不是断言副作用。
  */
 export interface GateDecision {
-  /** `true` 时这 14 个工具必须对该 agent 遮挡。 */
+  /** `true` 时这 15 个工具必须对该 agent 遮挡。 */
   readonly hidden: boolean
   /**
    * `workspace`：记录文件里有这个工作区的显式记录。

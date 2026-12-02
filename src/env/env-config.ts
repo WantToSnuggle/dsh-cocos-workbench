@@ -202,3 +202,46 @@ export function writeLocalOverrides(
   }
   return { written: true, path }
 }
+
+/** 写入之前的本地覆盖文件，供回滚用：`bytes === null` 表示当时没有这份文件。 */
+export interface LocalOverrideSnapshot {
+  path: string | null
+  bytes: Buffer | null
+}
+
+/**
+ * 记下本地覆盖文件现在的样子（原字节，不做任何解析或重排）。
+ *
+ * 文件不存在记成 `bytes: null`。其它读取错误（权限、磁盘）会抛出来：那种情况下并不知道
+ * 原内容是什么，调用方必须在写入之前就失败，而不是把「读不了」当成「原本没有文件」，回滚时
+ * 把一份真实存在的配置删掉。
+ */
+export function snapshotLocalOverrides(): LocalOverrideSnapshot {
+  const path = localOverridesPath()
+  if (path === null) return { path: null, bytes: null }
+  try {
+    return { path, bytes: readFileSync(path) }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, bytes: null }
+    throw error
+  }
+}
+
+/**
+ * 把本地覆盖文件恢复成快照里的样子：原先有文件就写回原字节，原先没有就删掉。
+ *
+ * 返回是否恢复成功；失败给出原因，调用方据此说明「回滚没做完」，而不是假装回滚了。
+ */
+export function restoreLocalOverrides(snapshot: LocalOverrideSnapshot): { restored: boolean; reason?: string } {
+  if (snapshot.path === null) return { restored: true }
+  try {
+    if (snapshot.bytes === null) rmSync(snapshot.path, { force: true })
+    else writeFileSync(snapshot.path, snapshot.bytes)
+    return { restored: true }
+  } catch (error) {
+    return {
+      restored: false,
+      reason: `${snapshot.path} could not be restored (${error instanceof Error ? error.message : String(error)})`,
+    }
+  }
+}

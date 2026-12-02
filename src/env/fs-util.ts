@@ -9,7 +9,36 @@
  * @module dsh-cocos-workbench/env/fs-util
  */
 
-import { readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+
+/** 每个文件保留多少份时间戳备份。 */
+export const BACKUPS_KEPT = 5
+
+/**
+ * 删除 `file` 较旧的时间戳备份（`<file>.bak-<时间戳>`），只留最近 `keep` 份。
+ *
+ * 每次保存都留一份备份，不清理的话目录会一直变长。备份名以时间戳结尾，按名字排序就是按时间
+ * 排序（同一秒的第 n 份带 `-n` 后缀，排在后面）。删不掉的备份跳过：它不影响这次保存。
+ */
+export function pruneBackups(file: string, keep = BACKUPS_KEPT): void {
+  const directory = dirname(file)
+  let entries: string[]
+  try {
+    entries = readdirSync(directory)
+  } catch {
+    return
+  }
+  const prefix = `${basename(file)}.bak-`
+  const backups = entries.filter((name) => name.startsWith(prefix)).sort()
+  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
+    try {
+      rmSync(join(directory, name), { force: true })
+    } catch {
+      /* 留给下次保存再清 */
+    }
+  }
+}
 
 /** True when `path` exists and is a regular file. */
 export function isFile(path: string): boolean {

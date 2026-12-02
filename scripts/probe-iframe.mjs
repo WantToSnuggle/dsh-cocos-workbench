@@ -30,11 +30,12 @@
  * Run: node24 scripts/probe-iframe.mjs
  */
 
-import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { findBrowser, launchBrowser, killTree } from './shared/browser.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = resolve(HERE, '..')
@@ -168,52 +169,13 @@ function startServer() {
 // ---------------------------------------------------------------------------
 // Browser + a minimal CDP client
 // ---------------------------------------------------------------------------
+// 浏览器的查找与启动走 `scripts/shared/browser.mjs`：超时、提前退出、spawn 失败都先把进程树
+// 杀掉再 reject，调试地址从 stderr 上读。profile 是 %TEMP% 下一次性的，收尾时删掉（以前
+// `probe-iframe-<pid>-<时间>` 这样的目录留在 %TEMP% 里没人清）。
 
-function browserCandidates() {
-  const out = []
-  if (process.env.PROBE_BROWSER) out.push(process.env.PROBE_BROWSER)
-  for (const root of [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.ProgramW6432, process.env.LOCALAPPDATA]) {
-    if (!root) continue
-    out.push(join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
-    out.push(join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'))
-  }
-  return out.filter((candidate) => existsSync(candidate))
-}
-
-async function launchBrowser() {
-  const executable = browserCandidates()[0]
-  if (!executable) throw new Error('no Edge/Chrome found; set PROBE_BROWSER')
-  const child = spawn(executable, [
-    '--headless=new',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + join(process.env.TEMP ?? '/tmp', `probe-iframe-${process.pid}-${Date.now()}`),
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-gpu',
-    '--autoplay-policy=no-user-gesture-required',
-    '--window-size=1440,900',
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-
-  const wsUrl = await new Promise((resolvePromise, rejectPromise) => {
-    let buffer = ''
-    const timer = setTimeout(() => rejectPromise(new Error('browser did not print a DevTools URL')), 30_000)
-    const onData = (chunk) => {
-      buffer += String(chunk)
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer)
-      if (match) {
-        clearTimeout(timer)
-        resolvePromise(match[1])
-      }
-    }
-    child.stderr.on('data', onData)
-    child.stdout.on('data', onData)
-    child.once('exit', (code) => {
-      clearTimeout(timer)
-      rejectPromise(new Error(`browser exited early (${code})`))
-    })
-  })
-  return { child, wsUrl, executable }
+/** 一次性的浏览器 profile 目录。 */
+function newProfileDir() {
+  return mkdtempSync(join(process.env.TEMP ?? tmpdir(), 'probe-iframe-'))
 }
 
 class Cdp {
@@ -489,16 +451,27 @@ async function main() {
   log(`build:  ${BUILD_ROOT}`)
   log(`settle: ${SETTLE_MS}ms per variant\n`)
 
+  // 服务先起，浏览器和 CDP 都在 try 里面起：以前这三步都在 try 外面，CDP 连接失败时浏览器
+  // 和服务都没人收。
   const { server, port } = await startServer()
   log(`server: http://127.0.0.1:${port}/`)
 
-  const browser = await launchBrowser()
-  log(`browser: ${browser.executable}\n`)
-  const cdp = await Cdp.connect(browser.wsUrl)
-
+  // 判定要用 try 里量到的结果，所以先在外面声明。
   const results = []
   let hidden = []
+  let browser = null
+  let cdp = null
+  const profile = newProfileDir()
   try {
+    const executable = findBrowser('PROBE_BROWSER')
+    if (executable === null) throw new Error('no Edge/Chrome found; set PROBE_BROWSER')
+    browser = await launchBrowser(executable, profile, {
+      windowSize: '1440,900',
+      extraArgs: ['--autoplay-policy=no-user-gesture-required'],
+    })
+    log(`browser: ${executable}\n`)
+    cdp = await Cdp.connect(browser.wsUrl)
+
     for (const mode of Object.keys(MODES)) {
       log(`=== ${mode} ===`)
       const result = await runVariant(cdp, port, mode)
@@ -529,9 +502,17 @@ async function main() {
         + ` framesAdvanced=? canvas=${entry.child?.hasCanvas ? `${entry.child.canvasWidth}x${entry.child.canvasHeight}` : 'NONE'}`)
     }
   } finally {
-    cdp.close()
-    browser.child.kill()
+    if (cdp !== null) cdp.close()
+    // 整棵进程树一起收：只 kill 主进程会留下渲染子进程。
+    if (browser !== null && browser.child.exitCode === null) killTree(browser.child.pid)
     await new Promise((r) => server.close(r))
+    // 浏览器是异步写 profile 的，进程刚收走就删会撞上还被占用的文件。
+    await new Promise((r) => setTimeout(r, 800))
+    try {
+      rmSync(profile, { recursive: true, force: true })
+    } catch {
+      // 还被占用：%TEMP% 里的一个目录无害。
+    }
   }
 
   // ---- verdict -------------------------------------------------------------

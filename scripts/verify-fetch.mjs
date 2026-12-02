@@ -12,19 +12,31 @@
  *   3. 期望大小不一致、dest 越界、非 GitHub 地址、缺参数都会被拒，且什么都不写；
  *   4. 直连够快、mirror=false、COCOS_FETCH_MIRROR=off 三种情况只走直连；
  *   5. 子目录模式按清单下载并逐个校验大小，重复调用跳过已就位的文件，`..` 路径被过滤；
- *   6. 调用方已取消时一个请求都不发。
+ *   6. 调用方已取消时一个请求都不发；
+ *   7. 信任链：可执行/归档/脚本类文件没有 `expectedSha256` 时只走直连，哈希不符被拒；
+ *      流式写入超过期望大小或硬上限即中止；重定向逐跳复查，指向非允许主机的被拒；
+ *      内网/环回地址不做镜像；子目录模式的清单固定走直连，每个文件按清单里的 git blob SHA-1 校验。
  *
  * 加 `--live` 会额外对真实 GitHub 跑一次单文件下载（约 94 MB，写到安装根的 `.staging/` 下，
- * 验证后删除），用来确认真实链路；默认不跑。
+ * 验证后删除），用来确认真实链路；默认不跑。按信任链，不带哈希的归档只走直连。
  *
  * 运行：npm run verify:fetch
  */
 
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createFetchTool, BUILTIN_MIRRORS, inspectHead, normalizeGitHubUrl, parseMirrorIndex } from '../lib/tools/fetch-tools.js'
+import {
+  BUILTIN_MIRRORS,
+  createFetchTool,
+  inspectHead,
+  isProtectedDest,
+  isPublicMirrorHost,
+  normalizeGitHubUrl,
+  parseMirrorIndex,
+} from '../lib/tools/fetch-tools.js'
 import { installRootPath, resetInstallRootCache } from '../lib/env/install-root.js'
 
 const checks = []
@@ -40,6 +52,16 @@ function zipBytes(count) {
   const body = Buffer.alloc(count, 0x41)
   ZIP_HEAD.copy(body, 0)
   return body
+}
+
+/** 一段字节的 SHA-256（小写十六进制），给 `expectedSha256` 用。 */
+function sha256Hex(body) {
+  return createHash('sha256').update(body).digest('hex')
+}
+
+/** git 对一个 blob 的 SHA-1：`"blob <size>\0"` 加内容，和 git/trees 清单里的 `sha` 同一口径。 */
+function gitBlobSha(body) {
+  return createHash('sha1').update(`blob ${body.length}\0`).update(body).digest('hex')
 }
 
 // ---------------------------------------------------------------------------
@@ -62,6 +84,12 @@ const FILE_BODIES = new Map([
 function respond(res, status, headers, body) {
   res.writeHead(status, headers)
   res.end(body)
+}
+
+/** raw 线路上一个路径的桩内容；清单之外的 `.d.ts` 一律给 a.d.ts 的内容，好让大小对得上。 */
+function rawBody(path) {
+  const key = path.slice(path.indexOf('/emscripten/'))
+  return FILE_BODIES.get(key) ?? (key.endsWith('.d.ts') ? FILE_BODIES.get('/emscripten/a.d.ts') : Buffer.from(''))
 }
 
 const server = createServer((req, res) => {
@@ -97,6 +125,12 @@ const server = createServer((req, res) => {
     respond(res, 200, { 'content-type': 'application/zip', 'content-length': String(body.length) }, body)
     return
   }
+  // 清单只能从直连拿到：直连在 listing 模式下对 api.github.com 给真清单。
+  if (route === 'direct' && directMode === 'listing' && host === 'api.github.com') {
+    const body = Buffer.from(JSON.stringify(treeListing))
+    respond(res, 200, { 'content-type': 'application/json', 'content-length': String(body.length) }, body)
+    return
+  }
   if (route === 'limited.test') {
     respond(res, 429, { 'content-type': 'text/plain' }, 'slow down')
     return
@@ -124,12 +158,33 @@ const server = createServer((req, res) => {
   }
   if (route === 'ok.test') {
     let body = zipBytes(40 * KB)
-    if (host === 'api.github.com') body = Buffer.from(JSON.stringify(treeListing))
-    else if (host === 'raw.githubusercontent.com') body = FILE_BODIES.get(path.slice(path.indexOf('/emscripten/'))) ?? Buffer.from('')
+    // 镜像对清单请求只会给出一份空清单：谁经镜像取清单，谁就下不到东西。
+    if (host === 'api.github.com') body = Buffer.from(JSON.stringify({ tree: [], stub: 'mirror-listing' }))
+    else if (host === 'raw.githubusercontent.com') body = rawBody(path)
     // 比 truncate.test 慢一点，测速排在它后面。
     setTimeout(() => {
       respond(res, 200, { 'content-type': host === 'api.github.com' ? 'application/json' : 'application/zip', 'content-length': String(body.length) }, body)
     }, 30)
+    return
+  }
+  if (route === 'huge.test') {
+    // 比 `expectedBytes` 大得多的一份正常响应：上限必须在写入途中就把它截住。
+    const body = zipBytes(300 * KB)
+    respond(res, 200, { 'content-type': 'application/zip', 'content-length': String(body.length) }, body)
+    return
+  }
+  // 重定向用例。out 指向桩服务器自己的"内网"地址，不该被跟随；in 指回 GitHub，可以跟随；
+  // loop 每一跳都回到自己，用来验证跳数上限。
+  if (route === 'redirout.test') {
+    respond(res, 302, { location: `http://127.0.0.1:${port}/secret?from=${route}` }, '')
+    return
+  }
+  if (route === 'redirin.test') {
+    respond(res, 302, { location: target.replace(/^https?:\/\/[^/]+\//, '') }, '')
+    return
+  }
+  if (route === 'redirloop.test') {
+    respond(res, 302, { location: target }, '')
     return
   }
   respond(res, 500, { 'content-type': 'text/plain' }, `unexpected route ${route}`)
@@ -151,10 +206,17 @@ const MIRRORS = {
   ok: 'https://ok.test/',
   limited: 'https://limited.test/',
   wrongsize: 'https://wrongsize.test/',
+  huge: 'https://huge.test/',
+  redirout: 'https://redirout.test/',
+  redirin: 'https://redirin.test/',
+  redirloop: 'https://redirloop.test/',
 }
 const routesOf = (names) => names.map((name) => MIRRORS[name])
 const exec = (signal = new AbortController().signal) => ({ signal })
 const hitsOn = (name) => hits.filter((hit) => hit.route === name).length
+/** 40 KB 那份桩内容的 SHA-256：单文件用例的 `expectedSha256`。 */
+const SHA_40K = sha256Hex(zipBytes(40 * KB))
+const ARCHIVE_URL = 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip'
 
 // ---------------------------------------------------------------------------
 // 安装根指到临时目录
@@ -166,6 +228,8 @@ const savedMirrorEnv = process.env.COCOS_FETCH_MIRROR
 process.env.DSH_DATA_ROOT = join(scratch, 'layout')
 resetInstallRootCache()
 const root = installRootPath()
+/** 真实用例（`--live`）写到真实安装根的落点；没跑就是 null，`finally` 据此清理。 */
+let liveFile = null
 
 try {
   // 1. 纯函数。
@@ -207,6 +271,28 @@ try {
     JSON.stringify(parsed),
   )
 
+  // 1b. 信任链的纯函数部分。
+  check(
+    '内网、环回、链路本地地址不能做镜像',
+    ['127.0.0.1', 'localhost', '10.0.0.5', '169.254.169.254', '[::1]', '192.168.1.2', '0.0.0.0'].every((host) => !isPublicMirrorHost(host)),
+    ['127.0.0.1', 'localhost', '10.0.0.5', '169.254.169.254', '[::1]', '192.168.1.2', '0.0.0.0'].filter((host) => isPublicMirrorHost(host)).join(','),
+  )
+  check('公网域名与公网地址可以做镜像', isPublicMirrorHost('gh-proxy.net') && isPublicMirrorHost('8.8.8.8'))
+  check(
+    '节点页里的内网地址被丢弃',
+    JSON.stringify(parseMirrorIndex(
+      '<span class="font-mono">https://127.0.0.1/</span>'
+      + '<span class="font-mono">https://gh-proxy.net/</span>'
+      + '<span class="font-mono">https://169.254.169.254/latest/meta-data/</span>',
+    )) === JSON.stringify(['https://gh-proxy.net/']),
+  )
+  check(
+    '可执行、归档、脚本类扩展名受保护',
+    ['a.zip', 'a.tar.gz', 'a.tgz', 'a.exe', 'a.dll', 'a.node', 'a.wasm', 'a.js', 'a.ts', 'a.ps1', '.d.ts'].every((name) => isProtectedDest(name)),
+    ['a.zip', 'a.tar.gz', 'a.tgz', 'a.exe', 'a.dll', 'a.node', 'a.wasm', 'a.js', 'a.ts', 'a.ps1', '.d.ts'].filter((name) => !isProtectedDest(name)).join(','),
+  )
+  check('数据与文本文件不受保护', ['a.json', 'a.txt', 'a.png', 'a.md', 'a.bin', 'noext'].every((name) => !isProtectedDest(name)))
+
   // 2. 直连不好 → 测镜像 → 最快的截断被拒 → 正常的镜像成功。
   {
     directMode = 'html'
@@ -214,15 +300,15 @@ try {
     const tool = createFetchTool({ fetch: stubFetch, mirrors: routesOf(['truncate', 'ok', 'limited']) })
     const dest = join(root, '.staging', 'cocos4.zip')
     const result = await tool.execute(
-      { url: 'https://codeload.github.com/cocos/cocos4/zip/refs/tags/4.0.0-beta.3', dest, expectedBytes: 40 * KB, timeoutMs: 8000 },
+      { url: 'https://codeload.github.com/cocos/cocos4/zip/refs/tags/4.0.0-beta.3', dest, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
       exec(),
     )
     check('单文件：最终成功', result.ok === true, result.message)
     check('单文件：走的是正常的那条镜像', result.mirror === 'ok.test', String(result.mirror))
     check(
-      '单文件：最快的镜像先被试、因中途断开被拒',
+      '单文件：最快的镜像先被试、超出期望大小即被拒',
       result.attempts.length === 2 && result.attempts[0].mirror === 'truncate.test'
-        && /terminated|fetch failed|socket/i.test(result.attempts[0].verdict),
+        && /size mismatch|terminated|fetch failed|socket/i.test(result.attempts[0].verdict),
       JSON.stringify(result.attempts),
     )
     check('单文件：字节与期望一致', existsSync(dest) && statSync(dest).size === 40 * KB && readFileSync(dest).equals(zipBytes(40 * KB)))
@@ -237,7 +323,7 @@ try {
     const dest = join(root, '.staging', 'slow-then-ok.zip')
     const started = Date.now()
     const result = await tool.execute(
-      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedBytes: 40 * KB, timeoutMs: 8000 },
+      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedSha256: SHA_40K, timeoutMs: 8000 },
       exec(),
     )
     check('太慢的线路先被试、因速度太低被放弃', result.attempts.length === 2 && result.attempts[0].mirror === 'slow.test' && (result.attempts[0].verdict ?? '').includes('too slow'), JSON.stringify(result.attempts))
@@ -252,13 +338,13 @@ try {
     const tool = createFetchTool({ fetch: stubFetch, mirrors: routesOf(['wrongsize']) })
     const dest = join(root, '.staging', 'wrong.zip')
     const mismatch = await tool.execute(
-      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedBytes: 999, timeoutMs: 8000 },
+      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedBytes: 999, expectedSha256: sha256Hex(zipBytes(1000)), timeoutMs: 8000 },
       exec(),
     )
     check('期望大小不一致时被拒', mismatch.ok === false && (mismatch.attempts[0]?.verdict ?? '').includes('size mismatch'), JSON.stringify(mismatch.attempts))
     check('被拒时目标文件不存在', !existsSync(dest) && !existsSync(`${dest}.part`))
     const right = await tool.execute(
-      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedBytes: 1000, timeoutMs: 8000 },
+      { url: 'https://github.com/cocos/cocos4/archive/refs/tags/x.zip', dest, expectedBytes: 1000, expectedSha256: sha256Hex(zipBytes(1000)), timeoutMs: 8000 },
       exec(),
     )
     check('负控：大小一致时同一校验通过', right.ok === true && right.mirror === 'wrongsize.test', right.message)
@@ -276,6 +362,112 @@ try {
 
     const missing = await tool.execute({ url: 'https://github.com/a/b/archive/refs/tags/x.zip', timeoutMs: 8000 }, exec())
     check('缺 dest 时被拒', missing.ok === false && missing.message.includes('Pass either'), missing.message)
+  }
+
+  // 3b. 信任链：哈希、上限、重定向。
+  {
+    directMode = 'html'
+    hits.length = 0
+    const tool = createFetchTool({ fetch: stubFetch, mirrors: routesOf(['ok']) })
+
+    // 归档没有哈希：只走直连，并且把原因说给模型听。
+    const noHash = await tool.execute(
+      { url: ARCHIVE_URL, dest: join(root, '.staging', 'nohash.zip'), expectedBytes: 40 * KB, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '归档没有 expectedSha256 时只试直连',
+      noHash.ok === false && noHash.attempts.length === 1 && noHash.attempts[0]?.mirror === 'direct',
+      JSON.stringify(noHash.attempts),
+    )
+    check('归档没有 expectedSha256 时说明原因', (noHash.message ?? '').includes('expectedSha256'), noHash.message)
+    check('归档没有 expectedSha256 时一个镜像请求都没发', hitsOn('ok.test') === 0, `mirror hits=${hitsOn('ok.test')}`)
+
+    // 哈希不符：这条线路被拒，什么都不落盘；哈希相符才成功。
+    const hashed = join(root, '.staging', 'hashed.zip')
+    const badHash = await tool.execute(
+      { url: ARCHIVE_URL, dest: hashed, expectedBytes: 40 * KB, expectedSha256: '0'.repeat(64), timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      'expectedSha256 不符时被拒',
+      badHash.ok === false && badHash.attempts.some((entry) => (entry.verdict ?? '').includes('sha256 mismatch')),
+      JSON.stringify(badHash.attempts),
+    )
+    check('哈希不符时目标文件不存在', !existsSync(hashed) && !existsSync(`${hashed}.part`))
+    const goodHash = await tool.execute(
+      { url: ARCHIVE_URL, dest: hashed, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check('expectedSha256 一致时经镜像成功', goodHash.ok === true && goodHash.mirror === 'ok.test', goodHash.message)
+    const malformed = await tool.execute(
+      { url: ARCHIVE_URL, dest: hashed, expectedSha256: 'abc', timeoutMs: 8000 },
+      exec(),
+    )
+    check('expectedSha256 不是 64 位十六进制时被拒', malformed.ok === false && (malformed.message ?? '').includes('expectedSha256'), malformed.message)
+
+    // 上限：写入途中超过期望大小即中止；没有期望大小时受硬上限约束。
+    const over = join(root, '.staging', 'over.zip')
+    const capped = await createFetchTool({ fetch: stubFetch, mirrors: routesOf(['huge']) }).execute(
+      { url: ARCHIVE_URL, dest: over, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '写入途中超过期望大小即中止',
+      capped.ok === false && (capped.attempts[0]?.verdict ?? '').includes('size mismatch'),
+      JSON.stringify(capped.attempts),
+    )
+    check('超限的线路没有留下文件', !existsSync(over) && !existsSync(`${over}.part`))
+    // 上限按"读到的整块"计，一块最多一百多 KB；300 KB 的响应必须在远小于全文处停下。
+    check('超限时读到的字节没有远超上限', (capped.attempts[0]?.bytes ?? Infinity) < 40 * KB + 256 * KB, String(capped.attempts[0]?.bytes))
+    const hardCapped = await createFetchTool({ fetch: stubFetch, mirrors: routesOf(['huge']), maxBytes: 50 * KB }).execute(
+      { url: ARCHIVE_URL, dest: over, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '没有 expectedBytes 时受硬上限约束',
+      hardCapped.ok === false && (hardCapped.attempts[0]?.verdict ?? '').includes('size cap'),
+      JSON.stringify(hardCapped.attempts),
+    )
+
+    // 重定向：逐跳复查。
+    hits.length = 0
+    const redirectedOut = await createFetchTool({ fetch: stubFetch, mirrors: routesOf(['redirout']) }).execute(
+      { url: ARCHIVE_URL, dest: over, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '指向非允许主机的重定向被拒',
+      redirectedOut.ok === false && /redirect/i.test(redirectedOut.attempts.at(-1)?.verdict ?? ''),
+      JSON.stringify(redirectedOut.attempts),
+    )
+    check(
+      '被拒的重定向目标没有被请求',
+      !hits.some((hit) => hit.target.includes('/secret')),
+      JSON.stringify(hits.filter((hit) => hit.target.includes('/secret'))),
+    )
+    const looped = await createFetchTool({ fetch: stubFetch, mirrors: routesOf(['redirloop']) }).execute(
+      { url: ARCHIVE_URL, dest: over, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '重定向循环在跳数上限处停下',
+      looped.ok === false && /redirect/i.test(looped.attempts.at(-1)?.verdict ?? ''),
+      JSON.stringify(looped.attempts),
+    )
+    hits.length = 0
+    const redirectedIn = await createFetchTool({ fetch: stubFetch, mirrors: routesOf(['redirin']) }).execute(
+      { url: ARCHIVE_URL, dest: over, expectedBytes: 40 * KB, expectedSha256: SHA_40K, timeoutMs: 8000 },
+      exec(),
+    )
+    check(
+      '指回 GitHub 的重定向被跟随',
+      redirectedIn.ok === false
+        && !/redirect/i.test(redirectedIn.attempts.at(-1)?.verdict ?? '')
+        && hits.some((hit) => hit.route === 'direct' && hit.target.startsWith('https://github.com/')),
+      JSON.stringify(redirectedIn.attempts),
+    )
+    directMode = 'html'
   }
 
   // 4. 只走直连的三种情况。
@@ -326,26 +518,42 @@ try {
 
   // 6. 子目录模式。
   {
-    directMode = 'html'
+    // 清单只能从直连拿；每个 blob 带上 git 的 SHA-1，下载后逐个校验。
+    directMode = 'listing'
+    const bodyA = FILE_BODIES.get('/emscripten/a.d.ts')
+    const bodyB = FILE_BODIES.get('/emscripten/sub/b.wasm')
+    const bodyBad = FILE_BODIES.get('/emscripten/bad.d.ts')
     treeListing = {
       sha: 'abc',
       truncated: false,
       tree: [
-        { type: 'blob', path: 'emscripten/a.d.ts', size: FILE_BODIES.get('/emscripten/a.d.ts').length },
+        { type: 'blob', path: 'emscripten/a.d.ts', size: bodyA.length, sha: gitBlobSha(bodyA) },
         { type: 'tree', path: 'emscripten/sub', size: 0 },
-        { type: 'blob', path: 'emscripten/sub/b.wasm', size: 2048 },
-        { type: 'blob', path: 'other/x.bin', size: 5 },
-        { type: 'blob', path: 'emscripten/../escape.bin', size: 3 },
-        { type: 'blob', path: 'emscripten/bad.d.ts', size: 999 },
+        { type: 'blob', path: 'emscripten/sub/b.wasm', size: 2048, sha: gitBlobSha(bodyB) },
+        { type: 'blob', path: 'other/x.bin', size: 5, sha: 'f'.repeat(40) },
+        { type: 'blob', path: 'emscripten/../escape.bin', size: 3, sha: 'e'.repeat(40) },
+        { type: 'blob', path: 'emscripten/bad.d.ts', size: 999, sha: gitBlobSha(bodyBad) },
+        // 大小对得上、哈希对不上：镜像完全可能给出同样大小的别的内容。
+        { type: 'blob', path: 'emscripten/tampered.d.ts', size: bodyA.length, sha: '0'.repeat(40) },
+        // 清单里缺 sha 的条目：没法校验，不下。
+        { type: 'blob', path: 'emscripten/nosha.d.ts', size: bodyA.length },
       ],
     }
+    hits.length = 0
     const tool = createFetchTool({ fetch: stubFetch, mirrors: routesOf(['ok']) })
     const destDir = join(root, 'engine-src', 'native', 'external')
     const first = await tool.execute(
       { tree: { repo: 'cocos/cocos-engine-external', ref: 'v4.0.0-10', prefix: '/emscripten/', destDir }, timeoutMs: 8000 },
       exec(),
     )
-    check('子目录：两个大小一致的文件成功、一个大小不对的失败', first.filesOk === 2 && first.filesFailed === 1 && first.ok === false, first.message)
+    check('子目录：两个大小一致的文件成功、三个不可信的失败', first.filesOk === 2 && first.filesFailed === 3 && first.ok === false, first.message)
+    check(
+      '子目录：大小相同但哈希不符的文件被拒且不落盘',
+      first.files?.some((file) => file.path.endsWith('tampered.d.ts') && file.ok === false && (file.verdict ?? '').includes('sha'))
+        && !existsSync(join(destDir, 'tampered.d.ts')),
+      JSON.stringify(first.files),
+    )
+    check('子目录：清单里缺 sha 的条目被拒', first.files?.some((file) => file.path.endsWith('nosha.d.ts') && file.ok === false))
     check(
       '子目录：文件落在 destDir 下对应的相对路径',
       existsSync(join(destDir, 'a.d.ts')) && readFileSync(join(destDir, 'a.d.ts')).equals(FILE_BODIES.get('/emscripten/a.d.ts'))
@@ -354,10 +562,21 @@ try {
     check('子目录：大小不对的文件没有落盘', !existsSync(join(destDir, 'bad.d.ts')) && !existsSync(join(destDir, 'bad.d.ts.part')))
     check('子目录：前缀之外的文件没有被下载', !existsSync(join(destDir, 'other')) && !hits.some((hit) => hit.target.includes('/other/')))
     check('子目录：.. 路径被过滤', !existsSync(join(destDir, '..', 'escape.bin')) && !existsSync(join(root, 'engine-src', 'native', 'escape.bin')))
-    check('子目录：清单走的是镜像', first.mirror === 'ok.test' && hits.some((hit) => hit.route === 'ok.test' && hit.target.includes('api.github.com/repos/cocos/cocos-engine-external/git/trees/v4.0.0-10')))
+    check(
+      '子目录：清单走直连，镜像碰不到 api.github.com',
+      first.mirror === 'direct'
+        && hits.some((hit) => hit.route === 'direct' && hit.target.includes('api.github.com/repos/cocos/cocos-engine-external/git/trees/v4.0.0-10'))
+        && !hits.some((hit) => hit.route === 'ok.test' && hit.target.includes('api.github.com')),
+      JSON.stringify(hits.filter((hit) => hit.target.includes('api.github.com')).map((hit) => hit.route)),
+    )
+    check('子目录：清单里缺 sha 的文件没有发出请求', !hits.some((hit) => hit.target.endsWith('/emscripten/nosha.d.ts')))
 
-    // 清单改对后再跑：已就位的两个文件不再下载，第三个补齐。
-    treeListing.tree[5].size = FILE_BODIES.get('/emscripten/bad.d.ts').length
+    // 清单改对后再跑：b.wasm 已就位且哈希相符，不再下载；a.d.ts 在磁盘上被改成同样大小的
+    // 别的内容，必须被识别出来重下；bad.d.ts 补齐。
+    treeListing.tree = treeListing.tree.slice(0, 3).concat([
+      { type: 'blob', path: 'emscripten/bad.d.ts', size: bodyBad.length, sha: gitBlobSha(bodyBad) },
+    ])
+    writeFileSync(join(destDir, 'a.d.ts'), Buffer.alloc(bodyA.length, 0x5a))
     hits.length = 0
     const second = await tool.execute(
       { tree: { repo: 'cocos/cocos-engine-external', ref: 'v4.0.0-10', prefix: 'emscripten', destDir }, timeoutMs: 8000 },
@@ -365,10 +584,15 @@ try {
     )
     check('子目录：重复调用补齐缺失的文件', second.ok === true && second.filesOk === 3 && second.filesFailed === 0, second.message)
     check(
-      '子目录：已就位的文件标记为 existing 且不再请求',
-      second.files?.filter((file) => file.mirror === 'existing').length === 2
-        && hits.filter((hit) => hit.target.endsWith('/emscripten/a.d.ts')).length === 0,
+      '子目录：已就位且哈希相符的文件标记为 existing 且不再请求',
+      second.files?.filter((file) => file.mirror === 'existing').length === 1
+        && !hits.some((hit) => hit.target.endsWith('/emscripten/sub/b.wasm')),
       JSON.stringify((second.files ?? []).map((file) => [file.path.split(/[\\/]/).pop(), file.mirror])),
+    )
+    check(
+      '子目录：磁盘上大小相同但内容不符的文件被重新下载',
+      readFileSync(join(destDir, 'a.d.ts')).equals(bodyA)
+        && second.files?.some((file) => file.path.endsWith('a.d.ts') && file.mirror === 'ok.test'),
     )
 
     const narrowed = await tool.execute(
@@ -394,11 +618,12 @@ try {
     delete process.env.DSH_DATA_ROOT
     resetInstallRootCache()
     const liveRoot = installRootPath()
+    liveFile = join(liveRoot, '.staging', 'verify-live-cocos4.zip')
     const started = Date.now()
     const live = await createFetchTool().execute(
       {
         url: 'https://codeload.github.com/cocos/cocos4/zip/refs/tags/4.0.0-beta.3',
-        dest: join(liveRoot, '.staging', 'verify-live-cocos4.zip'),
+        dest: liveFile,
         expectedBytes: 93786346,
         timeoutMs: 300000,
       },
@@ -406,11 +631,15 @@ try {
     )
     const seconds = ((Date.now() - started) / 1000).toFixed(1)
     check(`真实网络：94 MB 归档下载并校验通过（${seconds}s）`, live.ok === true, live.message)
-    rmSync(join(liveRoot, '.staging', 'verify-live-cocos4.zip'), { force: true })
   } else {
     console.log('SKIP  真实网络用例（加 --live 才跑）')
   }
 } finally {
+  // 真实用例的落点在真实安装根下，成败都要清掉，失败留下的 .part 也一并删。
+  if (liveFile !== null) {
+    rmSync(liveFile, { force: true })
+    rmSync(`${liveFile}.part`, { force: true })
+  }
   await new Promise((resolve) => server.close(resolve))
   if (savedDataRoot === undefined) delete process.env.DSH_DATA_ROOT
   else process.env.DSH_DATA_ROOT = savedDataRoot

@@ -38,7 +38,7 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 
-import { asRecord } from '../env/fs-util.js'
+import { asRecord, pruneBackups } from '../env/fs-util.js'
 import { WB_CODES } from './types.js'
 import { WorkbenchHttpError } from './routes.js'
 
@@ -394,6 +394,8 @@ export function writeDesignResolution(
     )
   }
 
+  // 保存与回读都成功之后才清理旧备份：上面两条失败路径都还要靠刚做的那一份回滚。
+  pruneBackups(file)
   return { file, designResolution: next, backupPath }
 }
 

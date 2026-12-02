@@ -15,6 +15,7 @@
 
 import { copyFileSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { effectiveProfileRow, parsePatchRows, unquote } from './fixes.js'
+import { pruneBackups } from './fs-util.js'
 import { profilePatchPath } from './profile.js'
 
 /** The two path values the plugin reads out of its own patch row. */
@@ -101,34 +102,104 @@ function findRowBlock(lines: readonly string[], id: string, name: string | null)
 }
 
 /** Index and indentation of the row's `config:` line, when it has one. */
-function findConfigLine(
-  lines: readonly string[],
-  block: RowBlock,
-): { index: number; indent: number } | null {
+interface ConfigLine {
+  /** Index of the `config:` line. */
+  index: number
+  /** Indentation of `config:` itself. */
+  indent: number
+  /**
+   * Indentation of its *direct children*. Only lines at exactly this depth belong to
+   * `config:`: a deeper `cliPath:` is somebody else's key, and a shallower one is a
+   * key of the row.
+   */
+  childIndent: number
+}
+
+function findConfigLine(lines: readonly string[], block: RowBlock): ConfigLine | null {
   for (let index = block.start + 1; index < block.end; index += 1) {
     const match = /^(\s*)config:\s*$/.exec(lines[index] ?? '')
-    if (match !== null) return { index, indent: (match[1] ?? '').length }
+    if (match === null) continue
+    const indent = (match[1] ?? '').length
+    let childIndent = indent + 2
+    for (let scan = index + 1; scan < block.end; scan += 1) {
+      const text = (lines[scan] ?? '').trim()
+      const depth = leadingWhitespace(lines[scan] ?? '')
+      if (text === '' || text.startsWith('#')) continue
+      if (depth <= indent) break
+      childIndent = depth
+      break
+    }
+    return { index, indent, childIndent }
   }
   return null
 }
 
-/** Read one scalar of the row's `config:` block. */
-function readScalar(
+/** How much whitespace a line starts with. */
+function leadingWhitespace(line: string): number {
+  return line.length - line.trimStart().length
+}
+
+/**
+ * The direct children of `config:`, in order. Blank lines and comments are not
+ * children; the first real line back at `config:`'s own depth or shallower ends the block.
+ */
+function* configChildren(
   lines: readonly string[],
   block: RowBlock,
-  config: { index: number; indent: number } | null,
-  key: string,
-): string | null {
-  if (config === null) return null
+  config: ConfigLine,
+): Generator<{ index: number; indent: number; key: string; raw: string }> {
   for (let index = config.index + 1; index < block.end; index += 1) {
-    const match = SCALAR.exec(lines[index] ?? '')
-    if (match === null) continue
-    if ((match[1] ?? '').length <= config.indent) continue
-    if ((match[2] ?? '') !== key) continue
-    const value = unquote(match[3] ?? '')
+    const line = lines[index] ?? ''
+    const text = line.trim()
+    if (text === '' || text.startsWith('#')) continue
+    if (leadingWhitespace(line) <= config.indent) return
+    const match = SCALAR.exec(line)
+    if (match === null || leadingWhitespace(line) !== config.childIndent) continue
+    yield { index, indent: config.childIndent, key: match[2] ?? '', raw: match[3] ?? '' }
+  }
+}
+
+/**
+ * Write a path as a YAML scalar.
+ *
+ * 路径里有 YAML 的特殊字符（`#`、引号、`: `，或以 `[` `&` 这类指示符开头）时原样写出去，
+ * loader 读到的就是另一个值——而本模块自己的宽松读取器读回来还是原样，于是回读校验
+ * 也发现不了。所以这种值一律写成单引号标量（里面只有一条规则：单引号写两遍）。普通
+ * 路径保持原样，不给用户的文件平白加引号。
+ */
+function formatScalar(value: string): string {
+  const plainSafe = /^[A-Za-z0-9_./\\-]/.test(value) && !/['"#]|: |\s$/.test(value)
+  return plainSafe ? value : `'${value.replaceAll("'", "''")}'`
+}
+
+/** Read one scalar of the row's `config:` block. */
+function readScalar(lines: readonly string[], block: RowBlock, config: ConfigLine, key: string): string | null {
+  for (const child of configChildren(lines, block, config)) {
+    if (child.key !== key) continue
+    const value = unquote(child.raw)
     return value === '' ? null : value
   }
   return null
+}
+
+/**
+ * Read this plugin's patch row out of the file's text.
+ *
+ * Split from {@link readPatchRowPaths} so a writer can read the text it is *about*
+ * to write, and refuse an edit that does not read back before a byte lands on disk.
+ */
+function rowPathsFrom(text: string, path: string | null): PatchRowPaths {
+  const row = effectiveProfileRow()
+  const lines = text.split(/\r?\n/)
+  const block = findRowBlock(lines, row.id, row.name)
+  if (block === null) return { exists: false, cliPath: null, enginePath: null, path }
+  const config = findConfigLine(lines, block)
+  return {
+    exists: true,
+    cliPath: config === null ? null : readScalar(lines, block, config, 'cliPath'),
+    enginePath: config === null ? null : readScalar(lines, block, config, 'enginePath'),
+    path,
+  }
 }
 
 /**
@@ -146,17 +217,7 @@ export function readPatchRowPaths(): PatchRowPaths {
   } catch {
     return { exists: false, cliPath: null, enginePath: null, path }
   }
-  const row = effectiveProfileRow()
-  const lines = text.split(/\r?\n/)
-  const block = findRowBlock(lines, row.id, row.name)
-  if (block === null) return { exists: false, cliPath: null, enginePath: null, path }
-  const config = findConfigLine(lines, block)
-  return {
-    exists: true,
-    cliPath: readScalar(lines, block, config, 'cliPath'),
-    enginePath: readScalar(lines, block, config, 'enginePath'),
-    path,
-  }
+  return rowPathsFrom(text, path)
 }
 
 /** A timestamped backup name that does not collide with an earlier save. */
@@ -177,42 +238,37 @@ function freeBackupPath(file: string, now = new Date()): string {
   return candidate
 }
 
-/** Replace one scalar line, drop it, or insert it after the last config child. */
+/** Replace one scalar line, drop it, or insert it after the last child of `config:`. */
 function applyScalar(
   lines: string[],
   block: RowBlock,
-  config: { index: number; indent: number },
+  config: ConfigLine,
   key: string,
   value: string | null,
 ): void {
-  for (let index = config.index + 1; index < block.end; index += 1) {
-    const match = SCALAR.exec(lines[index] ?? '')
-    if (match === null) continue
-    if ((match[1] ?? '').length <= config.indent) continue
-    if ((match[2] ?? '') !== key) continue
+  for (const child of configChildren(lines, block, config)) {
+    if (child.key !== key) continue
     if (value === null) {
-      lines.splice(index, 1)
+      lines.splice(child.index, 1)
       block.end -= 1
     } else {
-      lines[index] = `${match[1] ?? ''}${key}: ${value}`
+      lines[child.index] = `${' '.repeat(child.indent)}${key}: ${formatScalar(value)}`
     }
     return
   }
   if (value === null) return
-  // No such line yet: append it after the last non-empty child of `config:`, so
-  // the key lands inside the block the loader reads instead of after a comment.
+  // No such line yet: append it after the last line that belongs to `config:`'s
+  // children — the whole subtree, not just the last `key: value` line, or a new
+  // sibling would land between a nested key and its own children.
   let insertAt = config.index + 1
-  let indent = config.indent + 2
   for (let index = config.index + 1; index < block.end; index += 1) {
     const line = lines[index] ?? ''
-    if (line.trim() === '') continue
-    const match = SCALAR.exec(line)
-    if (match !== null && (match[1] ?? '').length > config.indent) {
-      insertAt = index + 1
-      indent = (match[1] ?? '').length
-    }
+    const text = line.trim()
+    if (text === '' || text.startsWith('#')) continue
+    if (leadingWhitespace(line) <= config.indent) break
+    insertAt = index + 1
   }
-  lines.splice(insertAt, 0, `${' '.repeat(indent)}${key}: ${value}`)
+  lines.splice(insertAt, 0, `${' '.repeat(config.childIndent)}${key}: ${formatScalar(value)}`)
   block.end += 1
 }
 
@@ -221,10 +277,13 @@ function applyScalar(
  *
  * `undefined` leaves a value alone, `null` removes the line, a string sets it.
  * The edit is textual and local: only the two scalar lines (and the `config:`
- * block they belong to) change. The write is atomic — a timestamped backup, a
- * temp file, a rename — and the row is read back afterwards; a mismatch restores
- * the backup and reports `written: false` rather than leaving a half-edited
- * patch behind.
+ * block they belong to) change. A value with YAML syntax in it is written as a
+ * single-quoted scalar (see {@link formatScalar}). The edited text is read back
+ * *before* anything is written, so an edit that would not read back is refused
+ * without touching the file. The write is atomic — a timestamped backup, a
+ * temp file, a rename — and the row is read back again afterwards; a mismatch
+ * restores the backup and reports `written: false` rather than leaving a
+ * half-edited patch behind.
  */
 export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
   const path = profilePatchPath()
@@ -282,6 +341,22 @@ export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
     return { written: true, path, backupPath: null, row: before }
   }
 
+  // 写之前先把「将要写出的文本」读一遍。读不回想要的两条路径，说明这次编辑会产出一行连
+  // 自己都读不对的内容：一个字节都不落盘，比写完再恢复少了一个「写到一半进程没了」的窗口。
+  const planned = rowPathsFrom(next, path)
+  const wantCli = update.cliPath === undefined ? before.cliPath : update.cliPath
+  const wantEngine = update.enginePath === undefined ? before.enginePath : update.enginePath
+  if (planned.cliPath !== wantCli || planned.enginePath !== wantEngine) {
+    return {
+      written: false,
+      path,
+      backupPath: null,
+      reason: `${path}: the edit would read back as cliPath=${planned.cliPath ?? '(unset)'} and `
+        + `enginePath=${planned.enginePath ?? '(unset)'} instead of the requested values, so nothing was written`,
+      row: before,
+    }
+  }
+
   let backupPath: string | null = null
   try {
     backupPath = freeBackupPath(path)
@@ -309,8 +384,6 @@ export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
   }
 
   const after = readPatchRowPaths()
-  const wantCli = update.cliPath === undefined ? before.cliPath : update.cliPath
-  const wantEngine = update.enginePath === undefined ? before.enginePath : update.enginePath
   if (after.cliPath !== wantCli || after.enginePath !== wantEngine) {
     if (backupPath !== null) {
       try {
@@ -327,6 +400,8 @@ export function writePatchRowPaths(update: PatchRowUpdate): PatchRowWrite {
       row: readPatchRowPaths(),
     }
   }
+  // 写入与回读都成功之后才清理旧备份：上面两条失败路径都还要靠刚做的那一份恢复。
+  pruneBackups(path)
   return { written: true, path, backupPath, row: after }
 }
 

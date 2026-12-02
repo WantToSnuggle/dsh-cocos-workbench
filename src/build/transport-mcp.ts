@@ -9,7 +9,7 @@
  */
 
 import { hasMcpService, getMcpService } from '../mcp.js'
-import { DaemonStartError, McpTransportError } from '../daemon/errors.js'
+import { DaemonStartError, McpTimeoutError, McpTransportError } from '../daemon/errors.js'
 import type { McpToolOutcome } from '../daemon/types.js'
 import { verdictFromMcp, type BuildVerdict } from './outcome.js'
 
@@ -86,6 +86,14 @@ export async function runMcpBuild(input: McpBuildInput): Promise<McpBuildOutcome
       ...(input.signal ? { signal: input.signal } : {}),
     })
   } catch (error) {
+    // 超时不等于没路：daemon 多半还在跑这次构建，再起一个 CLI 构建会和它抢同一个项目。
+    // 所以按「构建超时」定案，不回退。
+    if (error instanceof McpTimeoutError) {
+      return {
+        available: true,
+        verdict: { ok: false, code: 'build.timeout', reason: error.message },
+      }
+    }
     // A transport failure means the daemon died or never came up, and a start
     // failure means the toolchain could not boot the server; both are exactly
     // the case the cold CLI path exists for.

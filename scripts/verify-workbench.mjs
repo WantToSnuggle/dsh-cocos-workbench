@@ -12,7 +12,7 @@
  * - **The gates run in the right order.** A wrong method answers 405 and a
  *   foreign `Host` answers 403 — over real HTTP, so `req.socket.remoteAddress`
  *   and the header parsing are exercised as the host will exercise them.
- * - **A host without `webServer` still gets the fourteen tools.** This is the whole
+ * - **A host without `webServer` still gets the fifteen tools.** This is the whole
  *   reason the service is soft-injected; a hard dependency would silently take
  *   the tool chain down on the desktop profile.
  * - **`WORKBENCH_PLATFORMS` cannot drift from the build tool's list.** The two
@@ -36,7 +36,7 @@
  * | §  | criterion                                   | proven by                                   | how |
  * |----|---------------------------------------------|---------------------------------------------|-----|
  * | 1  | right-sidebar guide card opens the tab      | this script (static) + CDP 真机              | the published `lib/client.js` is read and its registrations are asserted: `sidebarRightTabs.register` (`TAB_ID`/`KIND`/`keepMounted: true`, with a `guide` entry), a `sidebar.right.pane.tab` body keyed `TAB_ID`. The conversation title-bar button must be ABSENT (entry lives only in the right sidebar). The legacy `sidebar.panellist` / `main` registrations must be absent. Negative controls remove each registration and require the assertions to flip red. |
- * | 2  | the tab opens: top bar, two tabs, status    | this script (static) + CDP 真机              | the bundle must carry both tab labels (`参数`, `资源`) plus the `.cw-topbar`, `.cw-tabs`, `.cw-tab` and `.cw-status` styles the panel is built from; the CDP scenario asserts the mounted DOM, the iframe and the wire payload. |
+ * | 2  | the tab opens: switch bar (project dropdown), 游戏 row, three tabs, status | this script (static) + CDP 真机              | the bundle must carry all three tab labels (`游戏`, `资源`, `参数`) in that order plus the `.cw-tools`, `.cw-proj`, `.cw-actions`, `.cw-tabs`, `.cw-tab` and `.cw-status` styles the panel is built from; the CDP scenario asserts the mounted DOM, the iframe and the wire payload. |
  * | 3  | `/state` engine version matches `cocos_doctor` | this script (integration block)            | `/state` is fetched over HTTP and `cocos_doctor` is executed on the same context; the two version strings must be equal, so the card cannot drift from the tool. |
  * | 4  | run button builds when the output is gone   | `verify-wb-run` + this script (integration)  | `/run` answers `phase: 'building'` in < 200 ms with a task id, `/build/status` is polled to `success`, and the second `/run` answers `ready` with a URL that serves `index.html`. |
  * | 5  | run button takes the fast path when fresh   | `verify-wb-run` + this script (integration)  | the second `/run` must answer `phase: 'ready'`, `rebuilt: false`, in < 2 s, and the URL must serve the built page. |
@@ -86,8 +86,8 @@ const pluginRoot = resolve(here, '..')
 const workspace = resolve(pluginRoot, '..')
 
 const PROJECT = join(workspace, 'test-projects', 'HelloCocos')
-const CLI_ROOT = join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = join(workspace, 'engine-src')
+const CLI_ROOT = process.env.COCOS_CLI_ROOT ?? join(workspace, 'cocos-cli-main')
+const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? join(workspace, 'engine-src')
 
 const checks = []
 function check(label, ok, detail) {
@@ -285,550 +285,604 @@ async function boot(withWebServer, beforePlugin) {
 const { ctx, fiber, webServerFiber } = await boot(true)
 const webServer = ctx.get('webServer')
 
-// --- registration -----------------------------------------------------------
+// 主流程在任何一步抛了，插件都要在 finally 里释放：否则 daemon、预览服务和构建任务会留到进程退出。
+let crashed = null
+try {
+  // --- registration -----------------------------------------------------------
 
-const paths = webServer.paths()
-check('the exact /state route is registered', paths.includes(`${ROUTE_PREFIX}/state`), `${ROUTE_PREFIX}/state`)
-check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)), paths.join(', '))
-// t38 closed a loop that has to stay closed: per-group `try/catch` turns a
-// duplicate-path collision from a crash into a *silent downgrade*, so something
-// has to fail loudly when a group stops registering. These are the paths each
-// group owns; if a future edit collides on one of them, this goes red instead of
-// the group quietly vanishing (which is exactly how `/assets` disappeared once).
-for (const [group, owned] of [
-  ['state', ['/state']],
-  ['run', ['/run', '/build', '/build/status', '/build/log', '/build/cancel', '/preview', '/preview/stop']],
-  ['settings', ['/settings']],
-  ['assets', ['/assets', '/assets/raw']],
-  ['tools', ['/tools', '/engine/stop']],
-]) {
-  const missing = owned.filter(path => !paths.includes(ROUTE_PREFIX + path))
-  check(`the ${group} route group registered every path it owns`, missing.length === 0,
-    missing.length === 0 ? `${owned.length} paths` : `missing ${missing.join(', ')}`)
-}
+  const paths = webServer.paths()
+  check('the exact /state route is registered', paths.includes(`${ROUTE_PREFIX}/state`), `${ROUTE_PREFIX}/state`)
+  check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)), paths.join(', '))
+  // t38 closed a loop that has to stay closed: per-group `try/catch` turns a
+  // duplicate-path collision from a crash into a *silent downgrade*, so something
+  // has to fail loudly when a group stops registering. These are the paths each
+  // group owns; if a future edit collides on one of them, this goes red instead of
+  // the group quietly vanishing (which is exactly how `/assets` disappeared once).
+  for (const [group, owned] of [
+    ['state', ['/state']],
+    ['run', ['/run', '/build', '/build/status', '/build/log', '/build/cancel', '/preview', '/preview/stop']],
+    ['settings', ['/settings']],
+    ['assets', ['/assets', '/assets/raw']],
+    ['tools', ['/tools', '/engine/stop']],
+  ]) {
+    const missing = owned.filter(path => !paths.includes(ROUTE_PREFIX + path))
+    check(`the ${group} route group registered every path it owns`, missing.length === 0,
+      missing.length === 0 ? `${owned.length} paths` : `missing ${missing.join(', ')}`)
+  }
 
-// --- GET /state -------------------------------------------------------------
+  // --- GET /state -------------------------------------------------------------
 
-const state = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-console.log(`\nGET ${ROUTE_PREFIX}/state -> ${state.status}\n${JSON.stringify(state.body, null, 2)}\n`)
+  const state = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  console.log(`\nGET ${ROUTE_PREFIX}/state -> ${state.status}\n${JSON.stringify(state.body, null, 2)}\n`)
 
-check('GET /state answers 200', state.status === 200, String(state.status))
-check('GET /state uses the ok envelope', state.body?.ok === true, JSON.stringify(state.body)?.slice(0, 120))
-check('the envelope carries no code on success', state.body?.code === undefined)
-check('content-type is JSON', String(state.headers['content-type']).includes('application/json'),
-  String(state.headers['content-type']))
-check('the response is uncacheable', state.headers['cache-control'] === 'no-store',
-  String(state.headers['cache-control']))
+  check('GET /state answers 200', state.status === 200, String(state.status))
+  check('GET /state uses the ok envelope', state.body?.ok === true, JSON.stringify(state.body)?.slice(0, 120))
+  check('the envelope carries no code on success', state.body?.code === undefined)
+  check('content-type is JSON', String(state.headers['content-type']).includes('application/json'),
+    String(state.headers['content-type']))
+  check('the response is uncacheable', state.headers['cache-control'] === 'no-store',
+    String(state.headers['cache-control']))
 
-const data = state.body?.data ?? {}
-check('data.project is the selected project', data.project === PROJECT, String(data.project))
-check('data.projectName comes from package.json', data.projectName === 'HelloCocos', String(data.projectName))
-check('data.platform defaults to web-mobile', data.platform === 'web-mobile', String(data.platform))
-check('data.debug defaults to false', data.debug === false, String(data.debug))
-check('data.platforms is the ten-platform list', Array.isArray(data.platforms) && data.platforms.length === 10,
-  `${data.platforms?.length} platforms`)
-check('data.engine.version is a real probe result', typeof data.engine?.version === 'string',
-  String(data.engine?.version))
-check('data.engine.path is the configured engine', data.engine?.path === ENGINE_ROOT, String(data.engine?.path))
-check('data.cli.version is a real probe result', typeof data.cli?.version === 'string', String(data.cli?.version))
-check('data.cli.path is the configured CLI', data.cli?.path === CLI_ROOT, String(data.cli?.path))
-check('data.lastBuild is null before any build', data.lastBuild === null, String(data.lastBuild))
-check('data.preview is null before any preview', data.preview === null, String(data.preview))
-// The fixture project does have `build/web-mobile`, so this asserts the shape
-// of a real report rather than a null: the point is that the route stats the
-// existing tree instead of inventing a number.
-check('data.buildOutput reports the existing build tree',
-  data.buildOutput !== null
-    && data.buildOutput.dir === join(PROJECT, 'build', 'web-mobile')
-    && typeof data.buildOutput.sizeBytes === 'number'
-    && data.buildOutput.sizeBytes > 0,
-  JSON.stringify(data.buildOutput)?.slice(0, 120))
+  const data = state.body?.data ?? {}
+  check('data.project is the selected project', data.project === PROJECT, String(data.project))
+  check('data.projectName comes from package.json', data.projectName === 'HelloCocos', String(data.projectName))
+  check('data.platform defaults to web-mobile', data.platform === 'web-mobile', String(data.platform))
+  check('data.debug defaults to false', data.debug === false, String(data.debug))
+  check('data.platforms is the ten-platform list', Array.isArray(data.platforms) && data.platforms.length === 10,
+    `${data.platforms?.length} platforms`)
+  check('data.engine.version is a real probe result', typeof data.engine?.version === 'string',
+    String(data.engine?.version))
+  check('data.engine.path is the configured engine', data.engine?.path === ENGINE_ROOT, String(data.engine?.path))
+  check('data.cli.version is a real probe result', typeof data.cli?.version === 'string', String(data.cli?.version))
+  check('data.cli.path is the configured CLI', data.cli?.path === CLI_ROOT, String(data.cli?.path))
+  check('data.lastBuild is null before any build', data.lastBuild === null, String(data.lastBuild))
+  check('data.preview is null before any preview', data.preview === null, String(data.preview))
+  // The fixture project does have `build/web-mobile`, so this asserts the shape
+  // of a real report rather than a null: the point is that the route stats the
+  // existing tree instead of inventing a number.
+  check('data.buildOutput reports the existing build tree',
+    data.buildOutput !== null
+      && data.buildOutput.dir === join(PROJECT, 'build', 'web-mobile')
+      && typeof data.buildOutput.sizeBytes === 'number'
+      && data.buildOutput.sizeBytes > 0,
+    JSON.stringify(data.buildOutput)?.slice(0, 120))
 
-// --- the method gate --------------------------------------------------------
+  // --- the method gate --------------------------------------------------------
 
-const wrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
-check('POST /state answers 405', wrongMethod.status === 405, String(wrongMethod.status))
-check('the 405 body uses the method-not-allowed code',
-  wrongMethod.body?.ok === false && wrongMethod.body?.code === WB_CODES.methodNotAllowed,
-  JSON.stringify(wrongMethod.body))
-check('the 405 body names the allowed method', String(wrongMethod.body?.hint).includes('GET'),
-  String(wrongMethod.body?.hint))
+  const wrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
+  check('POST /state answers 405', wrongMethod.status === 405, String(wrongMethod.status))
+  check('the 405 body uses the method-not-allowed code',
+    wrongMethod.body?.ok === false && wrongMethod.body?.code === WB_CODES.methodNotAllowed,
+    JSON.stringify(wrongMethod.body))
+  check('the 405 body names the allowed method', String(wrongMethod.body?.hint).includes('GET'),
+    String(wrongMethod.body?.hint))
 
-// --- the loopback gate ------------------------------------------------------
+  // --- the loopback gate ------------------------------------------------------
 
-const foreignHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
-  headers: { host: 'evil.example' },
-})
-check('a foreign Host header answers 403', foreignHost.status === 403, String(foreignHost.status))
-check('the 403 body uses the not-loopback code',
-  foreignHost.body?.ok === false && foreignHost.body?.code === WB_CODES.notLoopback,
-  JSON.stringify(foreignHost.body))
-check('the 403 body says loopback only', String(foreignHost.body?.message).includes('loopback'),
-  String(foreignHost.body?.message))
-
-const localhostHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
-  headers: { host: 'localhost' },
-})
-check('a localhost Host header is accepted', localhostHost.status === 200, String(localhostHost.status))
-
-// --- POST /build/cancel ------------------------------------------------------
-//
-// 面板的「取消」走这条路由。三条约定要立住：方法闸门照常；缺 taskId 是请求写错
-// （400）；不在跑的任务是 404，而不是假装成功——面板据此知道构建早就结束了。
-
-const cancelWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`)
-check('GET /build/cancel answers 405', cancelWrongMethod.status === 405, String(cancelWrongMethod.status))
-
-const cancelNoId = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, { method: 'POST', body: '{}' })
-check('POST /build/cancel without a taskId answers 400 body.invalid-json',
-  cancelNoId.status === 400 && cancelNoId.body?.ok === false && cancelNoId.body?.code === WB_CODES.bodyInvalid,
-  `${cancelNoId.status} ${JSON.stringify(cancelNoId.body)}`)
-
-const cancelUnknown = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, {
-  method: 'POST', body: JSON.stringify({ taskId: 'no-such-build' }),
-})
-check('POST /build/cancel for a task that is not running answers 404 assets.not-found',
-  cancelUnknown.status === 404 && cancelUnknown.body?.ok === false && cancelUnknown.body?.code === WB_CODES.assetsNotFound,
-  `${cancelUnknown.status} ${JSON.stringify(cancelUnknown.body)}`)
-
-// --- DSH 访问校验 ------------------------------------------------------------
-//
-// 每条路由动手之前先问宿主的 `connection` 服务：同一浏览器里开着的任意网页、或者
-// 扫到端口的脚本，没有 DSH 凭据就不能触发构建、改写设置。状态码是宿主给的，
-// 响应体为空——与宿主自带路由的应答一致，不向未授权的调用方透露任何路由信息。
-
-connectionRejection = 401
-const deniedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-check('宿主拒绝的请求在 /state 上得到宿主的状态码', deniedState.status === 401, String(deniedState.status))
-check('被拒绝的 /state 不带响应体', deniedState.text === '', JSON.stringify(deniedState.text))
-
-const deniedSettings = await request(webServer.port, `${ROUTE_PREFIX}/settings`)
-check('宿主拒绝的请求在 /settings 上得到宿主的状态码且不带响应体',
-  deniedSettings.status === 401 && deniedSettings.text === '',
-  `${deniedSettings.status} ${JSON.stringify(deniedSettings.text)}`)
-
-const deniedRaw = await request(webServer.port,
-  `${ROUTE_PREFIX}/assets/raw?path=${encodeURIComponent('assets/Main.scene.meta')}`)
-check('宿主拒绝的请求在 /assets/raw 上得到宿主的状态码且不带响应体',
-  deniedRaw.status === 401 && deniedRaw.text === '',
-  `${deniedRaw.status} ${JSON.stringify(deniedRaw.text)}`)
-
-const deniedWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
-check('DSH 访问校验先于方法闸门执行',
-  deniedWrongMethod.status === 401 && deniedWrongMethod.text === '',
-  `${deniedWrongMethod.status} ${JSON.stringify(deniedWrongMethod.text)}`)
-
-connectionRejection = 403
-const forbiddenState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-check('宿主的 403 原样透传',
-  forbiddenState.status === 403 && forbiddenState.text === '',
-  `${forbiddenState.status} ${JSON.stringify(forbiddenState.text)}`)
-
-connectionRejection = undefined
-const readmittedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-check('宿主放行后请求恢复 200', readmittedState.status === 200, String(readmittedState.status))
-
-// --- unknown paths ----------------------------------------------------------
-
-const unknown = await request(webServer.port, `${ROUTE_PREFIX}/nope`)
-check('an unregistered path is not claimed by the workbench', unknown.status === 404, String(unknown.status))
-
-// --- session state ----------------------------------------------------------
-
-setSessionState({ platform: 'web-desktop', debug: true })
-const moved = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-check('setSessionState changes what /state reports',
-  moved.body?.data?.platform === 'web-desktop' && moved.body?.data?.debug === true,
-  `${moved.body?.data?.platform} / ${moved.body?.data?.debug}`)
-setSessionState({ platform: 'web-mobile', debug: false })
-check('setSessionState round-trips back',
-  getSessionState().platform === 'web-mobile' && getSessionState().debug === false,
-  JSON.stringify(getSessionState()))
-setSessionState({ platform: '   ' })
-check('a blank platform is rejected rather than stored', getSessionState().platform === 'web-mobile',
-  getSessionState().platform)
-
-// --- the copy that must not drift ------------------------------------------
-
-const buildToolsSource = readFileSync(join(pluginRoot, 'src', 'tools', 'build-tools.ts'), 'utf8')
-const declared = /const KNOWN_PLATFORMS = \[([\s\S]*?)\] as const/.exec(buildToolsSource)?.[1] ?? ''
-const buildToolPlatforms = [...declared.matchAll(/'([^']+)'/g)].map(m => m[1])
-check('WORKBENCH_PLATFORMS matches build-tools.ts exactly',
-  buildToolPlatforms.length === WORKBENCH_PLATFORMS.length
-  && buildToolPlatforms.every((name, index) => name === WORKBENCH_PLATFORMS[index]),
-  `build-tools: ${buildToolPlatforms.join(',')}`)
-
-check('the soft-inject rule holds: webServer is not in the top-level inject',
-  Array.isArray(plugin.inject) && !plugin.inject.includes('webServer'),
-  JSON.stringify(plugin.inject))
-check('WB_CODES carries every documented code',
-  Object.keys(WB_CODES).length >= 11 && Object.values(WB_CODES).every(v => typeof v === 'string'),
-  `${Object.keys(WB_CODES).length} codes`)
-
-// --- the published client bundle, statically --------------------------------
-//
-// §10.1, §10.2 and §10.10 are about what the user sees, and a real browser over
-// CDP is the only thing that can prove the pixels. What can be proven without
-// one is that the bundle the host will actually load still contains the pieces
-// those pixels are made of: the right-sidebar tab-type registration, the keyed
-// tab body (with a guide card), their service dependencies, the two tab
-// labels, the top/status bar class names, the ABSENCE of any conversation
-// title-bar button, the absence of the legacy `sidebar.panellist` / `main`
-// registrations, and the absence of any gate read (the entry is unconditional;
-// `/cocos off` only masks the tools).
-//
-// This reads `lib/client.js` — the file `scripts/build-client.mjs` emits and the
-// profile loads — not `src/client.js`, so a build that silently drops the client
-// half shows up here.
-//
-// The assertions are factored into a predicate function so the negative
-// controls below can replay them against deliberately mutated copies: a check
-// that stays green after its registration is removed is not a check at all.
-
-const clientBundlePath = join(pluginRoot, 'lib', 'client.js')
-const clientBundle = existsSync(clientBundlePath) ? readFileSync(clientBundlePath, 'utf8') : ''
-
-check('the client bundle exists where the host loads it', clientBundle.length > 0,
-  `${clientBundle.length} chars at lib/client.js`)
-
-/**
- * The migrated entry has two registrations: a right-sidebar tab type (with a
- * guide card the host renders and wires to openTab itself) and a keyed tab
- * body. Each predicate is deliberately tight about the slot name and the
- * key/kind it carries, so a reader can see this is the right-sidebar tab and
- * not a leftover left row. The conversation title-bar button must be ABSENT.
- * `suite(bundle)` also runs the same predicates against synthetic bundles for
- * the negative controls: a check that stays green after its registration is
- * removed is not a check at all.
- */
-function newEntrySuite(bundle) {
-  const tabType = /ctx\.sidebarRightTabs\.register\(\{[\s\S]{0,300}?id:\s*TAB_ID[\s\S]{0,200}?kind:\s*KIND[\s\S]{0,200}?title:[\s\S]{0,120}?keepMounted:\s*true[\s\S]{0,200}?guide:\s*\[/
-    .test(bundle)
-  const tabBody = /ctx\.slots\.inject\(\s*'sidebar\.right\.pane\.tab'[\s\S]{0,300}?name:\s*'sidebar\.right\.pane\.tab'[\s\S]{0,200}?key:\s*TAB_ID[\s\S]{0,200}?inject:\s*\(sessionId\)/
-    .test(bundle)
-  // The entry lives ONLY in the right sidebar: no conversation title-bar button.
-  const noHeaderButton = !/ctx\.slots\.inject\(\s*'conversation\.session\.header\.utilities'/.test(bundle)
-  // The four services this entry has always needed, plus optional later ones
-  // (`uiWorkspace` is the project picker's). Written as a prefix match so adding
-  // a dependency does not read as removing one.
-  const injectDeps = /const inject = \['slots', 'locale', 'sidebarRight', 'sidebarRightTabs'(?:, '[A-Za-z]+')*\]/.test(bundle)
-  // The old entry must be gone at the registration layer, not masked by a
-  // `return null`: a null component would leave a blank clickable row.
-  const noLegacy = !/ctx\.slots\.inject\(\s*['"]sidebar\.panellist['"]/.test(bundle)
-    && !/ctx\.slots\.inject\(\s*['"]main['"]/.test(bundle)
-    && !/['"]commandUi['"]/.test(bundle)
-  return { tabType, tabBody, noHeaderButton, injectDeps, noLegacy }
-}
-
-const entry = newEntrySuite(clientBundle)
-check('§10.1 the right-sidebar tab type registers with id/kind and keepMounted',
-  entry.tabType, entry.tabType ? 'sidebarRightTabs.register(id=TAB_ID, kind=KIND, keepMounted=true)' : 'tab type registration not found')
-check('§10.1 the tab body registers on sidebar.right.pane.tab keyed TAB_ID',
-  entry.tabBody, entry.tabBody ? 'name: sidebar.right.pane.tab, key: TAB_ID' : 'tab body registration not found')
-check('§10.1 there is NO conversation title-bar button (entry lives only in right sidebar)',
-  entry.noHeaderButton, entry.noHeaderButton ? 'no conversation.session.header.utilities registration' : 'a title-bar button is still registered')
-check('§10.1 the tab type registers a guide card (host wires it to openTab)',
-  entry.tabType, entry.tabType ? 'guide: [...] present in sidebarRightTabs.register' : 'tab type / guide registration not found')
-check('§10.1 the client injects slots, locale, sidebarRight and sidebarRightTabs',
-  entry.injectDeps, entry.injectDeps ? 'all four base services present' : 'missing one of the required services')
-check('§10.1 no legacy main / sidebar.panellist / commandUi entry remains',
-  entry.noLegacy, entry.noLegacy ? 'no legacy registration' : 'a legacy registration is still present')
-
-check('§10.1 the tab and guide labels are the Cocos workbench copy',
-  clientBundle.includes("const TAB_TITLE = 'Cocos 工作台'")
-    && clientBundle.includes("const GUIDE_DESC ="),
-  `TAB_TITLE=${/const TAB_TITLE = '([^']+)'/.exec(clientBundle)?.[1] ?? 'missing'}, GUIDE_DESC present=${clientBundle.includes('const GUIDE_DESC =')}`)
-
-const tabLabels = ["'参数'", "'资源'"].filter(label => clientBundle.includes(label))
-check('§10.2 the panel renders both tab labels',
-  tabLabels.length === 2, `found ${tabLabels.join(', ') || 'none'}`)
-
-// Negative controls: remove each new registration from a copy of the real
-// bundle and require the matching predicate to flip false. This proves each
-// assertion above is actually bound to the registration it names.
-const removedTabType = clientBundle.replace(/ctx\.sidebarRightTabs\.register\(/, 'ctx.__removedTabType(')
-check('negative: removing sidebarRightTabs.register turns the tab-type assertion red',
-  newEntrySuite(removedTabType).tabType === false)
-const removedTabBody = clientBundle.replace(/ctx\.slots\.inject\(\s*'sidebar\.right\.pane\.tab'/, "ctx.slots.inject('__removed__'")
-check('negative: removing sidebar.right.pane.tab turns the tab-body assertion red',
-  newEntrySuite(removedTabBody).tabBody === false)
-const addedHeader = clientBundle.replace(/ctx\.effect\(\(\) => ctx\.sidebarRightTabs\.register\(/, "ctx.slots.inject('conversation.session.header.utilities', () => {})\n      ctx.effect(() => ctx.sidebarRightTabs.register(")
-check('negative: reintroducing a title-bar button turns the no-header-button assertion red',
-  newEntrySuite(addedHeader).noHeaderButton === false)
-const removedGuide = clientBundle.replace(/guide:\s*\[/, '__removedGuide(')
-check('negative: removing the guide card turns the tab-type assertion red',
-  newEntrySuite(removedGuide).tabType === false)
-const legacyInjected = clientBundle.replace(/const inject = \['slots', 'locale', 'sidebarRight', 'sidebarRightTabs'(?:, '[A-Za-z]+')*\]/, "const inject = ['slots']")
-check('negative: dropping the sidebar services turns the inject-deps assertion red',
-  newEntrySuite(legacyInjected).injectDeps === false)
-const legacyRestored = clientBundle.replace("'dsh-cocos-workbench: tab body')", "'dsh-cocos-workbench: tab body')\n      ctx.slots.inject('sidebar.panellist', () => {})")
-check('negative: reintroducing sidebar.panellist turns the no-legacy assertion red',
-  newEntrySuite(legacyRestored).noLegacy === false)
-
-const panelClasses = ['.cw-topbar', '.cw-tabs', '.cw-tab', '.cw-status']
-const missingClasses = panelClasses.filter(name => !clientBundle.includes(name))
-check('§10.2 the top bar, the tab strip and the status bar all have styles',
-  missingClasses.length === 0, missingClasses.length === 0 ? panelClasses.join(' ') : `missing ${missingClasses.join(' ')}`)
-
-// The entry is registered unconditionally in the right sidebar,
-// so `/cocos off` cannot make it disappear — the gate only masks the tools.
-// A gate read inside the client would be the bug this asserts against.
-const gateReferences = /isHidden|\bgating\b|\bgate\b|GOVERNED_TOOLS/.test(clientBundle)
-check('§10.10 the client bundle never consults the gate', !gateReferences,
-  gateReferences ? 'the bundle reads the gate state' : 'no gate reference in lib/client.js')
-
-// --- the status table is total ----------------------------------------------
-//
-// `statusFor` used to be a `switch` with `default: return 200`. `settings.no-file`
-// was added to `WB_CODES` and to `routes-settings.ts`'s own copy of the mapping
-// but not to the shared one, so the same code answered 409 from `/settings` and
-// 200 from any other route that reused the shared table. Nothing failed — the
-// route that produced it happened to use the local copy — which is why the gap
-// survived. These checks make the table's totality a test result instead of a
-// thing a reviewer has to notice.
-
-const table = statusTable()
-const codeValues = Object.values(WB_CODES)
-const unmapped = codeValues.filter(code => typeof table[code] !== 'number')
-check('every WB_CODES member has an explicit status in the shared table',
-  unmapped.length === 0,
-  unmapped.length === 0 ? `${codeValues.length} of ${codeValues.length} mapped` : `unmapped: ${unmapped.join(', ')}`)
-
-// A mapped code must not answer the default. `settings.no-file` is the
-// regression this whole task exists for, so it is named here rather than left to
-// the loop above: if someone "fixes" a missing entry by making the table fall
-// through to 200 again, the loop would still pass and this check would not.
-const noFileStatus = table[WB_CODES.settingsNoFile]
-check('settings.no-file answers 409 from the shared table, not the 200 default',
-  noFileStatus === 409, `status ${noFileStatus}`)
-
-const noProjectStatus = table[WB_CODES.noProject]
-check('no-project still answers 409 from the shared table',
-  noProjectStatus === 409, `status ${noProjectStatus}`)
-
-// The domain codes are the ones a reader is most likely to "helpfully" turn into
-// a 4xx. They answer 200 because the request succeeded; assert that on purpose so
-// the decision is recorded rather than implied.
-const domainStatuses = [WB_CODES.runBuildFailed, WB_CODES.runBuildTimeout].map(code => table[code])
-check('run.build-failed and run.build-timeout answer 200 by design',
-  domainStatuses.every(status => status === 200), `statuses ${domainStatuses.join(', ')}`)
-
-// A code outside the workbench vocabulary (a route module's own string) must
-// still answer something — the 200 default exists for those, and this proves the
-// default is reachable only from outside the table.
-check('a code outside WB_CODES keeps the 200 default',
-  table['run.no-project'] === undefined, `table lookup ${String(table['run.no-project'])}`)
-
-// --- cross-module integration ------------------------------------------------
-//
-// Everything above proves one route at a time. This block proves the four
-// groups still agree with each other inside ONE context, which is what the panel
-// actually does: /state must report the version cocos_doctor measured, /settings
-// must write a file that /run then builds and /preview then serves, /assets must
-// list the tree the page renders, and one dispose must take all of it down. It
-// also exercises the two-phase /run contract (design §10.4 and §10.5) against
-// the real builder instead of a stub.
-
-/** POST a JSON body and report how long the call itself took. */
-async function timedPost(path, body) {
-  const startedAt = Date.now()
-  const response = await request(webServer.port, path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+  const foreignHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
+    headers: { host: 'evil.example' },
   })
-  return { ...response, elapsedMs: Date.now() - startedAt }
-}
+  check('a foreign Host header answers 403', foreignHost.status === 403, String(foreignHost.status))
+  check('the 403 body uses the not-loopback code',
+    foreignHost.body?.ok === false && foreignHost.body?.code === WB_CODES.notLoopback,
+    JSON.stringify(foreignHost.body))
+  check('the 403 body says loopback only', String(foreignHost.body?.message).includes('loopback'),
+    String(foreignHost.body?.message))
 
-const settingsFile = join(PROJECT, 'settings', 'v2', 'packages', 'project.json')
-const settingsBytesBefore = readFileSync(settingsFile)
+  const localhostHost = await request(webServer.port, `${ROUTE_PREFIX}/state`, {
+    headers: { host: 'localhost' },
+  })
+  check('a localhost Host header is accepted', localhostHost.status === 200, String(localhostHost.status))
 
-/** Backup files this block made the plugin write, removed again on the way out. */
-const backupsMade = []
+  // --- POST /build/cancel ------------------------------------------------------
+  //
+  // 面板的「取消」走这条路由。三条约定要立住：方法闸门照常；缺 taskId 是请求写错
+  // （400）；不在跑的任务是 404，而不是假装成功——面板据此知道构建早就结束了。
 
-/**
- * Put the fixture back exactly as it was, even when a check throws.
- *
- * The saved file is restored byte for byte, and every `<file>.bak-<stamp>` the
- * plugin wrote for us is deleted: a verification run must not leave the shared
- * `HelloCocos` fixture with extra files in `settings/v2/packages/`.
- */
-function restoreSettings() {
-  const current = readFileSync(settingsFile)
-  if (!current.equals(settingsBytesBefore)) writeFileSync(settingsFile, settingsBytesBefore)
-  for (const backup of backupsMade.splice(0)) {
-    try {
-      if (existsSync(backup)) rmSync(backup, { force: true })
-    } catch {
-      // A backup we cannot delete is noise in the fixture, not a test failure.
+  const cancelWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`)
+  check('GET /build/cancel answers 405', cancelWrongMethod.status === 405, String(cancelWrongMethod.status))
+
+  const cancelNoId = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, { method: 'POST', body: '{}' })
+  check('POST /build/cancel without a taskId answers 400 body.invalid-json',
+    cancelNoId.status === 400 && cancelNoId.body?.ok === false && cancelNoId.body?.code === WB_CODES.bodyInvalid,
+    `${cancelNoId.status} ${JSON.stringify(cancelNoId.body)}`)
+
+  const cancelUnknown = await request(webServer.port, `${ROUTE_PREFIX}/build/cancel`, {
+    method: 'POST', body: JSON.stringify({ taskId: 'no-such-build' }),
+  })
+  check('POST /build/cancel for a task that is not running answers 404 assets.not-found',
+    cancelUnknown.status === 404 && cancelUnknown.body?.ok === false && cancelUnknown.body?.code === WB_CODES.assetsNotFound,
+    `${cancelUnknown.status} ${JSON.stringify(cancelUnknown.body)}`)
+
+  // --- DSH 访问校验 ------------------------------------------------------------
+  //
+  // 每条路由动手之前先问宿主的 `connection` 服务：同一浏览器里开着的任意网页、或者
+  // 扫到端口的脚本，没有 DSH 凭据就不能触发构建、改写设置。状态码是宿主给的，
+  // 响应体为空——与宿主自带路由的应答一致，不向未授权的调用方透露任何路由信息。
+
+  connectionRejection = 401
+  const deniedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('宿主拒绝的请求在 /state 上得到宿主的状态码', deniedState.status === 401, String(deniedState.status))
+  check('被拒绝的 /state 不带响应体', deniedState.text === '', JSON.stringify(deniedState.text))
+
+  const deniedSettings = await request(webServer.port, `${ROUTE_PREFIX}/settings`)
+  check('宿主拒绝的请求在 /settings 上得到宿主的状态码且不带响应体',
+    deniedSettings.status === 401 && deniedSettings.text === '',
+    `${deniedSettings.status} ${JSON.stringify(deniedSettings.text)}`)
+
+  const deniedRaw = await request(webServer.port,
+    `${ROUTE_PREFIX}/assets/raw?path=${encodeURIComponent('assets/Main.scene.meta')}`)
+  check('宿主拒绝的请求在 /assets/raw 上得到宿主的状态码且不带响应体',
+    deniedRaw.status === 401 && deniedRaw.text === '',
+    `${deniedRaw.status} ${JSON.stringify(deniedRaw.text)}`)
+
+  const deniedWrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
+  check('DSH 访问校验先于方法闸门执行',
+    deniedWrongMethod.status === 401 && deniedWrongMethod.text === '',
+    `${deniedWrongMethod.status} ${JSON.stringify(deniedWrongMethod.text)}`)
+
+  connectionRejection = 403
+  const forbiddenState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('宿主的 403 原样透传',
+    forbiddenState.status === 403 && forbiddenState.text === '',
+    `${forbiddenState.status} ${JSON.stringify(forbiddenState.text)}`)
+
+  connectionRejection = undefined
+  const readmittedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('宿主放行后请求恢复 200', readmittedState.status === 200, String(readmittedState.status))
+
+  // --- unknown paths ----------------------------------------------------------
+
+  const unknown = await request(webServer.port, `${ROUTE_PREFIX}/nope`)
+  check('an unregistered path is not claimed by the workbench', unknown.status === 404, String(unknown.status))
+
+  // --- session state ----------------------------------------------------------
+
+  setSessionState({ platform: 'web-desktop', debug: true })
+  const moved = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('setSessionState changes what /state reports',
+    moved.body?.data?.platform === 'web-desktop' && moved.body?.data?.debug === true,
+    `${moved.body?.data?.platform} / ${moved.body?.data?.debug}`)
+  setSessionState({ platform: 'web-mobile', debug: false })
+  check('setSessionState round-trips back',
+    getSessionState().platform === 'web-mobile' && getSessionState().debug === false,
+    JSON.stringify(getSessionState()))
+  setSessionState({ platform: '   ' })
+  check('a blank platform is rejected rather than stored', getSessionState().platform === 'web-mobile',
+    getSessionState().platform)
+
+  // --- the copy that must not drift ------------------------------------------
+
+  const buildToolsSource = readFileSync(join(pluginRoot, 'src', 'tools', 'build-tools.ts'), 'utf8')
+  const declared = /const KNOWN_PLATFORMS = \[([\s\S]*?)\] as const/.exec(buildToolsSource)?.[1] ?? ''
+  const buildToolPlatforms = [...declared.matchAll(/'([^']+)'/g)].map(m => m[1])
+  check('WORKBENCH_PLATFORMS matches build-tools.ts exactly',
+    buildToolPlatforms.length === WORKBENCH_PLATFORMS.length
+    && buildToolPlatforms.every((name, index) => name === WORKBENCH_PLATFORMS[index]),
+    `build-tools: ${buildToolPlatforms.join(',')}`)
+
+  check('the soft-inject rule holds: webServer is not in the top-level inject',
+    Array.isArray(plugin.inject) && !plugin.inject.includes('webServer'),
+    JSON.stringify(plugin.inject))
+  check('WB_CODES carries every documented code',
+    Object.keys(WB_CODES).length >= 11 && Object.values(WB_CODES).every(v => typeof v === 'string'),
+    `${Object.keys(WB_CODES).length} codes`)
+
+  // --- the published client bundle, statically --------------------------------
+  //
+  // §10.1, §10.2 and §10.10 are about what the user sees, and a real browser over
+  // CDP is the only thing that can prove the pixels. What can be proven without
+  // one is that the bundle the host will actually load still contains the pieces
+  // those pixels are made of: the right-sidebar tab-type registration, the keyed
+  // tab body (with a guide card), their service dependencies, the three tab
+  // labels (游戏, 资源, 参数), the switch-bar / 游戏-row / tab-strip / status-bar
+  // class names, the ABSENCE of any conversation
+  // title-bar button, the absence of the legacy `sidebar.panellist` / `main`
+  // registrations, and the absence of any gate read (the entry is unconditional;
+  // `/cocos off` only masks the tools).
+  //
+  // This reads `lib/client.js` — the file `scripts/build-client.mjs` emits and the
+  // profile loads — not `src/client.js`, so a build that silently drops the client
+  // half shows up here.
+  //
+  // The assertions are factored into a predicate function so the negative
+  // controls below can replay them against deliberately mutated copies: a check
+  // that stays green after its registration is removed is not a check at all.
+
+  const clientBundlePath = join(pluginRoot, 'lib', 'client.js')
+  const clientBundle = existsSync(clientBundlePath) ? readFileSync(clientBundlePath, 'utf8') : ''
+
+  check('the client bundle exists where the host loads it', clientBundle.length > 0,
+    `${clientBundle.length} chars at lib/client.js`)
+
+  /**
+   * The migrated entry has two registrations: a right-sidebar tab type (with a
+   * guide card the host renders and wires to openTab itself) and a keyed tab
+   * body. Each predicate is deliberately tight about the slot name and the
+   * key/kind it carries, so a reader can see this is the right-sidebar tab and
+   * not a leftover left row. The conversation title-bar button must be ABSENT.
+   * `suite(bundle)` also runs the same predicates against synthetic bundles for
+   * the negative controls: a check that stays green after its registration is
+   * removed is not a check at all.
+   */
+  function newEntrySuite(bundle) {
+    const tabType = /ctx\.sidebarRightTabs\.register\(\{[\s\S]{0,300}?id:\s*TAB_ID[\s\S]{0,200}?kind:\s*KIND[\s\S]{0,200}?title:[\s\S]{0,120}?keepMounted:\s*true[\s\S]{0,200}?guide:\s*\[/
+      .test(bundle)
+    const tabBody = /ctx\.slots\.inject\(\s*'sidebar\.right\.pane\.tab'[\s\S]{0,300}?name:\s*'sidebar\.right\.pane\.tab'[\s\S]{0,200}?key:\s*TAB_ID[\s\S]{0,200}?inject:\s*\(sessionId\)/
+      .test(bundle)
+    // The entry lives ONLY in the right sidebar: no conversation title-bar button.
+    const noHeaderButton = !/ctx\.slots\.inject\(\s*'conversation\.session\.header\.utilities'/.test(bundle)
+    // The four services this entry has always needed, plus optional later ones
+    // (`uiWorkspace` is the project picker's). Written as a prefix match so adding
+    // a dependency does not read as removing one.
+    const injectDeps = /const inject = \['slots', 'locale', 'sidebarRight', 'sidebarRightTabs'(?:, '[A-Za-z]+')*\]/.test(bundle)
+    // The old entry must be gone at the registration layer, not masked by a
+    // `return null`: a null component would leave a blank clickable row.
+    const noLegacy = !/ctx\.slots\.inject\(\s*['"]sidebar\.panellist['"]/.test(bundle)
+      && !/ctx\.slots\.inject\(\s*['"]main['"]/.test(bundle)
+      && !/['"]commandUi['"]/.test(bundle)
+    return { tabType, tabBody, noHeaderButton, injectDeps, noLegacy }
+  }
+
+  const entry = newEntrySuite(clientBundle)
+  check('§10.1 the right-sidebar tab type registers with id/kind and keepMounted',
+    entry.tabType, entry.tabType ? 'sidebarRightTabs.register(id=TAB_ID, kind=KIND, keepMounted=true)' : 'tab type registration not found')
+  check('§10.1 the tab body registers on sidebar.right.pane.tab keyed TAB_ID',
+    entry.tabBody, entry.tabBody ? 'name: sidebar.right.pane.tab, key: TAB_ID' : 'tab body registration not found')
+  check('§10.1 there is NO conversation title-bar button (entry lives only in right sidebar)',
+    entry.noHeaderButton, entry.noHeaderButton ? 'no conversation.session.header.utilities registration' : 'a title-bar button is still registered')
+  check('§10.1 the tab type registers a guide card (host wires it to openTab)',
+    entry.tabType, entry.tabType ? 'guide: [...] present in sidebarRightTabs.register' : 'tab type / guide registration not found')
+  check('§10.1 the client injects slots, locale, sidebarRight and sidebarRightTabs',
+    entry.injectDeps, entry.injectDeps ? 'all four base services present' : 'missing one of the required services')
+  check('§10.1 no legacy main / sidebar.panellist / commandUi entry remains',
+    entry.noLegacy, entry.noLegacy ? 'no legacy registration' : 'a legacy registration is still present')
+
+  check('§10.1 the tab and guide labels are the Cocos workbench copy',
+    clientBundle.includes("const TAB_TITLE = 'Cocos 工作台'")
+      && clientBundle.includes("const GUIDE_DESC ="),
+    `TAB_TITLE=${/const TAB_TITLE = '([^']+)'/.exec(clientBundle)?.[1] ?? 'missing'}, GUIDE_DESC present=${clientBundle.includes('const GUIDE_DESC =')}`)
+
+  // 标签行的顺序是「游戏」「资源」「参数」（`TABS`），默认停在「游戏」。
+  const tabLabels = ["'游戏'", "'资源'", "'参数'"].filter(label => clientBundle.includes(label))
+  const tabOrder = clientBundle.includes("const TABS = [['game', '游戏'], ['assets', '资源'], ['params', '参数']]")
+  check('§10.2 the panel renders all three tab labels, in the order 游戏, 资源, 参数',
+    tabLabels.length === 3 && tabOrder, `found ${tabLabels.join(', ') || 'none'} order=${tabOrder}`)
+
+  // Negative controls: remove each new registration from a copy of the real
+  // bundle and require the matching predicate to flip false. This proves each
+  // assertion above is actually bound to the registration it names.
+  const removedTabType = clientBundle.replace(/ctx\.sidebarRightTabs\.register\(/, 'ctx.__removedTabType(')
+  check('negative: removing sidebarRightTabs.register turns the tab-type assertion red',
+    newEntrySuite(removedTabType).tabType === false)
+  const removedTabBody = clientBundle.replace(/ctx\.slots\.inject\(\s*'sidebar\.right\.pane\.tab'/, "ctx.slots.inject('__removed__'")
+  check('negative: removing sidebar.right.pane.tab turns the tab-body assertion red',
+    newEntrySuite(removedTabBody).tabBody === false)
+  const addedHeader = clientBundle.replace(/ctx\.effect\(\(\) => ctx\.sidebarRightTabs\.register\(/, "ctx.slots.inject('conversation.session.header.utilities', () => {})\n      ctx.effect(() => ctx.sidebarRightTabs.register(")
+  check('negative: reintroducing a title-bar button turns the no-header-button assertion red',
+    newEntrySuite(addedHeader).noHeaderButton === false)
+  const removedGuide = clientBundle.replace(/guide:\s*\[/, '__removedGuide(')
+  check('negative: removing the guide card turns the tab-type assertion red',
+    newEntrySuite(removedGuide).tabType === false)
+  const legacyInjected = clientBundle.replace(/const inject = \['slots', 'locale', 'sidebarRight', 'sidebarRightTabs'(?:, '[A-Za-z]+')*\]/, "const inject = ['slots']")
+  check('negative: dropping the sidebar services turns the inject-deps assertion red',
+    newEntrySuite(legacyInjected).injectDeps === false)
+  const legacyRestored = clientBundle.replace("'dsh-cocos-workbench: tab body')", "'dsh-cocos-workbench: tab body')\n      ctx.slots.inject('sidebar.panellist', () => {})")
+  check('negative: reintroducing sidebar.panellist turns the no-legacy assertion red',
+    newEntrySuite(legacyRestored).noLegacy === false)
+
+  // 顶栏是开关行（`.cw-tools`），已选项目时右端带项目下拉框（`.cw-proj`）；标签行下面是
+  // 「游戏」页那一行（`.cw-actions`）；旧的标题行 `.cw-topbar` 已经不存在。
+  const panelClasses = ['.cw-tools', '.cw-proj', '.cw-actions', '.cw-tabs', '.cw-tab', '.cw-status']
+  const missingClasses = panelClasses.filter(name => !clientBundle.includes(name))
+  check('§10.2 the switch bar (with the project dropdown), the 游戏 row, the tab strip and the status bar all have styles',
+    missingClasses.length === 0, missingClasses.length === 0 ? panelClasses.join(' ') : `missing ${missingClasses.join(' ')}`)
+
+  // The entry is registered unconditionally in the right sidebar,
+  // so `/cocos off` cannot make it disappear — the gate only masks the tools.
+  // A gate read inside the client would be the bug this asserts against.
+  const gateReferences = /isHidden|\bgating\b|\bgate\b|GOVERNED_TOOLS/.test(clientBundle)
+  check('§10.10 the client bundle never consults the gate', !gateReferences,
+    gateReferences ? 'the bundle reads the gate state' : 'no gate reference in lib/client.js')
+
+  // --- 定时器适配层 -------------------------------------------------------------
+  //
+  // 面板里的定时器一律走 `timers`：宿主有 timer 服务（`ctx.get('timer')`）就用它的，没有就
+  // 回落全局。适配层自己以外的任何裸 setTimeout / setInterval / clear 都是把某条轮询绕过了
+  // 宿主的定时器管理。`timer` 不进 inject：它不是硬依赖。
+  function timerSuite(bundle) {
+    const start = bundle.indexOf('const timers = {')
+    const end = start < 0 ? -1 : bundle.indexOf('\n    }\n', start)
+    const withoutAdapter = start >= 0 && end > start
+      ? bundle.slice(0, start) + bundle.slice(end)
+      : bundle
+    const bare = /(^|[^\w.])(set|clear)(Timeout|Interval)\(/g
+    const hits = [...withoutAdapter.matchAll(bare)].map(match => match[0].trim())
+    const injectsTimer = /const inject = \[[^\]]*'timer'/.test(bundle)
+    return { noBare: start >= 0 && end > start && hits.length === 0, injectsTimer, hits }
+  }
+
+  const timersChecked = timerSuite(clientBundle)
+  check('§10.11 every timer in the client bundle goes through the timers adapter',
+    timersChecked.noBare && !timersChecked.injectsTimer,
+    timersChecked.noBare ? (timersChecked.injectsTimer ? "'timer' is in the inject list" : 'adapter present, no bare timer call, timer not injected') : `bare: ${timersChecked.hits.join(' ') || 'adapter missing'}`)
+  const bareTimerReintroduced = clientBundle.replace('timers.setInterval(tick, POLL_MS)', 'setInterval(tick, POLL_MS)')
+  check('negative: calling setInterval directly turns the timers-adapter assertion red',
+    timerSuite(bareTimerReintroduced).noBare === false)
+  const timerInjected = clientBundle.replace("'sidebarRightTabs', 'uiWorkspace']", "'sidebarRightTabs', 'uiWorkspace', 'timer']")
+  check('negative: declaring timer in inject turns the timers-adapter assertion red',
+    timerSuite(timerInjected).injectsTimer === true)
+
+  // /build/status 的请求失败不等于构建失败：连续 3 次都拿不到答复才判失败。数值和「没到
+  // 次数就继续轮询」的分支都钉在这里；真正的轮询行为由 verify-blank-panel 的 J.14 守。
+  const statusFailureSuite = (bundle) => ({
+    threshold: /const STATUS_FAILURES = (\d+)\n/.exec(bundle)?.[1],
+    keepsPolling: /failures \+= 1\s+if \(failures < STATUS_FAILURES\) return/.test(bundle),
+    resets: /if \(stopped\) return\s+failures = 0/.test(bundle),
+  })
+  const statusFailures = statusFailureSuite(clientBundle)
+  check('§10.12 a failed /build/status request keeps polling until 3 in a row',
+    statusFailures.threshold === '3' && statusFailures.keepsPolling && statusFailures.resets,
+    `threshold=${statusFailures.threshold ?? 'missing'} keepsPolling=${statusFailures.keepsPolling} resets=${statusFailures.resets}`)
+
+  // --- the status table is total ----------------------------------------------
+  //
+  // `statusFor` used to be a `switch` with `default: return 200`. `settings.no-file`
+  // was added to `WB_CODES` and to `routes-settings.ts`'s own copy of the mapping
+  // but not to the shared one, so the same code answered 409 from `/settings` and
+  // 200 from any other route that reused the shared table. Nothing failed — the
+  // route that produced it happened to use the local copy — which is why the gap
+  // survived. These checks make the table's totality a test result instead of a
+  // thing a reviewer has to notice.
+
+  const table = statusTable()
+  const codeValues = Object.values(WB_CODES)
+  const unmapped = codeValues.filter(code => typeof table[code] !== 'number')
+  check('every WB_CODES member has an explicit status in the shared table',
+    unmapped.length === 0,
+    unmapped.length === 0 ? `${codeValues.length} of ${codeValues.length} mapped` : `unmapped: ${unmapped.join(', ')}`)
+
+  // A mapped code must not answer the default. `settings.no-file` is the
+  // regression this whole task exists for, so it is named here rather than left to
+  // the loop above: if someone "fixes" a missing entry by making the table fall
+  // through to 200 again, the loop would still pass and this check would not.
+  const noFileStatus = table[WB_CODES.settingsNoFile]
+  check('settings.no-file answers 409 from the shared table, not the 200 default',
+    noFileStatus === 409, `status ${noFileStatus}`)
+
+  const noProjectStatus = table[WB_CODES.noProject]
+  check('no-project still answers 409 from the shared table',
+    noProjectStatus === 409, `status ${noProjectStatus}`)
+
+  // The domain codes are the ones a reader is most likely to "helpfully" turn into
+  // a 4xx. They answer 200 because the request succeeded; assert that on purpose so
+  // the decision is recorded rather than implied.
+  const domainStatuses = [WB_CODES.runBuildFailed, WB_CODES.runBuildTimeout].map(code => table[code])
+  check('run.build-failed and run.build-timeout answer 200 by design',
+    domainStatuses.every(status => status === 200), `statuses ${domainStatuses.join(', ')}`)
+
+  // A code outside the workbench vocabulary (a route module's own string) must
+  // still answer something — the 200 default exists for those, and this proves the
+  // default is reachable only from outside the table.
+  check('a code outside WB_CODES keeps the 200 default',
+    table['run.no-project'] === undefined, `table lookup ${String(table['run.no-project'])}`)
+
+  // --- cross-module integration ------------------------------------------------
+  //
+  // Everything above proves one route at a time. This block proves the four
+  // groups still agree with each other inside ONE context, which is what the panel
+  // actually does: /state must report the version cocos_doctor measured, /settings
+  // must write a file that /run then builds and /preview then serves, /assets must
+  // list the tree the page renders, and one dispose must take all of it down. It
+  // also exercises the two-phase /run contract (design §10.4 and §10.5) against
+  // the real builder instead of a stub.
+
+  /** POST a JSON body and report how long the call itself took. */
+  async function timedPost(path, body) {
+    const startedAt = Date.now()
+    const response = await request(webServer.port, path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return { ...response, elapsedMs: Date.now() - startedAt }
+  }
+
+  const settingsFile = join(PROJECT, 'settings', 'v2', 'packages', 'project.json')
+  const settingsBytesBefore = readFileSync(settingsFile)
+
+  /** Backup files this block made the plugin write, removed again on the way out. */
+  const backupsMade = []
+
+  /**
+   * Put the fixture back exactly as it was, even when a check throws.
+   *
+   * The saved file is restored byte for byte, and every `<file>.bak-<stamp>` the
+   * plugin wrote for us is deleted: a verification run must not leave the shared
+   * `HelloCocos` fixture with extra files in `settings/v2/packages/`.
+   */
+  function restoreSettings() {
+    const current = readFileSync(settingsFile)
+    if (!current.equals(settingsBytesBefore)) writeFileSync(settingsFile, settingsBytesBefore)
+    for (const backup of backupsMade.splice(0)) {
+      try {
+        if (existsSync(backup)) rmSync(backup, { force: true })
+      } catch {
+        // A backup we cannot delete is noise in the fixture, not a test failure.
+      }
     }
   }
-}
 
-try {
-  // --- §10.3: the status card and the doctor tool must not disagree ---------
-
-  const doctor = await ctx.tools.execute({
-    callId: `verify-workbench-doctor-${Math.random().toString(36).slice(2, 8)}`,
-    name: 'cocos_doctor',
-    arguments: { project: PROJECT },
-    signal: AbortSignal.timeout(300_000),
-  })
-  const doctorVersion = doctor.value?.engineVersion
-  const stateNow = await request(webServer.port, `${ROUTE_PREFIX}/state`)
-  const stateVersion = stateNow.body?.data?.engine?.version
-  check('§10.3 /state reports the engine version cocos_doctor measured',
-    typeof doctorVersion === 'string' && doctorVersion !== '' && stateVersion === doctorVersion,
-    `doctor=${String(doctorVersion)} state=${String(stateVersion)}`)
-
-  // --- same-process coexistence --------------------------------------------
-  //
-  // A route group that silently failed to register (t38) would still leave the
-  // other three answering, so ask all three from the one bound port.
-
-  const settingsGet = await request(webServer.port, `${ROUTE_PREFIX}/settings`)
-  const assetsGet = await request(webServer.port, `${ROUTE_PREFIX}/assets?path=assets`)
-  check('/state, /settings and /assets all answer from the same plugin instance',
-    stateNow.status === 200 && stateNow.body?.ok === true
-    && settingsGet.status === 200 && settingsGet.body?.ok === true
-    && assetsGet.status === 200 && assetsGet.body?.ok === true,
-    `state ${stateNow.status}/${String(stateNow.body?.ok)} `
-    + `settings ${settingsGet.status}/${String(settingsGet.body?.ok)} `
-    + `assets ${assetsGet.status}/${String(assetsGet.body?.ok)}`)
-
-  // --- §10.8: the asset tree matches the disk ------------------------------
-
-  const listedNames = (assetsGet.body?.data?.entries ?? []).map(entry => entry.name).sort()
-  // `.meta` sidecars are the asset database's bookkeeping, not assets — the
-  // listing skips them on purpose (`src/workbench/assets.ts`), and their uuid is
-  // folded into the owning entry's `meta` field instead. Compare like with like.
-  const diskNames = readdirSync(join(PROJECT, 'assets'))
-    .filter(name => !name.endsWith('.meta'))
-    .sort()
-  check('§10.8 /assets lists exactly the entries fs sees',
-    listedNames.length > 0 && listedNames.join('|') === diskNames.join('|'),
-    `${listedNames.length} listed vs ${diskNames.length} on disk: ${diskNames.join(',')}`)
-
-  const sceneEntry = (assetsGet.body?.data?.entries ?? []).find(entry => entry.name === 'Main.scene')
-  const sceneMeta = sceneEntry?.meta
-  const sceneMetaOnDisk = JSON.parse(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'), 'utf8'))
-  check('§10.8 Main.scene carries the uuid from its own .meta file',
-    typeof sceneMeta?.uuid === 'string' && sceneMeta.uuid === sceneMetaOnDisk.uuid,
-    `listing=${String(sceneMeta?.uuid)} meta=${String(sceneMetaOnDisk.uuid)}`)
-
-  // --- §10.9: a traversal attempt is refused by name, not by accident ------
-
-  const escape = await request(webServer.port,
-    `${ROUTE_PREFIX}/assets?path=${encodeURIComponent('../../../etc/passwd')}`)
-  check('§10.9 a traversal path answers assets.outside-project',
-    escape.status === 400 && escape.body?.ok === false
-    && escape.body?.code === WB_CODES.assetsOutsideProject,
-    `status ${escape.status} code ${String(escape.body?.code)}`)
-  check('§10.9 the refusal leaks no file content',
-    !escape.text.includes('root:') && !escape.text.includes('/bin/'),
-    `${escape.text.length} bytes of envelope`)
-
-  // --- §10.6: the params page writes a file the engine will read back ------
-
-  const saveOk = await timedPost(`${ROUTE_PREFIX}/settings`, {
-    project: PROJECT,
-    designResolution: { width: 1280, height: 720 },
-  })
-  const savedResolution = saveOk.body?.data?.saved?.designResolution
-  const afterSave = JSON.parse(readFileSync(settingsFile, 'utf8'))
-  check('§10.6 the save answers ok with the resolution it wrote',
-    saveOk.status === 200 && saveOk.body?.ok === true
-    && savedResolution?.width === 1280 && savedResolution?.height === 720,
-    `status ${saveOk.status} saved ${JSON.stringify(savedResolution)}`)
-  check('§10.6 general.designResolution is 1280x720 on disk',
-    afterSave?.general?.designResolution?.width === 1280
-    && afterSave?.general?.designResolution?.height === 720,
-    JSON.stringify(afterSave?.general?.designResolution))
-  const backupPath = saveOk.body?.data?.backupPath
-  if (typeof backupPath === 'string') backupsMade.push(backupPath)
-  check('§10.6 a backup of the previous file exists',
-    typeof backupPath === 'string' && existsSync(backupPath), String(backupPath))
-
-  // --- §10.7: an illegal value is refused before anything is written ------
-
-  const bytesAfterSave = readFileSync(settingsFile)
-  const reject = await timedPost(`${ROUTE_PREFIX}/settings`, {
-    project: PROJECT,
-    designResolution: { width: 100, height: 720 },
-  })
-  check('§10.7 width 100 answers settings.invalid',
-    reject.status === 400 && reject.body?.ok === false
-    && reject.body?.code === WB_CODES.settingsInvalid,
-    `status ${reject.status} code ${String(reject.body?.code)}`)
-  check('§10.7 the rejected save left the file untouched',
-    readFileSync(settingsFile).equals(bytesAfterSave), `${bytesAfterSave.length} bytes`)
-
-  // --- §10.4 / §10.5: the two phases of the run button --------------------
-  //
-  // `force: true` on the first call is what makes the "building" branch
-  // reachable on a fixture that already carries a build output; the second call
-  // then has to take the fast path. The settings file is already 1280x720 here,
-  // so a green preview url below is also the proof that a resolution change does
-  // not break /run.
-
-  const run1 = await timedPost(`${ROUTE_PREFIX}/run`, { project: PROJECT, force: true })
-  const runPhase = run1.body?.data?.phase
-  const taskId = run1.body?.data?.taskId
-  check('§10.4 the run call answers "building" immediately',
-    run1.status === 200 && run1.body?.ok === true && runPhase === 'building'
-    && typeof taskId === 'string' && taskId !== '' && run1.elapsedMs < 200,
-    `phase ${String(runPhase)} task ${String(taskId)} in ${run1.elapsedMs}ms`)
-
-  let settled
-  let waited = 0
-  while (waited < 900_000) {
-    const poll = await request(webServer.port,
-      `${ROUTE_PREFIX}/build/status?taskId=${encodeURIComponent(String(taskId))}`)
-    settled = poll.body?.data?.task
-    if (settled !== undefined && settled.phase !== 'running') break
-    await new Promise(done => setTimeout(done, 500))
-    waited += 500
-  }
-  check('§10.4 the build started by /run settles as success',
-    settled?.phase === 'success' && settled?.exitCode === 0,
-    `phase ${String(settled?.phase)} exit ${String(settled?.exitCode)} after ${waited}ms`)
-
-  const run2 = await timedPost(`${ROUTE_PREFIX}/run`, { project: PROJECT })
-  const previewUrl = run2.body?.data?.url
-  check('§10.5 a fresh build output takes the fast path',
-    run2.status === 200 && run2.body?.ok === true && run2.body?.data?.phase === 'ready'
-    && run2.body?.data?.rebuilt === false && run2.elapsedMs < 2_000,
-    `phase ${String(run2.body?.data?.phase)} rebuilt ${String(run2.body?.data?.rebuilt)} `
-    + `in ${run2.elapsedMs}ms`)
-
-  let served
   try {
-    const response = await fetch(String(previewUrl), { signal: AbortSignal.timeout(15_000) })
-    served = { status: response.status, text: await response.text() }
+    // --- §10.3: the status card and the doctor tool must not disagree ---------
+
+    const doctor = await ctx.tools.execute({
+      callId: `verify-workbench-doctor-${Math.random().toString(36).slice(2, 8)}`,
+      name: 'cocos_doctor',
+      arguments: { project: PROJECT },
+      signal: AbortSignal.timeout(300_000),
+    })
+    const doctorVersion = doctor.value?.engineVersion
+    const stateNow = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+    const stateVersion = stateNow.body?.data?.engine?.version
+    check('§10.3 /state reports the engine version cocos_doctor measured',
+      typeof doctorVersion === 'string' && doctorVersion !== '' && stateVersion === doctorVersion,
+      `doctor=${String(doctorVersion)} state=${String(stateVersion)}`)
+
+    // --- same-process coexistence --------------------------------------------
+    //
+    // A route group that silently failed to register (t38) would still leave the
+    // other three answering, so ask all three from the one bound port.
+
+    const settingsGet = await request(webServer.port, `${ROUTE_PREFIX}/settings`)
+    const assetsGet = await request(webServer.port, `${ROUTE_PREFIX}/assets?path=assets`)
+    check('/state, /settings and /assets all answer from the same plugin instance',
+      stateNow.status === 200 && stateNow.body?.ok === true
+      && settingsGet.status === 200 && settingsGet.body?.ok === true
+      && assetsGet.status === 200 && assetsGet.body?.ok === true,
+      `state ${stateNow.status}/${String(stateNow.body?.ok)} `
+      + `settings ${settingsGet.status}/${String(settingsGet.body?.ok)} `
+      + `assets ${assetsGet.status}/${String(assetsGet.body?.ok)}`)
+
+    // --- §10.8: the asset tree matches the disk ------------------------------
+
+    const listedNames = (assetsGet.body?.data?.entries ?? []).map(entry => entry.name).sort()
+    // `.meta` sidecars are the asset database's bookkeeping, not assets — the
+    // listing skips them on purpose (`src/workbench/assets.ts`), and their uuid is
+    // folded into the owning entry's `meta` field instead. Compare like with like.
+    const diskNames = readdirSync(join(PROJECT, 'assets'))
+      .filter(name => !name.endsWith('.meta'))
+      .sort()
+    check('§10.8 /assets lists exactly the entries fs sees',
+      listedNames.length > 0 && listedNames.join('|') === diskNames.join('|'),
+      `${listedNames.length} listed vs ${diskNames.length} on disk: ${diskNames.join(',')}`)
+
+    const sceneEntry = (assetsGet.body?.data?.entries ?? []).find(entry => entry.name === 'Main.scene')
+    const sceneMeta = sceneEntry?.meta
+    const sceneMetaOnDisk = JSON.parse(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'), 'utf8'))
+    check('§10.8 Main.scene carries the uuid from its own .meta file',
+      typeof sceneMeta?.uuid === 'string' && sceneMeta.uuid === sceneMetaOnDisk.uuid,
+      `listing=${String(sceneMeta?.uuid)} meta=${String(sceneMetaOnDisk.uuid)}`)
+
+    // --- §10.9: a traversal attempt is refused by name, not by accident ------
+
+    const escape = await request(webServer.port,
+      `${ROUTE_PREFIX}/assets?path=${encodeURIComponent('../../../etc/passwd')}`)
+    check('§10.9 a traversal path answers assets.outside-project',
+      escape.status === 400 && escape.body?.ok === false
+      && escape.body?.code === WB_CODES.assetsOutsideProject,
+      `status ${escape.status} code ${String(escape.body?.code)}`)
+    check('§10.9 the refusal leaks no file content',
+      !escape.text.includes('root:') && !escape.text.includes('/bin/'),
+      `${escape.text.length} bytes of envelope`)
+
+    // --- §10.6: the params page writes a file the engine will read back ------
+
+    const saveOk = await timedPost(`${ROUTE_PREFIX}/settings`, {
+      project: PROJECT,
+      designResolution: { width: 1280, height: 720 },
+    })
+    const savedResolution = saveOk.body?.data?.saved?.designResolution
+    const afterSave = JSON.parse(readFileSync(settingsFile, 'utf8'))
+    check('§10.6 the save answers ok with the resolution it wrote',
+      saveOk.status === 200 && saveOk.body?.ok === true
+      && savedResolution?.width === 1280 && savedResolution?.height === 720,
+      `status ${saveOk.status} saved ${JSON.stringify(savedResolution)}`)
+    check('§10.6 general.designResolution is 1280x720 on disk',
+      afterSave?.general?.designResolution?.width === 1280
+      && afterSave?.general?.designResolution?.height === 720,
+      JSON.stringify(afterSave?.general?.designResolution))
+    const backupPath = saveOk.body?.data?.backupPath
+    if (typeof backupPath === 'string') backupsMade.push(backupPath)
+    check('§10.6 a backup of the previous file exists',
+      typeof backupPath === 'string' && existsSync(backupPath), String(backupPath))
+
+    // --- §10.7: an illegal value is refused before anything is written ------
+
+    const bytesAfterSave = readFileSync(settingsFile)
+    const reject = await timedPost(`${ROUTE_PREFIX}/settings`, {
+      project: PROJECT,
+      designResolution: { width: 100, height: 720 },
+    })
+    check('§10.7 width 100 answers settings.invalid',
+      reject.status === 400 && reject.body?.ok === false
+      && reject.body?.code === WB_CODES.settingsInvalid,
+      `status ${reject.status} code ${String(reject.body?.code)}`)
+    check('§10.7 the rejected save left the file untouched',
+      readFileSync(settingsFile).equals(bytesAfterSave), `${bytesAfterSave.length} bytes`)
+
+    // --- §10.4 / §10.5: the two phases of the run button --------------------
+    //
+    // `force: true` on the first call is what makes the "building" branch
+    // reachable on a fixture that already carries a build output; the second call
+    // then has to take the fast path. The settings file is already 1280x720 here,
+    // so a green preview url below is also the proof that a resolution change does
+    // not break /run.
+
+    const run1 = await timedPost(`${ROUTE_PREFIX}/run`, { project: PROJECT, force: true })
+    const runPhase = run1.body?.data?.phase
+    const taskId = run1.body?.data?.taskId
+    check('§10.4 the run call answers "building" immediately',
+      run1.status === 200 && run1.body?.ok === true && runPhase === 'building'
+      && typeof taskId === 'string' && taskId !== '' && run1.elapsedMs < 200,
+      `phase ${String(runPhase)} task ${String(taskId)} in ${run1.elapsedMs}ms`)
+
+    let settled
+    let waited = 0
+    while (waited < 900_000) {
+      const poll = await request(webServer.port,
+        `${ROUTE_PREFIX}/build/status?taskId=${encodeURIComponent(String(taskId))}`)
+      settled = poll.body?.data?.task
+      if (settled !== undefined && settled.phase !== 'running') break
+      await new Promise(done => setTimeout(done, 500))
+      waited += 500
+    }
+    check('§10.4 the build started by /run settles as success',
+      settled?.phase === 'success' && settled?.exitCode === 0,
+      `phase ${String(settled?.phase)} exit ${String(settled?.exitCode)} after ${waited}ms`)
+
+    const run2 = await timedPost(`${ROUTE_PREFIX}/run`, { project: PROJECT })
+    const previewUrl = run2.body?.data?.url
+    check('§10.5 a fresh build output takes the fast path',
+      run2.status === 200 && run2.body?.ok === true && run2.body?.data?.phase === 'ready'
+      && run2.body?.data?.rebuilt === false && run2.elapsedMs < 2_000,
+      `phase ${String(run2.body?.data?.phase)} rebuilt ${String(run2.body?.data?.rebuilt)} `
+      + `in ${run2.elapsedMs}ms`)
+
+    let served
+    try {
+      const response = await fetch(String(previewUrl), { signal: AbortSignal.timeout(15_000) })
+      served = { status: response.status, text: await response.text() }
+    } catch (error) {
+      served = { status: 0, text: String(error) }
+    }
+    check('§10.4 the preview url serves the built index.html',
+      served.status === 200 && served.text.includes('GameCanvas') && served.text.includes('index.js'),
+      `${served.status}, ${served.text.length} bytes`)
+    check('§10.5 /run still serves after the designResolution change',
+      afterSave?.general?.designResolution?.width === 1280 && served.status === 200,
+      `settings ${JSON.stringify(afterSave?.general?.designResolution)}, page ${served.status}`)
+
+    const stop = await timedPost(`${ROUTE_PREFIX}/preview/stop`, {})
+    check('the preview server that /run started can be stopped again',
+      stop.status === 200 && stop.body?.ok === true && stop.body?.data?.stopped >= 1,
+      `stopped ${String(stop.body?.data?.stopped)}`)
   } catch (error) {
-    served = { status: 0, text: String(error) }
+    check('the cross-module integration block ran to completion', false,
+      String(error?.stack ?? error).split('\n')[0])
+  } finally {
+    restoreSettings()
   }
-  check('§10.4 the preview url serves the built index.html',
-    served.status === 200 && served.text.includes('GameCanvas') && served.text.includes('index.js'),
-    `${served.status}, ${served.text.length} bytes`)
-  check('§10.5 /run still serves after the designResolution change',
-    afterSave?.general?.designResolution?.width === 1280 && served.status === 200,
-    `settings ${JSON.stringify(afterSave?.general?.designResolution)}, page ${served.status}`)
 
-  const stop = await timedPost(`${ROUTE_PREFIX}/preview/stop`, {})
-  check('the preview server that /run started can be stopped again',
-    stop.status === 200 && stop.body?.ok === true && stop.body?.data?.stopped >= 1,
-    `stopped ${String(stop.body?.data?.stopped)}`)
+  check('the fixture settings file is back to its original bytes',
+    readFileSync(settingsFile).equals(settingsBytesBefore),
+    `${readFileSync(settingsFile).length} bytes`)
+
 } catch (error) {
-  check('the cross-module integration block ran to completion', false,
-    String(error?.stack ?? error).split('\n')[0])
+  crashed = error
 } finally {
-  restoreSettings()
+  await fiber.dispose().catch(() => {})
 }
-
-check('the fixture settings file is back to its original bytes',
-  readFileSync(settingsFile).equals(settingsBytesBefore),
-  `${readFileSync(settingsFile).length} bytes`)
 
 // --- disposal ---------------------------------------------------------------
 //
@@ -837,7 +891,6 @@ check('the fixture settings file is back to its original bytes',
 // would keep the process alive: this script must exit on its own after this line,
 // which is why it is the last thing that touches the fixture.
 
-await fiber.dispose()
 const disposedGroups = {}
 for (const [group, path] of [['state', '/state'], ['run', '/run'], ['settings', '/settings'], ['assets', '/assets'], ['tools', '/tools']]) {
   disposedGroups[group] = (await request(webServer.port, `${ROUTE_PREFIX}${path}`)).status
@@ -860,7 +913,7 @@ await webServerFiber.dispose()
 const bare = await boot(false)
 check('the plugin loads without a webServer service', bare.ctx.get('tools') !== undefined)
 const toolNames = bare.ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('cocos_'))
-check('all fourteen tools register without webServer', toolNames.length === 14, `${toolNames.length}: ${toolNames.join(',')}`)
+check('all fifteen tools register without webServer', toolNames.length === 15, `${toolNames.length}: ${toolNames.join(',')}`)
 await bare.fiber.dispose()
 
 // --- t38: one failing route group must not take the later groups down --------
@@ -970,10 +1023,13 @@ const allFailed = await boot(true, () => {})
 const allFailedPaths = allFailed.ctx.get('webServer').paths()
 FAILING_PATHS.clear()
 Fiber.prototype.effect = realEffect
-check('assembly survives every group failing', Array.isArray(allFailedPaths), `${allFailedPaths.length} paths`)
+// 「装配没被拖垮」要拿插件确实活着来证明：它自己的三个管理器都装上了，而不是 paths() 返回了一个数组。
+check('assembly survives every group failing',
+  getBuildManager() !== undefined && getPreviewManager() !== undefined && hasMcpService(),
+  `build ${String(getBuildManager() !== undefined)} preview ${String(getPreviewManager() !== undefined)} mcp ${String(hasMcpService())}`)
 check('no route is registered when every group failed', allFailedPaths.length === 0, allFailedPaths.join(', '))
 check('the tools still register when every route group failed',
-  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 14,
+  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 15,
   `${allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length} tools`)
 check('the teardown effect is registered even when every group failed',
   effectLabels.includes('dsh-cocos-workbench.workbench'),
@@ -983,6 +1039,10 @@ await allFailed.webServerFiber.dispose()
 
 // --- summary ----------------------------------------------------------------
 
+if (crashed !== null) {
+  // 中途抛了也算失败：登记成一条检查，摘要和退出码才对得上。
+  check('the integration block ran to the end', false, String(crashed?.stack ?? crashed).split('\n').slice(0, 4).join(' | '))
+}
 const failed = checks.filter(entry => !entry.ok)
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`)
 if (failed.length > 0) {

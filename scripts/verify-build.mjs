@@ -26,8 +26,10 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 
 import { Context } from '@deepseek-ai/cordis'
@@ -38,6 +40,21 @@ import * as plugin from '../lib/index.js'
 import { getMcpService, hasMcpService } from '../lib/mcp.js'
 import { getBuildManager, requireBuildManager } from '../lib/build/manager.js'
 import { DEFAULT_MCP_PORT } from '../lib/daemon/port.js'
+import { McpClient } from '../lib/daemon/client.js'
+import { McpTimeoutError, McpTransportError } from '../lib/daemon/errors.js'
+import { runMcpBuild } from '../lib/build/transport-mcp.js'
+import { runProcess } from '../lib/env/process.js'
+import { daemonsForProject as exactDaemonsForProject } from './shared/daemons.mjs'
+import { killTree } from './shared/browser.mjs'
+
+// 主流程里任何一个 await 抛了，顶层 await 的异常会直接结束进程，后面的 finally 走不到，本次
+// 拉起的 daemon 就留在了机器上。退出时同步地把它们收掉（exit 里只能做同步的事）。
+process.on('exit', () => {
+  if (!hasMcpService()) return
+  for (const status of getMcpService().statuses()) {
+    if (typeof status.pid === 'number' && isAlive(status.pid)) killTree(status.pid)
+  }
+})
 import {
   BuildExitCode,
   cliFailureLine,
@@ -126,22 +143,15 @@ function cocosDaemons() {
   }
 }
 
-/** Path comparison that ignores separators, quoting and case (Windows). */
-function normPath(text) {
-  return String(text).replace(/"/g, '').replace(/\//g, '\\').toLowerCase()
-}
-
 /**
  * The daemons that belong to one project.
  *
- * The daemon is spawned as `node <cli> start-mcp-server -j <project> -p <port>`,
- * so the project path is in its command line. This is the instance-scoped test:
- * "no daemon for the project this script builds" is a real assertion about our
- * own process, while "no daemon anywhere on the machine" is not.
+ * 匹配走 `scripts/shared/daemons.mjs`：只认命令行里 `-j <path>` 给出的项目路径，规范化之后逐字
+ * 相等才算。以前按路径子串匹配，`HelloCocos` 会把同前缀兄弟项目 `HelloCocos2` 的 daemon 也
+ * 算成我们的，别的会话的进程就被报成「我们的泄漏」。下面的自检各起了一个这样的诱饵。
  */
 function daemonsForProject(project, rows = cocosDaemons()) {
-  const needle = normPath(project)
-  return rows.filter((row) => normPath(row.command).includes(needle))
+  return exactDaemonsForProject(project, rows)
 }
 
 function describe(rows) {
@@ -179,11 +189,26 @@ const LOG_DIR = logDirectoryOf(TEST_PROJECT)
 check('the builder log directory is where the CLI puts it', LOG_DIR === join(TEST_PROJECT, 'temp', 'builder', 'log'), LOG_DIR)
 
 // The two historical failures are real output of a project without a scene; they
-// are the exact input the error-line recovery must handle.
-const FAILED_LOG = join(LOG_DIR, 'web-mobile-build-1794908121572.log')
-const SUCCESS_LOG = join(LOG_DIR, 'web-mobile-build-1794908399691.log')
-check('the recorded failing log is still available', existsSync(FAILED_LOG), FAILED_LOG)
-check('the recorded successful log is still available', existsSync(SUCCESS_LOG), SUCCESS_LOG)
+// are the exact input the error-line recovery must handle. 运行时从日志目录里找，不写死两个
+// 带时间戳的文件名：日志目录一清理，脚本在读文件那一行就 ENOENT 崩掉。失败的那份取最新一份
+// 诊断出 startScene 校验失败的，成功的那份取最新一份没有错误行且进度到 90 的。
+function findBuildLogs(logDir) {
+  const names = readdirSync(logDir).filter((name) => /^web-mobile-build-.*\.log$/.test(name)).sort().reverse()
+  let failed
+  let success
+  for (const name of names) {
+    const file = join(logDir, name)
+    const diagnosis = readLogDiagnosis(file)
+    if (failed === undefined && diagnosis?.errorLine?.includes('startScene("") validation failed') === true) failed = file
+    if (success === undefined && diagnosis?.errorLine === undefined && (diagnosis?.progress ?? 0) >= 90) success = file
+  }
+  return { failed, success }
+}
+const foundLogs = findBuildLogs(LOG_DIR)
+const FAILED_LOG = foundLogs.failed ?? ''
+const SUCCESS_LOG = foundLogs.success ?? ''
+check('a recorded failing log is available', existsSync(FAILED_LOG), FAILED_LOG || 'none found under ' + LOG_DIR)
+check('a recorded successful log is available', existsSync(SUCCESS_LOG), SUCCESS_LOG || 'none found under ' + LOG_DIR)
 
 const failedDiagnosis = readLogDiagnosis(FAILED_LOG)
 check(
@@ -390,6 +415,12 @@ check(
     '-e', 'setInterval(() => {}, 1_000)',
     'start-mcp-server', '-j', TEST_PROJECT, '-p', '0',
   ], { stdio: 'ignore' })
+  // 同前缀的兄弟项目不是我们的：路径只差一个后缀，按子串匹配会被算进来（于是别人会话的进程
+  // 被当成我们的泄漏），按 `-j` 精确匹配就不会。它必须一直在场却从不被计入。
+  const sibling = spawn(process.execPath, [
+    '-e', 'setInterval(() => {}, 1_000)',
+    'start-mcp-server', '-j', `${TEST_PROJECT}-sibling`, '-p', '0',
+  ], { stdio: 'ignore' })
   try {
     await new Promise((wait) => setTimeout(wait, 1_500))
     const detected = leakedDaemons()
@@ -399,8 +430,15 @@ check(
       sawDecoy,
       `decoy pid ${decoy.pid} detected=${sawDecoy} of ${detected.length} matched`,
     )
+    check(
+      'a daemon of a sibling project that only shares our path prefix is never counted as ours (self-check)',
+      detected.every((row) => row.pid !== sibling.pid),
+      `sibling pid ${sibling.pid} counted=${detected.some((row) => row.pid === sibling.pid)}`,
+    )
   } finally {
-    try { execFileSync('taskkill', ['/PID', String(decoy.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {}
+    for (const pid of [decoy.pid, sibling.pid]) {
+      try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }) } catch { /* already gone */ }
+    }
   }
   await new Promise((wait) => setTimeout(wait, 1_500))
   const afterReap = leakedDaemons()
@@ -430,6 +468,110 @@ check(
   JSON.stringify(buildSchema?.parameters?.properties?.action ?? {}).slice(0, 160),
 )
 check('the build manager is installed with the plugin', getBuildManager() !== undefined)
+
+// --- an MCP call that runs out of its budget is a timeout, not "no MCP path" ----
+//
+// 超时以前以 transport 错误冒出来，而 transport 错误正是回退 CLI 的信号：daemon 多半还在
+// 跑这次构建，又一个 CLI 构建对着同一个项目起来了。现在超时是单独的错误类型，构建按
+// `build.timeout` 定案，不碰 CLI。这里不起真 daemon：客户端对着一个不应答的套接字，
+// 服务层用替身。
+const silentServer = createServer(() => {})
+await new Promise((listening) => silentServer.listen(0, '127.0.0.1', listening))
+const silentPort = silentServer.address().port
+let clientTimeout
+try {
+  await new McpClient(`http://127.0.0.1:${silentPort}/mcp`).callTool('builder-build', {}, { timeoutMs: 300 })
+} catch (error) {
+  clientTimeout = error
+}
+await new Promise((closed) => {
+  silentServer.closeAllConnections?.()
+  silentServer.close(() => closed())
+})
+check(
+  'a call that runs out of its time budget throws McpTimeoutError',
+  clientTimeout instanceof McpTimeoutError && clientTimeout instanceof McpTransportError && clientTimeout.code === 'mcp.timeout',
+  `${clientTimeout?.constructor?.name} code=${clientTimeout?.code} ${String(clientTimeout?.message).slice(0, 90)}`,
+)
+const stubbedService = getMcpService()
+const realMcpCall = stubbedService.mcpCall
+const timeoutInput = {
+  projectPath: TEST_PROJECT,
+  platform: 'web-mobile',
+  options: {},
+  logDest: join(LOG_DIR, 'web-mobile-timeout-probe.log'),
+  timeoutMs: 300,
+}
+try {
+  stubbedService.mcpCall = async () => {
+    throw new McpTimeoutError('MCP request "tools/call" did not answer within 300ms', { url: 'stub' })
+  }
+  const timedOut = await runMcpBuild(timeoutInput)
+  check(
+    'a timed-out MCP build is a verdict, not an unavailable path',
+    timedOut.available === true && timedOut.verdict?.ok === false && timedOut.verdict?.code === 'build.timeout',
+    `available=${timedOut.available} code=${timedOut.verdict?.code} unavailable=${timedOut.unavailableReason ?? '-'}`,
+  )
+  const settledTimeout = await new Promise((resolveFinish) => {
+    const off = getBuildManager().on('finish', (task) => { off(); resolveFinish(task) })
+    getBuildManager().start({ projectPath: TEST_PROJECT, platform: 'web-mobile', options: {}, timeoutMs: 300 })
+  })
+  check(
+    'a timed-out MCP build settles as build.timeout without falling back to the CLI',
+    settledTimeout.phase === 'failed'
+      && settledTimeout.failureCode === 'build.timeout'
+      && settledTimeout.transport === 'mcp'
+      && settledTimeout.notes.every((note) => !note.includes('falling back to the CLI')),
+    `phase=${settledTimeout.phase} code=${settledTimeout.failureCode} transport=${settledTimeout.transport} notes=${JSON.stringify(settledTimeout.notes)}`,
+  )
+  stubbedService.mcpCall = async () => {
+    throw new McpTransportError('MCP request to http://127.0.0.1:1/mcp failed: connect ECONNREFUSED 127.0.0.1:1')
+  }
+  const unreachable = await runMcpBuild(timeoutInput)
+  check(
+    'a daemon that cannot be reached still hands the build to the CLI',
+    unreachable.available === false && /ECONNREFUSED/.test(unreachable.unavailableReason ?? ''),
+    String(unreachable.unavailableReason),
+  )
+} finally {
+  stubbedService.mcpCall = realMcpCall
+}
+
+// --- a timed-out child takes its descendants with it ------------------------
+// `cocos build` 会再拉一个 scene worker。超时或取消时只杀直接子进程，那个孙进程会留下来占着
+// 项目的 temp/，下一次构建就是 EPERM。这里用一个会再拉孙进程的脚本验证整棵树都被收走。
+{
+  const treeDir = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-tree-'))
+  try {
+    const pidFile = join(treeDir, 'grandchild.pid')
+    const grandchild = join(treeDir, 'grandchild.js')
+    writeFileSync(grandchild, 'process.stdout.write(String(process.pid)); setInterval(() => {}, 1000)')
+    const parent = join(treeDir, 'parent.js')
+    writeFileSync(parent, 'const { spawn } = require(\'node:child_process\'); const fs = require(\'node:fs\'); '
+      + `const g = spawn(process.execPath, [${JSON.stringify(grandchild)}], { stdio: ['ignore', 'pipe', 'inherit'] }); `
+      + `g.stdout.on('data', (c) => fs.writeFileSync(${JSON.stringify(pidFile)}, String(c))); setInterval(() => {}, 1000)`)
+    const killed = await runProcess(process.execPath, [parent], { timeoutMs: 2_000 })
+    await new Promise((wait) => setTimeout(wait, 700))
+    let grandchildPid = 0
+    try {
+      grandchildPid = Number(readFileSync(pidFile, 'utf8'))
+    } catch {
+      // the grandchild never announced itself
+    }
+    const alive = grandchildPid > 0 && isAlive(grandchildPid)
+    if (alive) {
+      // 失败时自己收拾残局，不给后面的构建留一个占着东西的进程。
+      try { execFileSync('taskkill', ['/PID', String(grandchildPid), '/T', '/F'], { stdio: 'ignore' }) } catch { /* best effort */ }
+    }
+    check(
+      'a timed-out child is killed together with its descendants',
+      killed.timedOut === true && grandchildPid > 0 && !alive,
+      `timedOut=${killed.timedOut} exit=${killed.exitCode} grandchild ${grandchildPid || '?'} alive=${String(alive)}`,
+    )
+  } finally {
+    rmSync(treeDir, { recursive: true, force: true })
+  }
+}
 
 // The schema is the only contract the model can see, so the `ok` / `succeeded`
 // descriptions must spell out that a failed build is a failed outcome.

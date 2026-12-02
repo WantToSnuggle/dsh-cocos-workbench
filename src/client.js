@@ -65,7 +65,7 @@ window.__ModuleLoader__.load({
       guideDesc: GUIDE_DESC,
       // Cocos AI 工具开关（工作区级）。它是整个工作台的总闸：关闭时面板只剩环境和安装入口。
       toolsTitle: 'Cocos AI 工具',
-      toolsOff: '未开启。打开右侧的开关，就能在这里选择项目、构建和预览；本工作区的会话也能调用 14 个 cocos_* 工具。',
+      toolsOff: '未开启。打开右侧的开关，就能在这里选择项目、构建和预览；本工作区的会话也能调用 15 个 cocos_* 工具。',
       toolsOn: '已开启，对本工作区的所有会话生效；正在进行的会话从下一步起就能看到工具。',
       toolsNoWorkspace: '无法确定本会话所属的工作区，暂不能开启。',
       toolsNotPersisted: '这个选择只在本次运行中有效，重启 DSH 后需要重新开启。',
@@ -75,10 +75,24 @@ window.__ModuleLoader__.load({
       stopEngine: '停止引擎',
       stopping: '停止中…',
       stopEngineTitle: '停掉后台的 Cocos 引擎进程（MCP daemon 与预览服务器）；下一次需要引擎的操作要重新冷启动。',
+      // agent 试玩：进行中面板的操作区锁住，只留一个出口。
+      playtestLocked: 'Agent 试玩中，无法操作',
+      playtestIdleNote: 'agent 60 秒无操作会自动结束',
+      playtestStop: '停止 Agent 试玩',
+      playtestBadge: 'Agent 试玩中',
+      playtestEnded: 'Agent 试玩已结束',
     }
 
     /** Poll cadence while a build is in flight (design §8.6). */
     const POLL_MS = 2000
+
+    /**
+     * 工作台可见时对账的节奏。
+     *
+     * 面板与 Host 之间没有推送：agent 自己起的预览、它开始或结束试玩，Host 都只在 `/state` 里说。
+     * 定时问一次，面板才能自动切到预览、显示角标，并在会话结束时解锁。
+     */
+    const AGENT_POLL_MS = 2000
 
     /**
      * 没选项目时对账的节奏。「创建项目」只是把提示词放进输入框，项目是 agent 在对话里
@@ -104,6 +118,58 @@ window.__ModuleLoader__.load({
      */
     let hostContext = null
 
+    /**
+     * `/build/status` 连续这么多次请求都失败，才把这次构建判成失败。
+     *
+     * 一次请求失败不等于构建失败：宿主重启的半秒钟、一次网络抖动都会让 fetch 抛。以前失败
+     * 一次面板就停止轮询、把构建标成失败，而构建其实还在跑。
+     */
+    const STATUS_FAILURES = 3
+
+    /**
+     * 定时器适配层：面板里的定时器一律从这里拿。
+     *
+     * 宿主有 timer 服务（`ctx.get('timer')`，不进 inject 清单——它不是硬依赖）就用它的：定时器
+     * 挂在插件上下文上，插件卸载时宿主一起释放。宿主没有这个服务、或 `apply` 还没跑，就回落
+     * 到全局的 setTimeout / setInterval。两种句柄长得不一样（宿主的是一个释放函数），所以
+     * 清理也必须走这里。
+     */
+    const timers = {
+      setTimeout: (fn, ms) => {
+        const service = hostTimer()
+        return service === null ? setTimeout(fn, ms) : service.timeout(fn, ms)
+      },
+      clearTimeout: (handle) => {
+        if (typeof handle === 'function') handle()
+        else clearTimeout(handle)
+      },
+      setInterval: (fn, ms) => {
+        const service = hostTimer()
+        return service === null ? setInterval(fn, ms) : service.interval(fn, ms)
+      },
+      clearInterval: (handle) => {
+        if (typeof handle === 'function') handle()
+        else clearInterval(handle)
+      },
+      /** 全局定时器在测试宿主里是 Node 的 Timeout：不 unref 会拖住进程退出。宿主的释放函数没有这一说。 */
+      unref: (handle) => {
+        if (handle !== null && typeof handle === 'object' && typeof handle.unref === 'function') handle.unref()
+      },
+    }
+
+    /** 宿主的 timer 服务；没有、或拿不到，就是 `null`。 */
+    function hostTimer() {
+      try {
+        const service = hostContext !== null && typeof hostContext.get === 'function' ? hostContext.get('timer') : null
+        return service !== null && service !== undefined
+          && typeof service.timeout === 'function' && typeof service.interval === 'function'
+          ? service
+          : null
+      } catch (error) {
+        return null
+      }
+    }
+
     // -----------------------------------------------------------------------
     // Styles. Class names carry a `cw-` prefix; colours fall back to
     // `currentColor` / `inherit` / neutral translucent greys so the panel reads
@@ -116,8 +182,19 @@ window.__ModuleLoader__.load({
       // is host-controlled, so the container query below adapts to a narrow pane
       // instead of relying on a viewport media query.
       '.cw-root { display: flex; flex-direction: column; min-height: 0; height: 100%; font-size: 13px; color: inherit; container-type: inline-size; }',
-      // 标题行与它下面的动作行共用一条底边：标题行自己不画线。
-      '.cw-topbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; flex: 0 0 auto; }',
+      // agent 试玩期间的锁定遮罩。只盖面板自己的操作区（开关、动作行、tab），不盖预览 iframe：
+      // 画面里的输入由壳自己拦并提示「无法操作」，壳里的「停止」按钮也因此点得到。
+      // 透明底、不遮画面；颜色沿用面板的淡琥珀提示色，明暗两套主题都可读。
+      '.cw-agent-chrome { position: relative; display: flex; flex-direction: column; flex: 0 0 auto; }',
+      '.cw-agent-lock { position: absolute; inset: 0; z-index: 5; cursor: not-allowed; }',
+      '.cw-agent-banner { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid rgba(217,154,43,.55); background: rgba(217,154,43,.12); font-size: 12px; flex: 0 0 auto; flex-wrap: wrap; cursor: default; transition: background 160ms ease; }',
+      '.cw-agent-banner[data-flash="true"] { background: rgba(217,154,43,.3); }',
+      '.cw-agent-note { opacity: .7; }',
+      '.cw-dot-agent { background: #d99a2b; }',
+      // 唯一的出口要一眼看到：中性实底（cw-btn-primary）加一圈琥珀边。
+      '.cw-agent-stop { border-color: rgba(217,154,43,.8); font-weight: 600; }',
+      '.cw-tag-agent { border-color: rgba(217,154,43,.6); opacity: 1; }',
+      // 「游戏」页的那一行：没运行时是运行 / 构建 / 平台 / 方向，运行中是重新运行 / 停止。
       '.cw-actions { display: flex; align-items: center; gap: 8px; padding: 6px 14px 10px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; }',
       '.cw-runline { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; font-size: 12px; }',
       '.cw-runstate { font-size: 12px; white-space: nowrap; }',
@@ -133,9 +210,8 @@ window.__ModuleLoader__.load({
       '.cw-btn:disabled { opacity: .45; cursor: default; }',
       '.cw-btn-primary { border-color: transparent; background: rgba(128,128,128,.22); }',
       '.cw-btn-sm { height: 24px; padding: 0 8px; font-size: 12px; }',
-      '.cw-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; opacity: .85; font-size: 12px; white-space: nowrap; }',
       '.cw-tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; }',
-      '.cw-tab { height: 28px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: inherit; font: inherit; cursor: pointer; opacity: .65; }',
+      '.cw-tab { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: inherit; font: inherit; cursor: pointer; opacity: .65; }',
       '.cw-tab-on { opacity: 1; border-bottom-color: currentColor; }',
       '.cw-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px; }',
       // A flush body holds the preview iframe, so it must be a flex column of
@@ -147,6 +223,7 @@ window.__ModuleLoader__.load({
       '.cw-label { display: inline-flex; align-items: center; gap: 6px; opacity: .8; min-width: 76px; }',
       '.cw-input { height: 26px; width: 92px; padding: 0 8px; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; font: inherit; }',
       '.cw-select { height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; font: inherit; }',
+      '.cw-select:disabled { opacity: .45; cursor: default; }',
       '.cw-fieldset { border: 1px solid rgba(128,128,128,.25); border-radius: 8px; padding: 12px; margin: 0 0 14px; }',
       '.cw-legend { padding: 0 6px; font-size: 12px; opacity: .7; }',
       '.cw-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12px; }',
@@ -175,10 +252,27 @@ window.__ModuleLoader__.load({
       '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid rgba(128,128,128,.25); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
       '.cw-thumb { max-width: 100%; max-height: 260px; object-fit: contain; border: 1px solid rgba(128,128,128,.3); border-radius: 6px; background: rgba(128,128,128,.08); }',
       '.cw-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: #fff; }',
-      // The live toggle sits in the preview tab bar; `aria-pressed` carries the
-      // state so the label alone never has to be parsed by a reader.
-      '.cw-toggle { height: 24px; padding: 0 10px; border-radius: 6px; border: 1px solid rgba(128,128,128,.35); background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }',
-      '.cw-toggle[aria-pressed="true"] { background: rgba(128,128,128,.22); border-color: transparent; }',
+      // 待机手机壳：「游戏」页没运行时正文里唯一的东西。外形照 src/preview/device.ts 的真机壳
+      // （银边、黑屏、19.5:9；横屏刘海在左，竖屏刘海在顶部居中）。机身是实物，颜色写死，
+      // 不跟主题走；它四周的留白跟面板底色。尺寸按容器算（容器查询单位），侧栏多宽多高
+      // 都整只放得下，不启动任何进程。圆角、刘海、镜头都按机身高度缩放（--cw-idle-h），
+      // 窄侧栏里机身只有一百多像素高时不会缩成一颗药丸；机身够高时和运行起来的壳一样。
+      '.cw-idle { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; container-type: size; padding: 16px; }',
+      '.cw-idle-phone { --cw-idle-ratio: 2.1667; --cw-idle-h: min(calc(560px / var(--cw-idle-ratio)), calc(100cqw / var(--cw-idle-ratio)), 100cqh); --cw-idle-radius: clamp(14px, calc(var(--cw-idle-h) * 0.195), 39px); box-sizing: border-box; width: 100%; width: min(100cqw, calc(100cqh * var(--cw-idle-ratio))); max-width: 560px; aspect-ratio: var(--cw-idle-ratio); border-radius: calc(var(--cw-idle-radius) + 5px); padding: 5px; background: linear-gradient(160deg, #e8ecf2 0%, #b9c2cf 18%, #6f7a8a 48%, #aab4c2 76%, #e4e9f0 100%); box-shadow: 0 18px 48px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,255,255,.35), inset 0 0 2px 1px rgba(0,0,0,.25); }',
+      '.cw-idle-phone[data-orientation="portrait"] { --cw-idle-ratio: 0.4615; max-width: 100%; }',
+      '.cw-idle-screen { position: relative; box-sizing: border-box; width: 100%; height: 100%; border-radius: var(--cw-idle-radius); background: #000; color: #e8eef7; overflow: hidden; display: flex; align-items: center; justify-content: center; }',
+      '.cw-idle-camera { position: absolute; z-index: 4; pointer-events: none; background: #050608; border: 1px solid rgba(255,255,255,.10); box-shadow: 0 1px 3px rgba(0,0,0,.65), inset 0 0 0 1px rgba(0,0,0,.8); }',
+      '.cw-idle-phone[data-orientation="landscape"] .cw-idle-camera { left: 8px; top: 50%; transform: translateY(-50%); width: clamp(12px, 10%, 22px); height: clamp(24px, 34%, 132px); border-radius: 999px; }',
+      '.cw-idle-phone[data-orientation="portrait"] .cw-idle-camera { top: 10px; left: 50%; transform: translateX(-50%); width: clamp(40px, 40%, 140px); height: clamp(14px, 9%, 26px); border-radius: 999px; }',
+      '.cw-idle-lens { position: absolute; width: 36%; aspect-ratio: 1; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #26364d 0, #070a10 65%); }',
+      '.cw-idle-phone[data-orientation="landscape"] .cw-idle-lens { left: 50%; top: 22%; transform: translateX(-50%); }',
+      '.cw-idle-phone[data-orientation="portrait"] .cw-idle-lens { right: 12px; top: 50%; transform: translateY(-50%); }',
+      // 占位 logo：一圈缓慢转动的环，中间一个呼吸的播放键（动效在下面的 keyframes 里）。
+      // 换成动图文件后画的是 .cw-idle-logo-img，这两个类不再出现。
+      '.cw-idle-logo { width: 34%; max-width: 150px; aspect-ratio: 1; display: block; }',
+      '.cw-idle-logo-img { max-width: 60%; max-height: 60%; object-fit: contain; }',
+      // 构建失败卡排在手机壳上方时自己滚动，不把壳整个挤出画面。
+      '.cw-game-note { flex: 0 0 auto; max-height: 45%; overflow: auto; padding: 12px 14px 0; }',
       '.cw-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; max-height: 220px; overflow: auto; background: rgba(128,128,128,.1); border-radius: 6px; padding: 8px; }',
       '.cw-hint { opacity: .6; font-size: 12px; }',
       '.cw-empty { opacity: .55; font-size: 12px; padding: 12px 0; }',
@@ -187,7 +281,6 @@ window.__ModuleLoader__.load({
       // button that names the project and dims the path inside the workspace.
       '.cw-pick { display: flex; flex-direction: column; gap: 8px; min-width: 0; }',
       '.cw-pick-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
-      '.cw-pick-strip { padding: 10px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; }',
       '.cw-picks { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
       '.cw-pick-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(128,128,128,.25); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }',
       '.cw-pick-row:hover:not(:disabled) { background: rgba(128,128,128,.15); }',
@@ -212,6 +305,12 @@ window.__ModuleLoader__.load({
       '.cw-runline-log { flex: 1 1 100%; }',
       '.cw-tools-text { flex: 1 1 200px; min-width: 0; font-size: 12px; line-height: 1.5; }',
       '.cw-tools-title { font-weight: 600; font-size: 13px; }',
+      // 开启态那一行右端还要放下「项目：」下拉框，所以文字块不再撑满；侧栏窄到放不下时
+      // 项目下拉通常会换到第二行，开关跟着标题留在上面。
+      '.cw-tools[data-cw-tools="on"] .cw-tools-text { flex: 0 1 auto; }',
+      // 顶栏右端的项目下拉框。只列项目名，名字过长时省略，完整路径在悬浮提示里。
+      '.cw-proj { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }',
+      '.cw-proj-select { max-width: 200px; min-width: 0; text-overflow: ellipsis; }',
       '.cw-tools-sub { opacity: .75; word-break: break-all; }',
       '.cw-tools-path { opacity: .5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }',
       // 开关本体是一个带 role="switch" 的按钮；`aria-checked` 承载状态，读屏软件
@@ -227,8 +326,15 @@ window.__ModuleLoader__.load({
       // inputs room to shrink, and reclaim horizontal padding. `.cw-body-flush`
       // and `.cw-frame` are intentionally untouched: they form the flex chain
       // that keeps the live iframe/canvas at full height (see the note above).
+      // 占位 logo 的动效：只在系统允许动效时播放。
+      '@media (prefers-reduced-motion: no-preference) {'
+        + '.cw-idle-ring { animation: cw-idle-spin 7s linear infinite; transform-origin: 48px 48px; }'
+        + '.cw-idle-play { animation: cw-idle-pulse 1800ms ease-in-out infinite; transform-origin: 48px 48px; }'
+        + '}',
+      '@keyframes cw-idle-spin { to { transform: rotate(360deg); } }',
+      '@keyframes cw-idle-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }',
       '@container (max-width: 560px) {'
-        + '.cw-topbar, .cw-tabs, .cw-status, .cw-actions, .cw-runline, .cw-tools { padding-left: 8px; padding-right: 8px; }'
+        + '.cw-tabs, .cw-status, .cw-actions, .cw-runline, .cw-tools { padding-left: 8px; padding-right: 8px; }'
         + '.cw-status { gap: 6px; }'
         + '.cw-split { flex-direction: column; }'
         + '.cw-split-tree, .cw-split-preview { flex: 0 0 auto; width: 100%; max-height: 50%; border-left: 0; }'
@@ -551,33 +657,57 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** 标签页，按画出来的顺序；第一个也是默认停在的那一页。 */
+    const TABS = [['game', '游戏'], ['assets', '资源'], ['params', '参数']]
+    /** 游戏页「方向」下拉框的选项。 */
+    const ORIENTATIONS = [['landscape', '横屏'], ['portrait', '竖屏']]
+    /** 项目下拉框里「选择文件夹…」那一项的值：不会和任何真实路径撞上。 */
+    const PICK_FOLDER = '__pick_folder__'
+
     /**
      * The URL the preview iframe should load.
      *
-     * 实时模式指向手机壳（`/__device/`）：它把游戏包在两个交替的 iframe 里，负责输入映射，
-     * 并在资源变化时自动重建。Plain mode keeps the raw build output, which is what someone
-     * checking "did the build really produce this?" wants. Both live on the same
-     * origin as the preview server, so nothing here is cross-origin.
+     * 「运行」就是实时预览，没有模式切换：iframe 固定指向手机壳（`/__device/`），它把游戏
+     * 包在两个交替的 iframe 里，负责输入映射，并在资源变化时自动重建。手机壳与预览服务器
+     * 同源，不涉及跨域。
+     *
+     * @param orientation - 游戏页「方向」下拉框的当前值。竖屏时带上 `?orientation=portrait`，
+     *   手机壳就按竖屏起来；横屏是它的默认值，不带参数。
      */
-    function previewUrlOf(url, live) {
+    function previewUrlOf(url, orientation) {
       if (typeof url !== 'string' || url === '') return url
-      if (!live) return url
-      return url.endsWith('/') ? url + '__device/' : url + '/__device/'
+      const base = url.endsWith('/') ? url + '__device/' : url + '/__device/'
+      return orientation === 'portrait' ? base + '?orientation=portrait' : base
+    }
+
+    /** agent 起了预览或正在试玩时为真：面板据此自己切到预览。 */
+    function playtestWantsPreview(data) {
+      const playtest = data === null || data === undefined ? null : data.playtest
+      return playtest !== null && playtest !== undefined && (playtest.wantsShell === true || playtest.active === true)
+    }
+
+    /** 试玩进行中：面板的其余操作锁住，只留「停止 agent 会话」。 */
+    function playtestActive(data) {
+      return data !== null && data !== undefined && data.playtest !== null && data.playtest !== undefined && data.playtest.active === true
     }
 
     /** The whole workbench tab body. `sid` identifies the conversation, not the project. */
     function WorkbenchPage(props) {
       const sid = props && props.sid ? props.sid : null
+      const t = typeof props.t === 'function' ? props.t : key => COPY[key] || key
       const [state, setState] = useState(null)
       const [stateError, setStateError] = useState(null)
-      const [tab, setTab] = useState('params')
-      const [view, setView] = useState('panel')
+      // 'game' | 'assets' | 'params'。「游戏」排第一个，也是默认停在的那一页；预览就住在
+      // 它的正文里，所以不再有「预览接管整个面板」的视图。
+      const [tab, setTab] = useState('game')
+      // 游戏页「方向」下拉框的值：决定待机手机壳是横是竖，运行时经地址参数传给手机壳。
+      const [orientation, setOrientation] = useState('landscape')
       const [run, setRun] = useState(idleRun)
       const [runError, setRunError] = useState(null)
       const [now, setNow] = useState(Date.now())
-      // 实时模式把 iframe 切到手机壳：它负责输入映射，并在资源变化时自动重建。
-      // 关掉就是纯游戏页面——想核对原始构建产物时的逃生口。
-      const [live, setLive] = useState(true)
+      // agent 试玩的锁定态：Host 连不上时（stateFailures）先撤遮罩，别把人锁在面板外。
+      const [lockLost, setLockLost] = useState(false)
+      const stateFailures = React.useRef(0)
       // -- project picker: candidates listed from this session's workspace --
       // `projects` stays null until the first /projects answer, so the UI can
       // tell "not asked yet" from "asked, found nothing". `projectsError` is a
@@ -586,10 +716,6 @@ window.__ModuleLoader__.load({
       const [projects, setProjects] = useState(null)
       const [projectsError, setProjectsError] = useState(null)
       const [picking, setPicking] = useState(false)
-      // Whether the 切换 strip is expanded under the top bar. Collapsed by
-      // default: with a project selected the candidates are a one-off choice,
-      // not standing chrome.
-      const [switching, setSwitching] = useState(false)
       // 刚被取消的构建 id：Host 那边要过一会儿才把任务标成结束，这期间对账不能再把
       // 它当成在途构建捡回来。
       const [cancelledId, setCancelledId] = useState(null)
@@ -633,6 +759,16 @@ window.__ModuleLoader__.load({
       // -- /state: the chrome, and the fallback source of truth for preview --
       // 带 `sid`：工具开关是工作区级的，而它属于哪个工作区只有 Host 能从会话头上
       // 解析出来。tab 跨会话保活，换了会话往往就是换了工作区，所以 `sid` 一变就要重拉。
+      //
+      // agent 起了预览或开始试玩的那一刻，面板自己切到「游戏」页，用户不必再点；只切这一次：
+      // 等待期里用户切到别的标签页是有意的，不该被定时轮询无声拉回去。
+      const wantsRef = React.useRef(false)
+      const notePlaytest = useCallback((data) => {
+        const wants = playtestWantsPreview(data)
+        if (wants && !wantsRef.current) setTab('game')
+        wantsRef.current = wants
+      }, [])
+
       const loadState = useCallback(async () => {
         const seq = ++stateSeq.current
         try {
@@ -640,14 +776,20 @@ window.__ModuleLoader__.load({
           if (seq !== stateSeq.current) return null
           setState(data)
           setStateError(null)
+          setLockLost(false)
+          stateFailures.current = 0
           adoptRun(data)
+          notePlaytest(data)
           return data
         } catch (error) {
           if (seq !== stateSeq.current) return null
           setStateError(error)
+          // Host 连着三次答不上来：锁可能早就撤了，不能让人对着一块点不动的面板。
+          stateFailures.current += 1
+          if (stateFailures.current >= 3) setLockLost(true)
           return null
         }
-      }, [sid, adoptRun])
+      }, [sid, adoptRun, notePlaytest])
 
       /** 采用一份由 POST 直接带回的 /state（`/project`、`/tools` 的响应就是它），并作废更早发出的 GET。 */
       const applyState = useCallback((data) => {
@@ -655,7 +797,8 @@ window.__ModuleLoader__.load({
         setState(data)
         setStateError(null)
         adoptRun(data)
-      }, [adoptRun])
+        notePlaytest(data)
+      }, [adoptRun, notePlaytest])
 
       useEffect(() => {
         installStyles()
@@ -683,6 +826,71 @@ window.__ModuleLoader__.load({
         }
       }, [loadState])
 
+      // -- agent 试玩的对账 ----------------------------------------------------
+      // 没有推送，只能定时问（见 AGENT_POLL_MS）。页面不可见时跳过：切回来时上面那个
+      // focus / visibilitychange 监听会对一次账，隐藏期间问也没人看。
+      useEffect(() => {
+        const timer = timers.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          void loadState()
+        }, AGENT_POLL_MS)
+        return () => timers.clearInterval(timer)
+      }, [loadState])
+
+      // -- POST /playtest/stop：试玩期间面板唯一的出口 --------------------------
+      const stopPlaytest = useCallback(async () => {
+        setRunError(null)
+        try {
+          await api('/playtest/stop', { method: 'POST', body: {} })
+        } catch (error) {
+          setRunError(error)
+        }
+        loadState()
+      }, [loadState])
+
+      // -- 锁定态的收尾 ---------------------------------------------------------
+      // 锁住时鼠标点在操作区上只看到 not-allowed，所以点一下让横幅闪一下，说明原因就在那儿。
+      const [lockFlash, setLockFlash] = useState(0)
+      useEffect(() => {
+        if (lockFlash === 0) return undefined
+        const timer = timers.setTimeout(() => setLockFlash(0), 700)
+        return () => timers.clearTimeout(timer)
+      }, [lockFlash])
+      const stopRef = React.useRef(null)
+      const locked = playtestActive(state) && !lockLost
+      /** 遮罩只挡得住鼠标：键盘也得挡。Tab 只去唯一的出口，别的键到了被遮住的操作区就停下。 */
+      const guardKeys = (event) => {
+        if (!locked) return
+        const target = event.target
+        const inBanner = target !== null && target !== undefined && typeof target.closest === 'function'
+          && target.closest('.cw-agent-banner') !== null
+        if (event.key === 'Tab') {
+          event.preventDefault()
+          if (stopRef.current !== null) stopRef.current.focus()
+          return
+        }
+        if (inBanner) return
+        event.preventDefault()
+        event.stopPropagation()
+      }
+
+      // 试玩结束时在动作行留一句：用户刚被锁了一阵，得知道现在能操作了、为什么解锁。
+      const wasActive = React.useRef(false)
+      const [endedNote, setEndedNote] = useState(null)
+      useEffect(() => {
+        const playtest = state !== null && state !== undefined && state.playtest !== null && state.playtest !== undefined ? state.playtest : null
+        const active = playtest !== null && playtest.active === true
+        if (wasActive.current && !active && playtest !== null) {
+          const reason = playtest.lastReason === 'user' ? '（已手动停止）' : playtest.lastReason === 'idle' ? '（agent 已停止操作）' : ''
+          setEndedNote(t('playtestEnded') + reason)
+          wasActive.current = active
+          const timer = timers.setTimeout(() => setEndedNote(null), 6000)
+          return () => timers.clearTimeout(timer)
+        }
+        wasActive.current = active
+        return undefined
+      }, [state, t])
+
       // -- GET /projects: what this session's workspace offers --------------
       // Never clears `projects` on failure: a transient listing error should
       // leave the previous candidates on screen behind the error bar, not make
@@ -707,7 +915,6 @@ window.__ModuleLoader__.load({
         try {
           await api('/preview/stop', { method: 'POST', body: {} })
           setRun(idleRun())
-          setView('panel')
           loadState()
         } catch (error) {
           setRunError(error)
@@ -736,8 +943,6 @@ window.__ModuleLoader__.load({
           setStateError(null)
           adoptRun(data)
           setProjectsError(null)
-          // Collapse the 切换 strip: the choice is made, so the candidates go away.
-          setSwitching(false)
           if (run.phase !== 'idle') void stopPreview()
           loadState()
           if (session) loadProjects(session)
@@ -786,11 +991,11 @@ window.__ModuleLoader__.load({
       // -- one-second clock, only while a build is running ------------------
       useEffect(() => {
         if (run.phase !== 'building') return undefined
-        const timer = setInterval(() => setNow(Date.now()), 1000)
-        return () => clearInterval(timer)
+        const timer = timers.setInterval(() => setNow(Date.now()), 1000)
+        return () => timers.clearInterval(timer)
       }, [run.phase])
 
-      // -- serve the fresh build, then switch to the preview ----------------
+      // -- serve the fresh build, then switch to the 游戏 tab ----------------
       const openPreview = useCallback(async (platform, epoch) => {
         const data = await api('/preview', { method: 'POST', body: { platform } })
         if (epoch !== startEpoch.current) {
@@ -803,7 +1008,7 @@ window.__ModuleLoader__.load({
           url: data.url,
           port: data.port,
         }))
-        setView('preview')
+        setTab('game')
         loadState()
         return data
       }, [loadState])
@@ -827,7 +1032,6 @@ window.__ModuleLoader__.load({
         const epoch = startEpoch.current
         setRun(idleRun())
         setCancelledId(null)
-        setView('panel')
         try {
           if (kind === 'build') {
             const started = await api('/build', { method: 'POST', body: {} })
@@ -853,7 +1057,7 @@ window.__ModuleLoader__.load({
               url: data.url,
               port: data.port,
             }))
-            setView('preview')
+            setTab('game')
             loadState()
             return
           }
@@ -901,7 +1105,6 @@ window.__ModuleLoader__.load({
         // 停引擎前发出的启动请求回来后不该再把预览立起来
         startEpoch.current += 1
         setRun(idleRun())
-        setView('panel')
         loadState()
       }, [loadState])
 
@@ -917,7 +1120,6 @@ window.__ModuleLoader__.load({
           return
         }
         setRun(idleRun())
-        setView('panel')
       }, [run.phase, stopPreview])
 
       // -- 关闭态的「开启并让 agent 安装环境」：先为本工作区开启 ------------------
@@ -954,6 +1156,8 @@ window.__ModuleLoader__.load({
         const epoch = typeof run.epoch === 'number' ? run.epoch : startEpoch.current
         let stopped = false
         let timer = null
+        // /build/status 连续失败的次数；请求成功一次就归零。
+        let failures = 0
 
         const tick = async () => {
           let data
@@ -961,21 +1165,24 @@ window.__ModuleLoader__.load({
             data = await api('/build/status?taskId=' + encodeURIComponent(taskId))
           } catch (error) {
             if (stopped) return
-            if (timer !== null) clearInterval(timer)
+            failures += 1
+            if (failures < STATUS_FAILURES) return
+            if (timer !== null) timers.clearInterval(timer)
             setRun(previous => Object.assign({}, previous, {
               phase: 'failed',
               exitCode: null,
-              errorLine: error.message,
+              errorLine: `${error.message} (gave up after ${STATUS_FAILURES} consecutive /build/status failures)`,
               logPath: null,
             }))
             return
           }
           if (stopped) return
+          failures = 0
           const task = data && data.task ? data.task : null
           if (task === null) return
           if (task.phase === 'running' || task.phase === 'queued') return
 
-          if (timer !== null) clearInterval(timer)
+          if (timer !== null) timers.clearInterval(timer)
           if (task.phase === 'success') {
             // 「构建」到此为止：只报结果，不起预览。
             if (mode === 'build') {
@@ -1002,11 +1209,11 @@ window.__ModuleLoader__.load({
           loadState()
         }
 
-        timer = setInterval(tick, POLL_MS)
+        timer = timers.setInterval(tick, POLL_MS)
         tick()
         return () => {
           stopped = true
-          if (timer !== null) clearInterval(timer)
+          if (timer !== null) timers.clearInterval(timer)
         }
       }, [run.phase, run.taskId, run.mode, openPreview, loadState])
 
@@ -1016,29 +1223,28 @@ window.__ModuleLoader__.load({
       // `/state` is what makes the status bar follow those rebuilds; it stops
       // the moment the preview closes.
       useEffect(() => {
-        if (view !== 'preview' || run.phase !== 'ready') return undefined
+        if (tab !== 'game' || run.phase !== 'ready') return undefined
         let stopped = false
-        const timer = setInterval(() => {
+        const timer = timers.setInterval(() => {
           if (!stopped) void loadState()
         }, POLL_MS)
         return () => {
           stopped = true
-          clearInterval(timer)
+          timers.clearInterval(timer)
         }
-      }, [view, run.phase, loadState])
+      }, [tab, run.phase, loadState])
 
       // -- 没选项目时对账 ------------------------------------------------------
       // 「创建项目」只是把提示词放进输入框，项目是 agent 在对话里建出来的，面板收不到
       // 推送（浏览器半与 Host 之间只有 HTTP）。低频问一次 /state，建好后面板自己跟上。
       useEffect(() => {
         if (!toolsOn || state === null || state.project !== null) return undefined
-        const timer = setInterval(() => {
+        const timer = timers.setInterval(() => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
           void loadState()
         }, NO_PROJECT_POLL_MS)
-        // 测试宿主里 setInterval 返回的是 Node 的 Timeout：不 unref 会拖住进程退出。
-        if (timer !== null && typeof timer.unref === 'function') timer.unref()
-        return () => clearInterval(timer)
+        timers.unref(timer)
+        return () => timers.clearInterval(timer)
       }, [toolsOn, state === null ? null : state.project, loadState])
 
       // -- 把 Host 报的在途构建接回来 -----------------------------------------
@@ -1083,9 +1289,10 @@ window.__ModuleLoader__.load({
               ? '失败'
               : '空闲'
 
-      // One prop bundle for both picker mounts (top-bar strip and empty state).
-      // Rebuilt every render on purpose: the callbacks close over the current
-      // sid, and the listing is whatever the last /projects answer said.
+      // One prop bundle for the project dropdown in the top bar and the picker
+      // in the empty state. Rebuilt every render on purpose: the callbacks close
+      // over the current sid, and the listing is whatever the last /projects
+      // answer said.
       const pickerProps = {
         sid,
         projects,
@@ -1110,129 +1317,178 @@ window.__ModuleLoader__.load({
         sessionId: props.sessionId === undefined ? sid : props.sessionId,
       }
 
-      // 开关开启且已选项目：只有这时才有动作区和 tab。
+      // 开关开启且已选项目：只有这时才有 tab 和「游戏」页的那一行。
       const hasProject = toolsOn && state !== null && state.project !== null
-      const showPreview = view === 'preview' && run.phase === 'ready' && run.url ? true : false
+      const onGame = hasProject && tab === 'game'
+      // 「游戏」页正在显示预览：正文整块给 iframe，错误条没地方放，改画在上面的槽位里。
+      const showPreview = onGame && run.phase === 'ready' && run.url ? true : false
+      // 构建是整个面板的事：人切到别的标签页去了，进度行照样要看得见。
+      const showGameBar = hasProject && (onGame || run.phase === 'building')
 
       return h(
         'div',
-        { className: 'cw-root' },
+        // 锁定期间的键盘守门挂在根节点的捕获阶段：焦点落在面板里时，Tab 只去横幅上的出口。
+        { className: 'cw-root', onKeyDownCapture: guardKeys },
+        // 槽位 0-6 包成一层：agent 试玩期间的锁定遮罩只盖这一层（操作区），不盖预览 iframe。
+        h('div', { className: 'cw-agent-chrome' },
 
-        // 下面每个孩子固定占一个位置，没有内容时放 null。这不是为了好看：环境卡要在
-        // 开关翻过来时保住自己的状态——「开启并让 agent 安装环境」点了以后，面板从
-        // 关闭态变成开启态，安装按钮那句「已填入输入框」得留到那之后。
-        //
-        // 槽位 0：没有会话。header 按钮只在会话里有，所以这是个边角情况。
-        sid === null
-          ? h('div', { className: 'cw-empty' }, '请打开一个会话后再使用 Cocos 工作台。')
-          : null,
+          // 下面每个孩子固定占一个位置，没有内容时放 null。这不是为了好看：环境卡要在
+          // 开关翻过来时保住自己的状态——「开启并让 agent 安装环境」点了以后，面板从
+          // 关闭态变成开启态，安装按钮那句「已填入输入框」得留到那之后。
+          //
+          // 槽位 0：没有会话。header 按钮只在会话里有，所以这是个边角情况。
+          sid === null
+            ? h('div', { className: 'cw-empty' }, '请打开一个会话后再使用 Cocos 工作台。')
+            : null,
 
-        // 槽位 1：① 开关区。面板最上面，任何状态之下都在：它是工作区级的设置，不属于
-        // 「参数」也不属于「资源」。旧版 Host 的 /state 没有 `tools` 字段，那种情况下
-        // 什么都不画。
-        state !== null && tools !== null
-          ? h(ToolsBar, {
-            tools: tools,
-            sid: sid,
-            t: props.t,
-            onState: applyState,
-            onTurnedOff: afterTurnedOff,
-            onStopped: afterEngineStop,
-          })
-          : null,
+          // 槽位 1：① 开关区。面板最上面，任何状态之下都在：它是工作区级的设置，不属于
+          // 「参数」也不属于「资源」。旧版 Host 的 /state 没有 `tools` 字段，那种情况下
+          // 什么都不画。
+          state !== null && tools !== null
+            ? h(ToolsBar, {
+              tools: tools,
+              sid: sid,
+              t: props.t,
+              onState: applyState,
+              onTurnedOff: afterTurnedOff,
+              onStopped: afterEngineStop,
+              // 项目栏并进这一行的右端：只在开启且已选项目时画。没选项目时选择器在下面的
+              // 无项目卡片里，两处只留一个。
+              projectSelect: hasProject
+                ? h(ProjectSelect, {
+                    projects: projects,
+                    picking: picking,
+                    sid: sid,
+                    currentPath: state.project,
+                    currentName: state.projectName === null || state.projectName === undefined ? null : state.projectName,
+                    onPick: () => pickFolder(sid),
+                    onChoose: path => chooseProject(path, sid),
+                  })
+                : null,
+            })
+            : null,
 
-        // 槽位 2：加载态，以及面板视图之外的错误条（预览视图是整块 iframe，没地方放）。
-        // 用不撑满高度的外框：预览视图里出了错误条，也不能和 iframe 平分高度。
-        state === null || ((stateError !== null || runError !== null) && !(hasProject && !showPreview))
-          ? h('div', { className: 'cw-envbody' },
-            h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
-            h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
-            state === null && stateError !== null
-              ? h('div', { className: 'cw-empty' }, '工作台数据加载失败，上面的错误说明了原因。')
-              : null,
-            state === null && stateError === null
-              ? h('div', { className: 'cw-empty' }, '加载中…')
-              : null,
-          )
-          : null,
+          // 槽位 2：加载态，以及「游戏」页的错误条（那一页的正文是手机壳或整块 iframe，
+          // 没地方放）。用不撑满高度的外框：出了错误条，也不能和手机壳平分高度。
+          // 已选项目后，项目相关的错误（目录选择器不可用、换项目被 Host 拒绝）没有选择器
+          // 可住了，也在这里显示；没选项目时它们显示在无项目卡的选择器里，不重复。
+          state === null || ((stateError !== null || runError !== null) && !(hasProject && !onGame))
+            || (projectsError !== null && hasProject)
+            ? h('div', { className: 'cw-envbody' },
+              // 「参数」「资源」两页的正文里已经画了这两条错误条；这时上面只多画项目错误那一条。
+              hasProject && !onGame
+                ? null
+                : h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
+              hasProject && !onGame
+                ? null
+                : h(ErrorBar, { error: runError, onDismiss: () => setRunError(null) }),
+              hasProject
+                ? h(ErrorBar, { error: projectsError, onDismiss: () => setProjectsError(null) })
+                : null,
+              state === null && stateError !== null
+                ? h('div', { className: 'cw-empty' }, '工作台数据加载失败，上面的错误说明了原因。')
+                : null,
+              state === null && stateError === null
+                ? h('div', { className: 'cw-empty' }, '加载中…')
+                : null,
+            )
+            : null,
 
-        // 槽位 3：开启但没选项目。选择器只在这里画一次。
-        toolsOn && state !== null && state.project === null
-          ? h(NoProject, { state: state, picker: pickerProps, prompt: promptProps })
-          : null,
+          // 槽位 3：开启但没选项目。选择器只在这里画一次。
+          toolsOn && state !== null && state.project === null
+            ? h(NoProject, { state: state, picker: pickerProps, prompt: promptProps })
+            : null,
 
-        // 槽位 4：环境卡。关闭态它是正文里唯一的东西；开启后只在缺件时出现，有项目
-        // 时排在动作区上面——环境坏了，「运行」点了也是失败，得先把安装入口摆出来。
-        // 工作区解析不出来时开关开不了（禁用），安装按钮也跟着禁用并说明同一个原因：
-        // 它要做的第一件事就是开开关。
-        state !== null
-          ? h(EnvCard, {
-            state: state,
-            expanded: !toolsOn,
-            prompt: promptProps,
-            onEnable: toolsOn || toolsBlocked ? null : enableTools,
-            blocked: toolsBlocked ? (toolsReason === '' ? '无法确定本会话所属的工作区，暂不能开启。' : toolsReason) : null,
-          })
-          : null,
+          // 槽位 4：环境卡。关闭态它是正文里唯一的东西；开启后只在缺件时出现，有项目
+          // 时排在标签行上面——环境坏了，「运行」点了也是失败，得先把安装入口摆出来。
+          // 工作区解析不出来时开关开不了（禁用），安装按钮也跟着禁用并说明同一个原因：
+          // 它要做的第一件事就是开开关。
+          state !== null
+            ? h(EnvCard, {
+              state: state,
+              expanded: !toolsOn,
+              prompt: promptProps,
+              onEnable: toolsOn || toolsBlocked ? null : enableTools,
+              blocked: toolsBlocked ? (toolsReason === '' ? '无法确定本会话所属的工作区，暂不能开启。' : toolsReason) : null,
+            })
+            : null,
 
-        // 槽位 5：② 动作区。切换条夹在标题行和动作行之间，由 ProjectBar 自己画。
-        hasProject
-          ? h(ProjectBar, {
-            state: state,
-            run: run,
-            view: view,
-            live: live,
-            elapsed: elapsed,
-            switching: switching,
-            picking: picking,
-            sid: sid,
-            platformSaving: platformSaving,
-            picker: h(ProjectPicker, pickerProps),
-            onToggleSwitching: () => setSwitching(open => !open),
-            onRun: () => startTask('run'),
-            onBuild: () => startTask('build'),
-            onCancel: cancelBuild,
-            onRerun: () => startTask('run', true),
-            onStop: stopPreview,
-            onBack: () => setView(view === 'preview' ? 'panel' : 'preview'),
-            onLive: () => setLive(on => !on),
-            onPlatform: changePlatform,
-          })
-          : null,
+          // 槽位 5：tab。顺序是「游戏」「资源」「参数」。预览就住在「游戏」页里，所以 tab 行
+          // 任何状态下都画——不再有「预览接管整个面板」的视图。
+          hasProject
+            ? h('div', { className: 'cw-tabs' },
+                ...TABS.map(([id, label]) => {
+                  // 构建失败卡只画在「游戏」页：人停在别的标签页时，标签上给个红点指路。
+                  const failedElsewhere = id === 'game' && tab !== 'game' && run.phase === 'failed'
+                  return h('button', {
+                    key: id,
+                    className: tab === id ? 'cw-tab cw-tab-on' : 'cw-tab',
+                    type: 'button',
+                    title: failedElsewhere ? '构建失败，点开查看原因' : null,
+                    onClick: () => setTab(id),
+                  }, label, failedElsewhere
+                    ? h('span', { className: 'cw-dot cw-dot-failed', 'aria-hidden': 'true' })
+                    : null)
+                }),
+              )
+            : null,
 
-        // 槽位 6：③ tab。只在面板视图里：预览要整块高度，不与 tab 行分。
-        hasProject && !showPreview
-          ? h('div', { className: 'cw-tabs' },
-            h('button', {
-              className: tab === 'params' ? 'cw-tab cw-tab-on' : 'cw-tab',
-              type: 'button',
-              onClick: () => setTab('params'),
-            }, '参数'),
-            h('button', {
-              className: tab === 'assets' ? 'cw-tab cw-tab-on' : 'cw-tab',
-              type: 'button',
-              onClick: () => setTab('assets'),
-            }, '资源'),
-          )
-          : null,
+          // 槽位 6：「游戏」页的那一行——运行 / 构建 / 平台 / 方向，或运行中的控制。
+          // 它排在遮罩范围内（agent 试玩期间这些按钮也点不得）；正文里的手机壳在外面。
+          showGameBar
+            ? h(GameBar, {
+                state: state,
+                run: run,
+                elapsed: elapsed,
+                orientation: orientation,
+                platformSaving: platformSaving,
+                onRun: () => startTask('run'),
+                onBuild: () => startTask('build'),
+                onCancel: cancelBuild,
+                onRerun: () => startTask('run', true),
+                onStop: stopPreview,
+                onPlatform: changePlatform,
+                onOrientation: setOrientation,
+                playtest: state !== null && state.playtest !== null && state.playtest !== undefined ? state.playtest : null,
+                endedNote: endedNote,
+                t: t,
+              })
+            : null,
 
-        // 槽位 7：正文。预览视图给 iframe 整块高度；面板视图是参数、资源和失败卡。
-        hasProject && showPreview
+          // agent 试玩期间的锁定遮罩：整块盖住操作区，而不是逐个禁用按钮——面板的操作入口有
+          // 十几处，漏一个就是让真人插手 agent 的测试。预览 iframe 不在盖住的范围里：画面里的
+          // 输入由壳自己拦并提示，壳里的「停止」也点得到。
+          locked
+            ? h('div', { className: 'cw-agent-lock', onClick: () => setLockFlash(n => n + 1) },
+                h('div', { className: 'cw-agent-banner', role: 'status', 'data-flash': lockFlash === 0 ? 'false' : 'true' },
+                  h('span', { className: 'cw-dot cw-dot-agent', 'aria-hidden': 'true' }),
+                  h('span', null, t('playtestLocked')),
+                  h('span', { className: 'cw-agent-note' }, t('playtestIdleNote')),
+                  h('span', { className: 'cw-spacer' }),
+                  h('button', { ref: stopRef, className: 'cw-btn cw-btn-sm cw-btn-primary cw-agent-stop', type: 'button', onClick: stopPlaytest }, t('playtestStop'))))
+            : null,
+        ),
+
+        // 槽位 7：正文。「游戏」页给 iframe 整块高度，没运行时是待机手机壳；「参数」「资源」
+        // 两页是表单和文件树。
+        onGame
           ? h('div', { className: 'cw-body cw-body-flush' },
-            h('iframe', {
-              className: 'cw-frame',
-              // `key` forces a fresh document when the mode changes: the engine
-              // reads its touch capability once at module init, so reusing the
-              // element would keep whatever it decided on first load.
-              key: live ? 'live' : 'plain',
-              src: previewUrlOf(run.url, live),
-              title: live ? 'Cocos 实时预览' : 'Cocos preview',
-              // `allow-same-origin` is load-bearing: without it the frame gets an
-              // opaque origin, the engine's canvas comes up 0x0 and `cc` never
-              // initialises (measured with headless Edge). Keep it.
-              sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals',
-            }),
-          )
+              // 构建失败卡排在手机壳上方：运行按钮就在这一页，失败的原因也得在这一页。
+              run.phase === 'failed'
+                ? h('div', { className: 'cw-game-note' }, h(RunFailure, { run }))
+                : null,
+              showPreview
+                ? h('iframe', {
+                    className: 'cw-frame',
+                    src: previewUrlOf(run.url, orientation),
+                    title: 'Cocos 实时预览',
+                    // `allow-same-origin` is load-bearing: without it the frame gets an
+                    // opaque origin, the engine's canvas comes up 0x0 and `cc` never
+                    // initialises (measured with headless Edge). Keep it.
+                    sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals',
+                  })
+                : h(IdlePhone, { orientation: orientation }),
+            )
           : hasProject
             ? h('div', { className: 'cw-body' },
               h(ErrorBar, { error: stateError, onDismiss: () => setStateError(null) }),
@@ -1245,9 +1501,6 @@ window.__ModuleLoader__.load({
                 : null,
               tab === 'assets'
                 ? h(AssetsPage, { key: state.project, state })
-                : null,
-              run.phase === 'failed'
-                ? h(RunFailure, { run })
                 : null,
             )
             : null,
@@ -1275,10 +1528,10 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Cocos AI 工具开关：工作区级的「要不要把 14 个 cocos_* 工具交给模型」。
+     * Cocos AI 工具开关：工作区级的「要不要把 15 个 cocos_* 工具交给模型」。
      *
      * 它是整个工作台的总闸，所以住在面板最上面：关着的时候页面只画环境卡（见
-     * `WorkbenchPage`），开了才有项目、动作区和 tab。
+     * `WorkbenchPage`），开了才有项目下拉框、tab 和「游戏」页。
      *
      * 它只画 Host 算好的 `state.tools`，自己不推导任何一位——`enabled` 是「模型现在
      * 看不看得到」的最终答案，客户端重新推一遍迟早会与 Host 不一致。写入只有两条路：
@@ -1293,6 +1546,8 @@ window.__ModuleLoader__.load({
      * @param props.tools - `/state` 的 `tools` 字段。
      * @param props.sid - 当前会话 id，Host 靠它解析工作区。
      * @param props.t - locale 查找；缺席时退回内置文案。
+     * @param props.projectSelect - 这一行右端的「项目：」下拉框（一个元素）。页面只在开启
+     *   且已选项目时才传；关闭态这一行只有开关。
      * @param props.onState - 收到新的 `/state` 时调用（`POST /tools` 的响应就是它）。
      * @param props.onTurnedOff - 开关从开到关之后调用：页面据此收掉不再显示的预览。
      * @param props.onStopped - 引擎停掉之后调用，让预览状态回到 idle。
@@ -1397,6 +1652,14 @@ window.__ModuleLoader__.load({
             title: t('more'),
           }, '⋯')
           : null,
+        // 项目栏并进这一行的右端，和开关隔开。页面只在开启且已选项目时才把它传进来：
+        // 项目跟着开关走，关闭态右半边什么都不画。
+        props.projectSelect !== null && props.projectSelect !== undefined
+          ? h('span', { className: 'cw-spacer' })
+          : null,
+        props.projectSelect !== null && props.projectSelect !== undefined
+          ? props.projectSelect
+          : null,
         on && moreOpen
           ? h('div', { className: 'cw-tools-more' },
             h('button', {
@@ -1415,8 +1678,9 @@ window.__ModuleLoader__.load({
     /**
      * The project picker: 「选择文件夹…」 plus the candidates the Host listed.
      *
-     * One component serves both entry points — the top bar's 切换 strip when a
-     * project is already selected, and the empty state when none is. It renders
+     * It serves the empty state, before any project is selected; once a project
+     * is chosen, switching goes through the top bar's「项目：」dropdown (see
+     * `ProjectSelect`). It renders
      * what the Host answered and never filters, ranks or resolves anything
      * itself: the candidates come from GET /projects, the validation happens in
      * POST /project, and the choice lives in session memory. Nothing here is
@@ -1704,7 +1968,7 @@ window.__ModuleLoader__.load({
         '',
         '## 下载规则',
         '- 直连 GitHub 很慢且不稳定（实测 50–60 KB/s，raw.githubusercontent.com 经常拒绝连接）。',
-        '- 有 cocos_fetch 工具就一律用它：传地址和目标路径，它自己挑镜像、校验大小、失败换下一个。',
+        '- 有 cocos_fetch 工具就一律用它：传地址和目标路径，它自己挑线路、校验、失败换下一个；归档和可执行文件不带 expectedSha256 时它只走直连。',
         '- 没有就先直连；低于 200 KB/s 或连不上时，在地址前加镜像前缀重试，依次换',
         '  https://gh-proxy.com/  https://ghproxy.monkeyray.net/  https://git.tangbai.cc/  https://ghfast.top/',
         '  镜像只认 https://github.com/<owner>/<repo>/archive/refs/tags/<tag>.zip 这种地址，不认 codeload.github.com。',
@@ -1989,8 +2253,8 @@ window.__ModuleLoader__.load({
       // be used again without a reload.
       useEffect(() => {
         if (status !== 'ready') return undefined
-        const timer = setTimeout(() => setStatus('idle'), 2000)
-        return () => clearTimeout(timer)
+        const timer = timers.setTimeout(() => setStatus('idle'), 2000)
+        return () => timers.clearTimeout(timer)
       }, [status])
 
       const code = typeof props.code === 'string' ? props.code : 'prompt'
@@ -2207,7 +2471,7 @@ window.__ModuleLoader__.load({
      * 时候它保得住自己的状态：
      *
      * - 关闭态：它是正文里唯一的东西；安装按钮会先为本工作区开启工具。
-     * - 开启、缺件：同样整张展开。没有项目时排在无项目卡后面；有项目时排在动作区
+     * - 开启、缺件：同样整张展开。没有项目时排在无项目卡后面；有项目时排在标签行
      *   前面——环境坏了，「运行」点了也是失败，得先把安装入口摆出来。
      * - 开启、环境完整：什么都不画。引擎和 CLI 的版本在状态条里已经有了一份。
      */
@@ -2295,118 +2559,172 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * ② 动作区：项目名一行，加上随运行状态变化的第二行。
+     * 「游戏」页的那一行，随运行状态换样子：
      *
-     * 只在「开关开启且已选项目」时由页面挂载。第二行有三种样子：
-     *
-     * - 没在跑：平台选择 +「构建」+「运行」。平台是会话级设置，和这两个按钮直接相关，
-     *   所以放在同一行，而不是藏在一个要点「保存」的表单里。
      * - 构建中：进度 + 看日志 + 取消。
-     * - 预览中：运行状态 +「参数」「实时」「重新运行」「停止」。
+     * - 运行中：运行状态 +「重新运行」「停止」。
+     * - 没在跑（靠左排）：「▶ 运行」「构建」，然后是平台和方向两个下拉框。平台是会话级
+     *   设置，和这两个按钮直接相关，所以放在同一行，而不是藏在一个要点「保存」的表单里。
      *
-     * 「切换」展开的候选条夹在两行之间，与无项目时用的是同一个 ProjectPicker。
+     * 只在「开关开启且已选项目」时由页面挂载。构建中的进度行在别的标签页也画（见
+     * `WorkbenchPage`）：构建是整个面板的事。
+     *
+     * @param props.orientation - 「方向」下拉框的当前值，`'landscape'` 或 `'portrait'`。
      */
-    function ProjectBar(props) {
+    function GameBar(props) {
       const state = props.state
       const run = props.run
-      const building = run.phase === 'building'
-      const ready = run.phase === 'ready' && run.url ? true : false
-      const inPreview = props.view === 'preview'
-      const switching = props.switching === true
-      // 环境缺件时构建必然失败：按钮先禁用，安装入口已经排在动作区上面了。
-      const envMissing = missingHalves(state).length > 0
+      const t = typeof props.t === 'function' ? props.t : key => COPY[key] || key
+      if (run.phase === 'building') {
+        // 进度行自己就是那一行（根元素带 cw-runline），外面不再包一层。
+        return h(BuildProgress, { run: run, elapsed: props.elapsed, onCancel: props.onCancel })
+      }
+      if (run.phase === 'ready' && run.url) {
+        return h('div', { className: 'cw-actions' },
+          h('span', { className: 'cw-dot cw-dot-ready', 'aria-hidden': 'true' }),
+          h('span', { className: 'cw-runstate' }, '运行中' + (run.port !== null ? ' :' + run.port : '')),
+          // agent 正在这个预览里试玩：角标说明画面为什么会自己动；刚结束的那几秒则说明已解锁。
+          props.playtest !== null && props.playtest.active === true
+            ? h('span', { className: 'cw-tag cw-tag-agent' },
+                t('playtestBadge') + (props.playtest.step > 0 ? ' · ' + props.playtest.step : ''))
+            : props.endedNote
+              ? h('span', { className: 'cw-tag cw-tag-agent' }, props.endedNote)
+              : null,
+          h('span', { className: 'cw-spacer' }),
+          // 「重新运行」带着 force：产物再新鲜也重新构建。不带的话它只是重启预览，
+          // 和按钮的名字对不上。
+          h('button', { className: 'cw-btn', type: 'button', onClick: props.onRerun, title: '重新构建并启动预览' }, '↻ 重新运行'),
+          h('button', { className: 'cw-btn', type: 'button', onClick: props.onStop, title: '关闭预览服务器' }, '■ 停止'),
+        )
+      }
 
+      // 环境缺件时构建必然失败：按钮先禁用，安装入口已经排在上面的环境卡里了。
+      const envMissing = missingHalves(state).length > 0
+      const busy = props.platformSaving === true
       // 平台清单以 Host 的为准；/state 报的当前平台不在清单里（CLI 认的自定义 id）时
       // 补一项，受控 select 才不会显示成一个空选项。
       const platforms = state !== null && Array.isArray(state.platforms) ? state.platforms.slice() : []
       const current = state !== null && typeof state.platform === 'string' ? state.platform : ''
       if (current !== '' && platforms.indexOf(current) === -1) platforms.unshift(current)
 
-      let second = null
-      if (building) {
-        // 进度行自己就是那一行（根元素带 cw-runline），外面不再包一层。
-        second = h(BuildProgress, { run: run, elapsed: props.elapsed, onCancel: props.onCancel })
-      } else if (ready) {
-        second = h('div', { className: 'cw-actions' },
-          // 「返回」回到面板视图（上次停在哪个 tab 就回哪个）；「回到预览」是在面板
-          // 内嵌的 iframe 里看，与旁边「打开预览 ↗」（新标签页）不是一回事。
-          inPreview
-            ? h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: props.onBack }, '‹ 返回')
-            : h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: props.onBack }, '回到预览'),
-          h('span', { className: 'cw-dot cw-dot-ready', 'aria-hidden': 'true' }),
-          h('span', { className: 'cw-runstate' }, '运行中' + (run.port !== null ? ' :' + run.port : '')),
-          h('a', {
-            className: 'cw-link',
-            href: previewUrlOf(run.url, props.live),
-            target: '_blank',
-            rel: 'noreferrer',
-          }, '打开预览 ↗'),
-          h('span', { className: 'cw-spacer' }),
-          h('button', {
-            className: 'cw-toggle',
-            type: 'button',
-            'aria-pressed': props.live ? 'true' : 'false',
-            onClick: props.onLive,
-            title: '实时：改资源自动重建，并显示虚拟按键的手机壳',
-          }, props.live ? '实时 开' : '实时 关'),
-          // 「重新运行」带着 force：产物再新鲜也重新构建。不带的话它只是重启预览，
-          // 和按钮的名字对不上。
-          h('button', { className: 'cw-btn', type: 'button', onClick: props.onRerun, title: '重新构建并启动预览' }, '↻ 重新运行'),
-          h('button', { className: 'cw-btn', type: 'button', onClick: props.onStop, title: '关闭预览服务器' }, '■ 停止'),
-        )
-      } else {
-        second = h('div', { className: 'cw-actions' },
-          h('label', { className: 'cw-label', style: { minWidth: 'auto' } }, '平台',
-            h('select', {
-              className: 'cw-select',
-              value: current,
-              disabled: props.platformSaving === true,
-              'aria-label': '构建平台',
-              onChange: event => props.onPlatform(event.target.value),
-            }, platforms.map(id => h('option', { key: id, value: id }, id)))),
-          run.phase === 'built'
-            ? h('span', { className: 'cw-hint' },
+      return h('div', { className: 'cw-actions' },
+        h('button', {
+          className: 'cw-btn cw-btn-primary',
+          type: 'button',
+          disabled: busy || envMissing,
+          onClick: props.onRun,
+          title: envMissing ? '先让 agent 安装环境，再运行' : '构建（如产物过期）并启动手机壳实时预览',
+        }, '▶ 运行'),
+        h('button', {
+          className: 'cw-btn',
+          type: 'button',
+          disabled: busy || envMissing,
+          onClick: props.onBuild,
+          title: envMissing ? '先让 agent 安装环境，再构建' : '只构建，不启动预览',
+        }, '构建'),
+        h('label', { className: 'cw-label', style: { minWidth: 'auto' } }, '平台',
+          h('select', {
+            className: 'cw-select',
+            value: current,
+            disabled: busy,
+            'aria-label': '构建平台',
+            onChange: event => props.onPlatform(event.target.value),
+          }, platforms.map(id => h('option', { key: id, value: id }, id)))),
+        // 方向决定待机手机壳是横是竖，运行时经地址参数交给手机壳页面。
+        h('label', { className: 'cw-label', style: { minWidth: 'auto' } }, '方向',
+          h('select', {
+            className: 'cw-select',
+            value: props.orientation === 'portrait' ? 'portrait' : 'landscape',
+            'aria-label': '手机壳方向',
+            onChange: event => props.onOrientation(event.target.value),
+          }, ORIENTATIONS.map(([id, label]) => h('option', { key: id, value: id }, label)))),
+        run.phase === 'built'
+          ? h('span', { className: 'cw-hint' },
               '构建成功 · ' + formatDuration(run.durationMs) + ' · ' + formatBytes(run.sizeBytes)
               + (run.platform !== null && run.platform !== current ? ' · ' + run.platform : ''))
-            : null,
-          h('span', { className: 'cw-spacer' }),
-          h('button', {
-            className: 'cw-btn',
-            type: 'button',
-            disabled: props.platformSaving === true || envMissing,
-            onClick: props.onBuild,
-            title: envMissing ? '先让 agent 安装环境，再构建' : '只构建，不启动预览',
-          }, '构建'),
-          h('button', {
-            className: 'cw-btn cw-btn-primary',
-            type: 'button',
-            disabled: props.platformSaving === true || envMissing,
-            onClick: props.onRun,
-            title: envMissing ? '先让 agent 安装环境，再运行' : '构建（如产物过期）并启动预览服务器',
-          }, '▶ 运行'),
-        )
-      }
-
-      return h('div', null,
-        h('div', { className: 'cw-topbar' },
-          // package.json 读不出名字时退回路径：项目明明选了，标题却说「未选择」才误导。
-          h('span', { className: 'cw-title', title: state.project },
-            state.projectName === null ? state.project : state.projectName),
-          // 有了项目之后「切换」才出现：候选是一次性的选择，不该常驻。
-          h('button', {
-            className: 'cw-btn cw-btn-sm',
-            type: 'button',
-            disabled: props.picking === true || props.sid === null,
-            'aria-expanded': switching ? 'true' : 'false',
-            onClick: props.onToggleSwitching,
-            title: '切换到工作区里的另一个 Cocos 项目',
-          }, switching ? '收起' : '切换'),
-        ),
-        switching
-          ? h('div', { className: 'cw-pick-strip' }, props.picker)
           : null,
-        second,
       )
+    }
+
+    /**
+     * 顶栏右端的项目下拉框：工作区里的候选项目，最后一项是「选择文件夹…」。
+     *
+     * 候选来自 GET /projects，校验在 POST /project，这里不做任何筛选或推断。原生下拉
+     * 只放得下项目名：版本和路径不列，当前项目的完整路径放在悬浮提示里。当前项目不在
+     * 候选里（比如是用目录选择器选的）时补一项，受控 select 才不会显示成空白。
+     *
+     * 页面只在已选项目时才挂载它，所以 `currentPath` 一定是一个字符串。
+     */
+    function ProjectSelect(props) {
+      const listing = props.projects
+      const candidates = listing !== null && Array.isArray(listing.projects) ? listing.projects : []
+      const current = props.currentPath
+      const currentName = props.currentName === null || props.currentName === undefined ? current : props.currentName
+      const picking = props.picking === true || props.sid === null
+      const listed = candidates.some(candidate => candidate.path === current)
+      return h('label', { className: 'cw-proj' },
+        h('span', { className: 'cw-label', style: { minWidth: 'auto' } }, '项目：'),
+        h('select', {
+          className: 'cw-select cw-proj-select',
+          value: current,
+          disabled: picking,
+          'aria-label': '项目',
+          // package.json 读不出名字时显示的是路径；悬浮提示里始终是完整路径。
+          title: current,
+          onChange: event => {
+            const next = event.target.value
+            if (next === PICK_FOLDER) props.onPick()
+            else if (next !== current) props.onChoose(next)
+          },
+        },
+          current !== null && !listed
+            ? h('option', { value: current, title: current }, currentName)
+            : null,
+          candidates.map(candidate => h('option', {
+            key: candidate.path,
+            value: candidate.path,
+            title: candidate.path,
+          }, candidate.name)),
+          h('option', { value: PICK_FOLDER }, picking ? '选择中…' : '选择文件夹…'),
+        ),
+      )
+    }
+
+    /** 以后换成动图文件时，把这里换成那个文件的 data URL；为 null 时画会动的占位。 */
+    const IDLE_LOGO_SRC = null
+
+    /**
+     * 待机手机壳：没运行游戏时「游戏」页正文里唯一的东西——机身，屏幕里一个会动的 logo。
+     * 纯 CSS/SVG，不启动任何进程；外形照 `src/preview/device.ts` 的真机壳（银边、黑屏、
+     * 19.5:9），横屏刘海在左，竖屏刘海在顶部居中，和运行起来的那个壳保持一致。
+     */
+    function IdlePhone(props) {
+      return h('div', { className: 'cw-idle' },
+        h('div', {
+          className: 'cw-idle-phone',
+          'data-orientation': props.orientation === 'portrait' ? 'portrait' : 'landscape',
+        },
+          h('div', { className: 'cw-idle-screen' },
+            h('div', { className: 'cw-idle-camera', 'aria-hidden': 'true' },
+              h('span', { className: 'cw-idle-lens' })),
+            IDLE_LOGO_SRC === null
+              ? h(IdleLogo)
+              : h('img', { className: 'cw-idle-logo-img', src: IDLE_LOGO_SRC, alt: '' }),
+          ),
+        ),
+      )
+    }
+
+    /** 占位 logo：一圈缓慢转动的环，中间一个呼吸的播放键（动效在样式里的 keyframes）。 */
+    function IdleLogo() {
+      return h('svg', { className: 'cw-idle-logo', viewBox: '0 0 96 96', 'aria-hidden': 'true', focusable: 'false' },
+        h('circle', {
+          className: 'cw-idle-ring',
+          cx: '48', cy: '48', r: '34',
+          fill: 'none', stroke: 'currentColor', strokeWidth: '3',
+          strokeDasharray: '24 14', strokeLinecap: 'round',
+        }),
+        h('path', { className: 'cw-idle-play', d: 'M40 32 L66 48 L40 64 Z', fill: 'currentColor' }))
     }
 
     /** The failed-run card: exit code, the log's own error line, and the log. */
@@ -2466,7 +2784,7 @@ window.__ModuleLoader__.load({
     /**
      * The 参数 tab: two numbers, one switch, plus the read-only block.
      *
-     * 平台不在这里：它是会话级设置，和「构建」「运行」放在同一行（见 `ProjectBar`）。
+     * 平台不在这里：它是会话级设置，和「构建」「运行」放在同一行（见 `GameBar`）。
      */
     function ParamsPage(props) {
       const state = props.state
@@ -2598,7 +2916,7 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        // 引擎、CLI 和上次构建不在这里重复：前两个在状态条里，后一个在动作区里。
+        // 引擎、CLI 和上次构建不在这里重复：前两个在状态条里，后一个在「游戏」页那一行里。
         h('fieldset', { className: 'cw-fieldset' },
           h('legend', { className: 'cw-legend' }, '只读'),
           h('div', { className: 'cw-kv' },

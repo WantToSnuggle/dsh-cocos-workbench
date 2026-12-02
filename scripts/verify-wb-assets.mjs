@@ -362,178 +362,187 @@ const paths = webServer.paths()
 check('the /assets route is registered', paths.includes(base), base)
 check('the /assets/raw route is registered', paths.includes(`${base}/raw`), `${base}/raw`)
 
-// --- 1. the listing is the directory ---------------------------------------
-
-const list = await request(webServer.port, base)
-console.log(`\nGET ${base} -> ${list.status}\n${JSON.stringify(list.body, null, 2)}\n`)
-
-const diskEntries = readdirSync(join(PROJECT, 'assets')).filter((name) => !name.endsWith('.meta'))
-const data = list.body?.data ?? {}
-const entries = Array.isArray(data.entries) ? data.entries : []
-
-check('GET /assets answers 200', list.status === 200, String(list.status))
-check('the listing uses the ok envelope', list.body?.ok === true, JSON.stringify(list.body)?.slice(0, 120))
-check('1. entries match readdirSync minus .meta',
-  entries.length === diskEntries.length,
-  `${entries.length} entries vs ${diskEntries.length} on disk (${diskEntries.join(', ')})`)
-check('1b. every disk entry appears exactly once',
-  diskEntries.every((name) => entries.filter((entry) => entry.name === name).length === 1),
-  entries.map((entry) => entry.name).join(', '))
-check('data.path is the assets directory', data.path === 'assets', String(data.path))
-check('data.root is the project root', data.root === PROJECT, String(data.root))
-check('data.parent is null at the assets root', data.parent === null, String(data.parent))
-check('data.truncated is false for a small tree', data.truncated === false, String(data.truncated))
-
-// --- 2/3. the .meta parse ---------------------------------------------------
-
-const diskMeta = JSON.parse(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'), 'utf8'))
-const sceneEntry = entries.find((entry) => entry.name === 'Main.scene')
-
-check('2. Main.scene carries meta.uuid', typeof sceneEntry?.meta?.uuid === 'string', String(sceneEntry?.meta?.uuid))
-check('2b. meta.uuid is the uuid on disk',
-  sceneEntry?.meta?.uuid === diskMeta.uuid,
-  `${sceneEntry?.meta?.uuid} vs ${diskMeta.uuid}`)
-check('3. meta.importer is "scene"', sceneEntry?.meta?.importer === 'scene', String(sceneEntry?.meta?.importer))
-check('3b. meta.imported is true', sceneEntry?.meta?.imported === true, String(sceneEntry?.meta?.imported))
-check('3c. a file entry reports its extension', sceneEntry?.ext === '.scene', String(sceneEntry?.ext))
-check('3d. a file entry reports its size',
-  typeof sceneEntry?.size === 'number' && sceneEntry.size === readFileSync(join(PROJECT, 'assets', 'Main.scene')).length,
-  String(sceneEntry?.size))
-
-const scriptEntry = entries.find((entry) => entry.name === 'scripts')
-check('3e. a directory entry carries its own .meta uuid',
-  scriptEntry?.kind === 'dir' && scriptEntry?.meta?.uuid === JSON.parse(
-    readFileSync(join(PROJECT, 'assets', 'scripts.meta'), 'utf8')).uuid,
-  String(scriptEntry?.meta?.uuid))
-
-// --- 4. no .meta rows -------------------------------------------------------
-
-check('4. no entry ends with .meta',
-  entries.every((entry) => !entry.name.endsWith('.meta')),
-  entries.map((entry) => entry.name).join(', '))
-
-// --- 5. directories first ---------------------------------------------------
-
-const firstFileAt = entries.findIndex((entry) => entry.kind === 'file')
-const dirCount = entries.filter((entry) => entry.kind === 'dir').length
-check('5. every directory sorts before every file',
-  firstFileAt === dirCount && entries.slice(0, dirCount).every((entry) => entry.kind === 'dir'),
-  `dirs=${dirCount}, firstFileAt=${firstFileAt}`)
-const names = entries.map((entry) => entry.name)
-const sortedWithinKind = names.slice(0, dirCount).every((name, index, list) =>
-  index === 0 || list[index - 1].localeCompare(name, 'zh-CN') <= 0)
-  && names.slice(dirCount).every((name, index, list) =>
-    index === 0 || list[index - 1].localeCompare(name, 'zh-CN') <= 0)
-check('5b. names are sorted inside each kind', sortedWithinKind, names.join(', '))
-
-// --- 6. a subdirectory ------------------------------------------------------
-
-const sub = await request(webServer.port, `${base}?path=assets/scripts`)
-const subData = sub.body?.data ?? {}
-const subNames = (subData.entries ?? []).map((entry) => entry.name)
-check('6. GET /assets?path=assets/scripts answers 200', sub.status === 200, String(sub.status))
-check('6b. the subdirectory lists GameRoot.ts', subNames.includes('GameRoot.ts'), subNames.join(', '))
-check('6c. the subdirectory reports its own path', subData.path === 'assets/scripts', String(subData.path))
-check('6d. the subdirectory reports assets as its parent', subData.parent === 'assets', String(subData.parent))
-check('6e. the subdirectory omits the .meta sibling', !subNames.includes('GameRoot.ts.meta'), subNames.join(', '))
-
-// --- 7. a raw read ----------------------------------------------------------
-
-const raw = await request(webServer.port, `${base}/raw?path=assets/Main.scene.meta`)
-check('7. GET /assets/raw answers 200', raw.status === 200, String(raw.status))
-check('7b. the raw body is labelled application/json',
-  String(raw.headers['content-type']).startsWith('application/json'),
-  String(raw.headers['content-type']))
-check('7c. the raw body is the file on disk',
-  raw.buffer.equals(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'))),
-  `${raw.buffer.length} bytes`)
-check('7d. the raw body declares its length',
-  String(raw.headers['content-length']) === String(raw.buffer.length),
-  String(raw.headers['content-length']))
-check('7e. the raw body is revalidated, not stored',
-  raw.headers['cache-control'] === 'no-cache', String(raw.headers['cache-control']))
-
-// --- 8. eleven escape spellings --------------------------------------------
-
-const escapes = [
-  ['parent segment', '..'],
-  ['backslash traversal', '..\\'],
-  ['deep traversal', '../../../etc/passwd'],
-  ['traversal through assets', 'assets/../../package.json'],
-  ['windows drive', 'C:/Windows/win.ini'],
-  ['UNC share', '\\\\server\\share'],
-  ['NUL byte', 'assets/%00evil'],
-  ['encoded separators', 'assets/..%2f..%2f'],
-  ['absolute path', '/etc/passwd'],
-  ['long traversal chain', '../'.repeat(20)],
-  ['dot segment', 'assets/.'],
-]
-
+/** 十一条转义写法各自的结果，结尾要打印成表。 */
 const escapeResults = []
-for (const [label, value] of escapes) {
-  const query = new URLSearchParams({ path: value }).toString()
-  const response = await request(webServer.port, `${base}?path=${query}`)
-  const code = response.body?.code
-  const refused = (code === 'assets.outside-project' && response.status === 400)
-  // The leak check: no response may carry file bytes, and none may echo a path
-  // it resolved to. `message` is allowed to quote the *requested* text.
-  const leaked = /root:\[|uid=|\[extensions\]|#!/.test(response.text)
-  escapeResults.push({ label, value, status: response.status, code, refused, leaked })
-  check(`8. escape refused: ${label}`,
-    refused && !leaked,
-    `${response.status} ${code ?? response.text.slice(0, 60)}`)
+// 主流程在任何一步抛了，插件都要在 finally 里释放：否则 daemon、预览服务和构建任务会留到进程退出。
+let crashed = null
+try {
+  // --- 1. the listing is the directory ---------------------------------------
+
+  const list = await request(webServer.port, base)
+  console.log(`\nGET ${base} -> ${list.status}\n${JSON.stringify(list.body, null, 2)}\n`)
+
+  const diskEntries = readdirSync(join(PROJECT, 'assets')).filter((name) => !name.endsWith('.meta'))
+  const data = list.body?.data ?? {}
+  const entries = Array.isArray(data.entries) ? data.entries : []
+
+  check('GET /assets answers 200', list.status === 200, String(list.status))
+  check('the listing uses the ok envelope', list.body?.ok === true, JSON.stringify(list.body)?.slice(0, 120))
+  check('1. entries match readdirSync minus .meta',
+    entries.length === diskEntries.length,
+    `${entries.length} entries vs ${diskEntries.length} on disk (${diskEntries.join(', ')})`)
+  check('1b. every disk entry appears exactly once',
+    diskEntries.every((name) => entries.filter((entry) => entry.name === name).length === 1),
+    entries.map((entry) => entry.name).join(', '))
+  check('data.path is the assets directory', data.path === 'assets', String(data.path))
+  check('data.root is the project root', data.root === PROJECT, String(data.root))
+  check('data.parent is null at the assets root', data.parent === null, String(data.parent))
+  check('data.truncated is false for a small tree', data.truncated === false, String(data.truncated))
+
+  // --- 2/3. the .meta parse ---------------------------------------------------
+
+  const diskMeta = JSON.parse(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'), 'utf8'))
+  const sceneEntry = entries.find((entry) => entry.name === 'Main.scene')
+
+  check('2. Main.scene carries meta.uuid', typeof sceneEntry?.meta?.uuid === 'string', String(sceneEntry?.meta?.uuid))
+  check('2b. meta.uuid is the uuid on disk',
+    sceneEntry?.meta?.uuid === diskMeta.uuid,
+    `${sceneEntry?.meta?.uuid} vs ${diskMeta.uuid}`)
+  check('3. meta.importer is "scene"', sceneEntry?.meta?.importer === 'scene', String(sceneEntry?.meta?.importer))
+  check('3b. meta.imported is true', sceneEntry?.meta?.imported === true, String(sceneEntry?.meta?.imported))
+  check('3c. a file entry reports its extension', sceneEntry?.ext === '.scene', String(sceneEntry?.ext))
+  check('3d. a file entry reports its size',
+    typeof sceneEntry?.size === 'number' && sceneEntry.size === readFileSync(join(PROJECT, 'assets', 'Main.scene')).length,
+    String(sceneEntry?.size))
+
+  const scriptEntry = entries.find((entry) => entry.name === 'scripts')
+  check('3e. a directory entry carries its own .meta uuid',
+    scriptEntry?.kind === 'dir' && scriptEntry?.meta?.uuid === JSON.parse(
+      readFileSync(join(PROJECT, 'assets', 'scripts.meta'), 'utf8')).uuid,
+    String(scriptEntry?.meta?.uuid))
+
+  // --- 4. no .meta rows -------------------------------------------------------
+
+  check('4. no entry ends with .meta',
+    entries.every((entry) => !entry.name.endsWith('.meta')),
+    entries.map((entry) => entry.name).join(', '))
+
+  // --- 5. directories first ---------------------------------------------------
+
+  const firstFileAt = entries.findIndex((entry) => entry.kind === 'file')
+  const dirCount = entries.filter((entry) => entry.kind === 'dir').length
+  check('5. every directory sorts before every file',
+    firstFileAt === dirCount && entries.slice(0, dirCount).every((entry) => entry.kind === 'dir'),
+    `dirs=${dirCount}, firstFileAt=${firstFileAt}`)
+  const names = entries.map((entry) => entry.name)
+  const sortedWithinKind = names.slice(0, dirCount).every((name, index, list) =>
+    index === 0 || list[index - 1].localeCompare(name, 'zh-CN') <= 0)
+    && names.slice(dirCount).every((name, index, list) =>
+      index === 0 || list[index - 1].localeCompare(name, 'zh-CN') <= 0)
+  check('5b. names are sorted inside each kind', sortedWithinKind, names.join(', '))
+
+  // --- 6. a subdirectory ------------------------------------------------------
+
+  const sub = await request(webServer.port, `${base}?path=assets/scripts`)
+  const subData = sub.body?.data ?? {}
+  const subNames = (subData.entries ?? []).map((entry) => entry.name)
+  check('6. GET /assets?path=assets/scripts answers 200', sub.status === 200, String(sub.status))
+  check('6b. the subdirectory lists GameRoot.ts', subNames.includes('GameRoot.ts'), subNames.join(', '))
+  check('6c. the subdirectory reports its own path', subData.path === 'assets/scripts', String(subData.path))
+  check('6d. the subdirectory reports assets as its parent', subData.parent === 'assets', String(subData.parent))
+  check('6e. the subdirectory omits the .meta sibling', !subNames.includes('GameRoot.ts.meta'), subNames.join(', '))
+
+  // --- 7. a raw read ----------------------------------------------------------
+
+  const raw = await request(webServer.port, `${base}/raw?path=assets/Main.scene.meta`)
+  check('7. GET /assets/raw answers 200', raw.status === 200, String(raw.status))
+  check('7b. the raw body is labelled application/json',
+    String(raw.headers['content-type']).startsWith('application/json'),
+    String(raw.headers['content-type']))
+  check('7c. the raw body is the file on disk',
+    raw.buffer.equals(readFileSync(join(PROJECT, 'assets', 'Main.scene.meta'))),
+    `${raw.buffer.length} bytes`)
+  check('7d. the raw body declares its length',
+    String(raw.headers['content-length']) === String(raw.buffer.length),
+    String(raw.headers['content-length']))
+  check('7e. the raw body is revalidated, not stored',
+    raw.headers['cache-control'] === 'no-cache', String(raw.headers['cache-control']))
+
+  // --- 8. eleven escape spellings --------------------------------------------
+
+  const escapes = [
+    ['parent segment', '..'],
+    ['backslash traversal', '..\\'],
+    ['deep traversal', '../../../etc/passwd'],
+    ['traversal through assets', 'assets/../../package.json'],
+    ['windows drive', 'C:/Windows/win.ini'],
+    ['UNC share', '\\\\server\\share'],
+    ['NUL byte', 'assets/%00evil'],
+    ['encoded separators', 'assets/..%2f..%2f'],
+    ['absolute path', '/etc/passwd'],
+    ['long traversal chain', '../'.repeat(20)],
+    ['dot segment', 'assets/.'],
+  ]
+
+  for (const [label, value] of escapes) {
+    const query = new URLSearchParams({ path: value }).toString()
+    const response = await request(webServer.port, `${base}?path=${query}`)
+    const code = response.body?.code
+    const refused = (code === 'assets.outside-project' && response.status === 400)
+    // The leak check: no response may carry file bytes, and none may echo a path
+    // it resolved to. `message` is allowed to quote the *requested* text.
+    const leaked = /root:\[|uid=|\[extensions\]|#!/.test(response.text)
+    escapeResults.push({ label, value, status: response.status, code, refused, leaked })
+    check(`8. escape refused: ${label}`,
+      refused && !leaked,
+      `${response.status} ${code ?? response.text.slice(0, 60)}`)
+  }
+
+  // --- 9. a missing path ------------------------------------------------------
+
+  const missing = await request(webServer.port, `${base}?path=assets/nope`)
+  check('9. a missing directory answers assets.not-found',
+    missing.body?.code === 'assets.not-found', `${missing.status} ${missing.body?.code}`)
+  check('9b. a missing directory answers 404', missing.status === 404, String(missing.status))
+  check('9c. a missing path is not a 500', missing.status !== 500, String(missing.status))
+
+  const missingFile = await request(webServer.port, `${base}/raw?path=assets/nope.png`)
+  check('9d. a missing file answers assets.not-found',
+    missingFile.body?.code === 'assets.not-found', `${missingFile.status} ${missingFile.body?.code}`)
+
+  const notADir = await request(webServer.port, `${base}?path=assets/Main.scene`)
+  check('9e. listing a file answers assets.not-found',
+    notADir.body?.code === 'assets.not-found', `${notADir.status} ${notADir.body?.code}`)
+
+  const notAFile = await request(webServer.port, `${base}/raw?path=assets/scripts`)
+  check('9f. reading a directory answers assets.not-found',
+    notAFile.body?.code === 'assets.not-found', `${notAFile.status} ${notAFile.body?.code}`)
+
+  // --- 10. the size budget ----------------------------------------------------
+
+  const scratchQuery = new URLSearchParams({ project: SCRATCH, path: 'assets/too-big.bin' }).toString()
+  const tooBig = await request(webServer.port, `${base}/raw?${scratchQuery}`)
+  check('10. a file over the budget answers assets.too-large',
+    tooBig.body?.code === 'assets.too-large', `${tooBig.status} ${tooBig.body?.code}`)
+  check('10b. the refusal is JSON, not a byte stream',
+    String(tooBig.headers['content-type']).startsWith('application/json'),
+    String(tooBig.headers['content-type']))
+  check('10c. the refusal is a 413', tooBig.status === 413, String(tooBig.status))
+  check('10d. the refusal names the limit', String(tooBig.body?.message).includes(String(MAX_RAW_BYTES)),
+    String(tooBig.body?.message))
+
+  // The same scratch project must list fine — it proves the project override
+  // works and that the size refusal was about the file, not the project.
+  const scratchList = await request(webServer.port, `${base}?${new URLSearchParams({ project: SCRATCH }).toString()}`)
+  check('10e. the scratch project lists its own assets',
+    scratchList.body?.data?.entries?.some((entry) => entry.name === 'too-big.bin'),
+    String(scratchList.body?.data?.entries?.length))
+
+  // --- the method gate --------------------------------------------------------
+
+  const wrongMethod = await request(webServer.port, base, { method: 'POST', body: '{}' })
+  check('POST /assets answers 405', wrongMethod.status === 405, String(wrongMethod.status))
+  check('the 405 body uses the method-not-allowed code',
+    wrongMethod.body?.code === 'method.not-allowed', String(wrongMethod.body?.code))
+
+} catch (error) {
+  crashed = error
+} finally {
+  await fiber.dispose().catch(() => {})
 }
-
-// --- 9. a missing path ------------------------------------------------------
-
-const missing = await request(webServer.port, `${base}?path=assets/nope`)
-check('9. a missing directory answers assets.not-found',
-  missing.body?.code === 'assets.not-found', `${missing.status} ${missing.body?.code}`)
-check('9b. a missing directory answers 404', missing.status === 404, String(missing.status))
-check('9c. a missing path is not a 500', missing.status !== 500, String(missing.status))
-
-const missingFile = await request(webServer.port, `${base}/raw?path=assets/nope.png`)
-check('9d. a missing file answers assets.not-found',
-  missingFile.body?.code === 'assets.not-found', `${missingFile.status} ${missingFile.body?.code}`)
-
-const notADir = await request(webServer.port, `${base}?path=assets/Main.scene`)
-check('9e. listing a file answers assets.not-found',
-  notADir.body?.code === 'assets.not-found', `${notADir.status} ${notADir.body?.code}`)
-
-const notAFile = await request(webServer.port, `${base}/raw?path=assets/scripts`)
-check('9f. reading a directory answers assets.not-found',
-  notAFile.body?.code === 'assets.not-found', `${notAFile.status} ${notAFile.body?.code}`)
-
-// --- 10. the size budget ----------------------------------------------------
-
-const scratchQuery = new URLSearchParams({ project: SCRATCH, path: 'assets/too-big.bin' }).toString()
-const tooBig = await request(webServer.port, `${base}/raw?${scratchQuery}`)
-check('10. a file over the budget answers assets.too-large',
-  tooBig.body?.code === 'assets.too-large', `${tooBig.status} ${tooBig.body?.code}`)
-check('10b. the refusal is JSON, not a byte stream',
-  String(tooBig.headers['content-type']).startsWith('application/json'),
-  String(tooBig.headers['content-type']))
-check('10c. the refusal is a 413', tooBig.status === 413, String(tooBig.status))
-check('10d. the refusal names the limit', String(tooBig.body?.message).includes(String(MAX_RAW_BYTES)),
-  String(tooBig.body?.message))
-
-// The same scratch project must list fine — it proves the project override
-// works and that the size refusal was about the file, not the project.
-const scratchList = await request(webServer.port, `${base}?${new URLSearchParams({ project: SCRATCH }).toString()}`)
-check('10e. the scratch project lists its own assets',
-  scratchList.body?.data?.entries?.some((entry) => entry.name === 'too-big.bin'),
-  String(scratchList.body?.data?.entries?.length))
-
-// --- the method gate --------------------------------------------------------
-
-const wrongMethod = await request(webServer.port, base, { method: 'POST', body: '{}' })
-check('POST /assets answers 405', wrongMethod.status === 405, String(wrongMethod.status))
-check('the 405 body uses the method-not-allowed code',
-  wrongMethod.body?.code === 'method.not-allowed', String(wrongMethod.body?.code))
 
 // --- disposal ---------------------------------------------------------------
 
-await fiber.dispose()
 const afterDispose = await request(webServer.port, base)
 check('disposing the plugin removes the asset routes', afterDispose.status === 404, String(afterDispose.status))
 await webServerFiber.dispose()
@@ -594,88 +603,97 @@ function happyQuery(path, extra) {
 
 {
   const { ctx: ctxA, fiber: fiberA, webServerFiber: wsA } = await boot()
-  const portA = ctxA.get('webServer').port
-  for (const path of [...PROJECT_ROUTES, ...PROJECT_FREE_ROUTES]) {
-    const res = await probe(portA, path, happyQuery(path))
-    check(`11a. ${path} uses the session default when no project is passed`,
-      res.status === 200, `${res.status} ${res.code ?? ''}`)
+  try {
+    const portA = ctxA.get('webServer').port
+    for (const path of [...PROJECT_ROUTES, ...PROJECT_FREE_ROUTES]) {
+      const res = await probe(portA, path, happyQuery(path))
+      check(`11a. ${path} uses the session default when no project is passed`,
+        res.status === 200, `${res.status} ${res.code ?? ''}`)
+    }
+    // The explicit parameter the client sends today must keep working.
+    const explicit = await probe(portA, '/assets', happyQuery('/assets', PROJECT))
+    check('11a. an explicit project still wins over the session default',
+      explicit.status === 200, `${explicit.status} ${explicit.code ?? ''}`)
+  } finally {
+    await fiberA.dispose().catch(() => {})
+    await wsA.dispose().catch(() => {})
   }
-  // The explicit parameter the client sends today must keep working.
-  const explicit = await probe(portA, '/assets', happyQuery('/assets', PROJECT))
-  check('11a. an explicit project still wins over the session default',
-    explicit.status === 200, `${explicit.status} ${explicit.code ?? ''}`)
-  await fiberA.dispose()
-  await wsA.dispose()
 }
 
 // --- 11b. no default: the project routes agree, the free routes still work ---
 
 {
   const { ctx: ctxB, fiber: fiberB, webServerFiber: wsB } = await boot({ withProject: false })
-  const portB = ctxB.get('webServer').port
+  try {
+    const portB = ctxB.get('webServer').port
 
-  const answers = []
-  for (const path of PROJECT_ROUTES) {
-    answers.push({ path, ...(await probe(portB, path, happyQuery(path))) })
+    const answers = []
+    for (const path of PROJECT_ROUTES) {
+      answers.push({ path, ...(await probe(portB, path, happyQuery(path))) })
+    }
+
+    for (const answer of answers) {
+      check(`11b. ${answer.path} answers 409 when nothing is selected`,
+        answer.status === 409, `${answer.status}`)
+      check(`11b. ${answer.path} uses the no-project code`,
+        answer.code === 'no-project', String(answer.code))
+    }
+
+    const [settings, assets, raw] = answers
+    const sameStatus = answers.every((answer) => answer.status === settings.status)
+    const sameCode = answers.every((answer) => answer.code === settings.code)
+    const sameMessage = answers.every((answer) => answer.message === settings.message)
+    const sameHint = answers.every((answer) => answer.hint === settings.hint)
+    check('11b. /settings and /assets agree on the status', sameStatus,
+      answers.map((a) => `${a.path}=${a.status}`).join(' '))
+    check('11b. /settings and /assets agree on the code', sameCode,
+      answers.map((a) => `${a.path}=${a.code}`).join(' '))
+    check('11b. /settings and /assets agree on the message', sameMessage,
+      [settings.message, assets.message, raw?.message].join(' | ').slice(0, 200))
+    check('11b. /settings and /assets agree on the hint', sameHint,
+      [settings.hint, assets.hint, raw?.hint].join(' | ').slice(0, 240))
+    check('11b. the shared hint names the three fixes',
+      String(settings.hint).includes('cocos_create')
+      && String(settings.hint).includes('projectPath')
+      && String(settings.hint).includes('absolute path'),
+      String(settings.hint))
+
+    // The two project-free routes must stay usable with nothing selected: that is
+    // what lets the panel render the shell and say "create a project" instead of
+    // failing to load at all.
+    for (const path of PROJECT_FREE_ROUTES) {
+      const res = await probe(portB, path)
+      check(`11b. ${path} still answers 200 with nothing selected`,
+        res.status === 200, `${res.status} ${res.code ?? ''}`)
+    }
+
+  } finally {
+    await fiberB.dispose().catch(() => {})
+    await wsB.dispose().catch(() => {})
   }
-
-  for (const answer of answers) {
-    check(`11b. ${answer.path} answers 409 when nothing is selected`,
-      answer.status === 409, `${answer.status}`)
-    check(`11b. ${answer.path} uses the no-project code`,
-      answer.code === 'no-project', String(answer.code))
-  }
-
-  const [settings, assets, raw] = answers
-  const sameStatus = answers.every((answer) => answer.status === settings.status)
-  const sameCode = answers.every((answer) => answer.code === settings.code)
-  const sameMessage = answers.every((answer) => answer.message === settings.message)
-  const sameHint = answers.every((answer) => answer.hint === settings.hint)
-  check('11b. /settings and /assets agree on the status', sameStatus,
-    answers.map((a) => `${a.path}=${a.status}`).join(' '))
-  check('11b. /settings and /assets agree on the code', sameCode,
-    answers.map((a) => `${a.path}=${a.code}`).join(' '))
-  check('11b. /settings and /assets agree on the message', sameMessage,
-    [settings.message, assets.message, raw?.message].join(' | ').slice(0, 200))
-  check('11b. /settings and /assets agree on the hint', sameHint,
-    [settings.hint, assets.hint, raw?.hint].join(' | ').slice(0, 240))
-  check('11b. the shared hint names the three fixes',
-    String(settings.hint).includes('cocos_create')
-    && String(settings.hint).includes('projectPath')
-    && String(settings.hint).includes('absolute path'),
-    String(settings.hint))
-
-  // The two project-free routes must stay usable with nothing selected: that is
-  // what lets the panel render the shell and say "create a project" instead of
-  // failing to load at all.
-  for (const path of PROJECT_FREE_ROUTES) {
-    const res = await probe(portB, path)
-    check(`11b. ${path} still answers 200 with nothing selected`,
-      res.status === 200, `${res.status} ${res.code ?? ''}`)
-  }
-
-  await fiberB.dispose()
-  await wsB.dispose()
 }
 
 // --- 11c. whitespace-only project is the same as absent ----------------------
 
 {
   const { ctx: ctxC, fiber: fiberC, webServerFiber: wsC } = await boot()
-  const portC = ctxC.get('webServer').port
-  for (const blank of ['%20', '%20%20%20', '%09']) {
-    for (const path of PROJECT_ROUTES) {
-      // `blank` is already percent-encoded, so it is concatenated rather than
-      // handed to URLSearchParams (which would encode the `%` a second time).
-      const base = happyQuery(path)
-      const query = base === undefined ? `project=${blank}` : `${base}&project=${blank}`
-      const res = await probe(portC, path, query)
-      check(`11c. ${path} treats project=${blank} as absent`,
-        res.status === 200, `${res.status} ${res.code ?? ''}`)
+  try {
+    const portC = ctxC.get('webServer').port
+    for (const blank of ['%20', '%20%20%20', '%09']) {
+      for (const path of PROJECT_ROUTES) {
+        // `blank` is already percent-encoded, so it is concatenated rather than
+        // handed to URLSearchParams (which would encode the `%` a second time).
+        const base = happyQuery(path)
+        const query = base === undefined ? `project=${blank}` : `${base}&project=${blank}`
+        const res = await probe(portC, path, query)
+        check(`11c. ${path} treats project=${blank} as absent`,
+          res.status === 200, `${res.status} ${res.code ?? ''}`)
+      }
     }
+  } finally {
+    await fiberC.dispose().catch(() => {})
+    await wsC.dispose().catch(() => {})
   }
-  await fiberC.dispose()
-  await wsC.dispose()
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +707,10 @@ for (const row of escapeResults) {
   console.log(`  ${String(row.status).padEnd(4)} ${String(row.code).padEnd(24)} ${row.label} (${row.value})`)
 }
 
+if (crashed !== null) {
+  // 中途抛了也算失败：登记成一条检查，摘要和退出码才对得上。
+  check('the integration block ran to the end', false, String(crashed?.stack ?? crashed).split('\n').slice(0, 4).join(' | '))
+}
 const failed = checks.filter((entry) => !entry.ok)
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`)
 if (failed.length > 0) {

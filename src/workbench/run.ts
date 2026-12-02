@@ -24,34 +24,14 @@ import { DEFAULT_BUILD_TIMEOUT_MS, getBuildManager, requireBuildManager } from '
 import type { BuildTask } from '../build/types.js'
 import { isPlatformId, requirePreviewManager } from '../preview/manager.js'
 import { resolveProjectPath } from '../tools/project.js'
+import { DEFAULT_RUN_PLATFORM, RUN_BUILD_TIMEOUT, RUN_NO_PROJECT, RunRejectedError } from './run-codes.js'
 import { getSessionState } from './routes.js'
 import { WB_CODES } from './types.js'
 
-/** Used when neither the request nor the panel picked a platform. */
-export const DEFAULT_RUN_PLATFORM = 'web-mobile'
-
-/**
- * The `no-project` code as the frozen route contract names it.
- *
- * `WB_CODES.noProject` is `'no-project'`, but design §8.3 step 1 and the route
- * contract both spell this one `run.no-project`. The `run.` prefix is how the
- * *server* groups the orchestration domain apart from the request domain (see
- * `statusFor` in `routes.ts`: `run.*` answers 200, request errors answer 4xx).
- * The client does not parse the prefix — it reads `body.ok` / `body.code` /
- * `body.message` and nothing else. Keeping the literal here, next to the only
- * throw that uses it, makes the divergence from the shared table visible.
- */
-export const RUN_NO_PROJECT = 'run.no-project'
-
-/**
- * Reported when a build for this project has already spent its time budget.
- *
- * `/run` never waits, so this only fires in the window between the manager's
- * deadline and the task settling. It exists because the alternative answer —
- * `{ phase: 'building' }` forever — is exactly the "the spinner never stops"
- * failure in design §9.
- */
-export const RUN_BUILD_TIMEOUT = 'run.build-timeout'
+// The codes and the rejection class live in `run-codes.ts`: `routes-run.ts` reads them
+// while it evaluates, and this module imports `routes.ts`, so defining them here made a
+// temporal-dead-zone trap out of the cycle. Re-exported so every existing importer works.
+export { DEFAULT_RUN_PLATFORM, RUN_BUILD_TIMEOUT, RUN_NO_PROJECT, RunRejectedError } from './run-codes.js'
 
 /**
  * Directories the freshness walk refuses to descend into.
@@ -61,25 +41,6 @@ export const RUN_BUILD_TIMEOUT = 'run.build-timeout'
  * turn one click into a multi-second directory crawl.
  */
 const SKIP_DIRECTORIES = new Set(['node_modules', '.git', 'library', 'temp', 'build'])
-
-/**
- * Raised when the run cannot start at all; `code` is the wire code.
- *
- * A local class rather than `WorkbenchHttpError` because `routes.ts` imports
- * this module: reusing that class would make the cycle load-order sensitive
- * instead of merely live-binding sensitive.
- */
-export class RunRejectedError extends Error {
-  readonly code: string
-  readonly hint: string | undefined
-
-  constructor(code: string, message: string, hint?: string) {
-    super(message)
-    this.name = 'RunRejectedError'
-    this.code = code
-    this.hint = hint
-  }
-}
 
 /** What the caller asked the Run button to do. */
 export interface RunRequest {
@@ -261,16 +222,32 @@ export function resolveRunPlatform(requested: string | undefined): string {
 }
 
 /**
- * The newest settled failure for this exact `(project, platform)` pair.
+ * 内容类失败码：构建确实因为项目本身而失败。只有这类失败才值得拦住"再来一次"；取消、超时、
+ * 环境类失败之后的「▶ 运行」必须能重新起构建，否则用户修好环境后仍然只能看到旧失败。
+ */
+const CONTENT_FAILURE_CODES: ReadonlySet<string | undefined> = new Set([
+  'build.param-invalid',
+  'build.failed',
+  'build.static-compile-error',
+])
+
+/** 这个已结束的任务要不要拦住同一 (project, platform) 的下一次「运行」。 */
+export function blocksRerun(task: BuildTask): boolean {
+  return task.phase === 'failed' && CONTENT_FAILURE_CODES.has(task.failureCode)
+}
+
+/**
+ * The newest settled failure for this exact `(project, platform)` pair that a rerun
+ * would just reproduce.
  *
  * Scoped by platform on purpose: a failed `android` build must not stop the user
  * from running `web-mobile`.
  */
-function latestFailure(projectPath: string, platform: string): BuildTask | undefined {
+function latestBlockingFailure(projectPath: string, platform: string): BuildTask | undefined {
   const manager = getBuildManager()
   if (manager === undefined) return undefined
   return manager.settled().find(task =>
-    task.phase === 'failed'
+    blocksRerun(task)
     && samePath(task.projectPath, projectPath)
     && task.platform === platform,
   )
@@ -324,7 +301,7 @@ export async function runProject(request: RunRequest = {}): Promise<RunView> {
   }
 
   if (!force) {
-    const failure = latestFailure(projectPath, platform)
+    const failure = latestBlockingFailure(projectPath, platform)
     if (failure !== undefined && (failure.finishedAt ?? 0) > freshness.assetsMtimeMs) {
       return {
         phase: 'failed',

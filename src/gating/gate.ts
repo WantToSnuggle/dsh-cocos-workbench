@@ -134,7 +134,7 @@ export function installGate(ctx: Context, options: GateOptions): Gate {
   const live = new Set<object>()
   /** Session id → agent, for resolving a subagent's parent. */
   const bySession = new Map<string, object>()
-  /** Set once `apply` has registered all eleven names. */
+  /** Set once `apply` has registered every name in {@link GATEABLE_TOOLS}. */
   let ready = false
 
   /**

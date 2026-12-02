@@ -8,13 +8,17 @@
  * files and then proves the result:
  *
  * 1. validate both paths — a wrong path must not reach the disk at all;
- * 2. write the patch row (the durable copy the loader reads next time);
- * 3. write `cocos-env.local.json` (the copy this process reads right now), with
- *    a `shadow` fingerprint of the row as it reads back after step 2;
- * 4. drop the resolver cache and re-probe, so the returned `env` is the new
- *    truth rather than a repeat of the old one.
+ * 2. probe the environment as it would be *after* the change and refuse an
+ *    engine version the CLI does not support, again before anything is written;
+ * 3. write the patch row (the durable copy the loader reads next time);
+ * 4. write `cocos-env.local.json` (the copy this process reads right now), with
+ *    a `shadow` fingerprint of the row as it reads back after step 3;
+ * 5. drop the resolver cache and re-probe, so the returned `env` is the new
+ *    truth rather than a repeat of the old one. If the configuration that
+ *    actually landed fails the same compatibility check — the disk can change
+ *    between the two probes — both files are restored to what they were.
  *
- * Steps 2 and 3 can fail independently, and the report says which. When the row
+ * Steps 3 and 4 can fail independently, and the report says which. When the row
  * cannot be written — a read-only profile, a row that was renamed away, a
  * `config:` block that is not where it should be — the local file is still
  * written, with a shadow of the row's *current* values. It keeps working until
@@ -29,8 +33,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import { acceptCliCheckout } from '../env/cli.js'
 import { acceptEngineRoot, matchEngineVersion } from '../env/engine.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
-import { readLocalOverrides, writeLocalOverrides } from '../env/env-config.js'
+import { readLocalOverrides, restoreLocalOverrides, snapshotLocalOverrides, writeLocalOverrides } from '../env/env-config.js'
+import type { LocalOverrideSnapshot } from '../env/env-config.js'
 import { readPatchRowPaths, restorePatchBackup, writePatchRowPaths } from '../env/patch-row.js'
+import type { PatchRowWrite } from '../env/patch-row.js'
 import { clearEnvironmentCache, resolveEnvironment } from '../env/resolver.js'
 import { COCOS_CONFIGURE_ENV } from '../gating/names.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
@@ -71,6 +77,53 @@ function engineVersionSupported(snapshot: EnvironmentSnapshot): boolean {
 }
 
 /**
+ * 兼容性校验的结论：引擎版本已知、且不在 CLI 支持范围内，才算「不通过」。
+ *
+ * 版本未知（还没装引擎）不算不通过——否则「先配 CLI、再装引擎」这条路就永远写不进去了；
+ * 那种情形照旧写入、照旧在输出里报告 `compatibilityPassed: false`。
+ */
+function engineVersionRejection(snapshot: EnvironmentSnapshot): string | null {
+  const version = snapshot.engine.version
+  if (version === null || matchEngineVersion(version, snapshot.compatibility)) return null
+  return `Engine version ${version} at ${snapshot.engine.path} is outside the CLI's supported range (${snapshot.compatibility.stable}); builds would fail.`
+}
+
+/** 输出里的 `env` 字段：一次解析的结果。 */
+function envView(snapshot: EnvironmentSnapshot) {
+  return {
+    cli: {
+      path: snapshot.cli === null ? null : snapshot.cli.root,
+      source: snapshot.cli === null ? null : snapshot.cli.source,
+      version: snapshot.cli?.version ?? null,
+    },
+    engine: {
+      path: snapshot.engine.path,
+      source: snapshot.engine.source,
+      version: snapshot.engine.version,
+    },
+    requiredFilesPass: snapshot.requiredFilesPass,
+    compatibilityPassed: snapshot.engine.path !== null && engineVersionSupported(snapshot),
+    warnings: snapshot.warnings,
+  }
+}
+
+/**
+ * 把这次调用写的两份文件都退回去：patch 行用写之前的备份，本地覆盖文件用写之前的字节
+ * （原先没有文件就删掉）。返回没能恢复的地方；空数组表示回滚干净。
+ */
+function undoWrites(patchWrite: PatchRowWrite, previousLocal: LocalOverrideSnapshot): string[] {
+  const problems: string[] = []
+  if (patchWrite.written && patchWrite.backupPath !== null && patchWrite.path !== null) {
+    if (!restorePatchBackup(patchWrite.backupPath, patchWrite.path)) {
+      problems.push(`${patchWrite.path} could not be restored from ${patchWrite.backupPath}`)
+    }
+  }
+  const local = restoreLocalOverrides(previousLocal)
+  if (!local.restored) problems.push(local.reason ?? 'the local override could not be restored')
+  return problems
+}
+
+/**
  * Stop the daemons that were spawned with the environment as it was before this
  * call, so the next scene/build call talks to a server that sees the new paths.
  *
@@ -102,7 +155,8 @@ export const configureEnvTool = defineTool({
   description:
     'Point the plugin at a cocos-cli checkout and/or an Engine SDK root. Validates both paths first, writes the '
     + 'profile-local override plus the loader patch row, then re-resolves the environment and returns the new state '
-    + 'in the same call. Pass null to clear a value. Use cocos_find_env first when you are not sure a path is right.',
+    + 'in the same call. An engine version outside the CLI\'s supported range is refused before anything is written. '
+    + 'Pass null to clear a value. Use cocos_find_env first when you are not sure a path is right.',
   parameters: {
     cliPath: {
       oneOf: [{ type: 'string' }, { type: 'null' }],
@@ -324,6 +378,35 @@ export const configureEnvTool = defineTool({
       }
     }
 
+    // Step 0: 写之前先按「将要生效的合并值」探一遍。兼容性不通过就一个字节都不写——
+    // 以前是先写再重探测，不兼容的组合照样落盘，等构建时才失败。
+    // 注意必须带 `pendingOverride`：本地覆盖文件排在探测链最前面，不带它探到的永远是旧答案。
+    const preview = await resolveEnvironment({
+      pendingOverride: next,
+      refresh: true,
+      timeoutMs: REPROBE_TIMEOUT_MS,
+      signal: exec.signal,
+    })
+    const rejection = engineVersionRejection(preview)
+    if (rejection !== null) {
+      return {
+        ok: false,
+        message: [
+          'Nothing was written: the change would leave an environment the CLI does not support.',
+          `  ${rejection}`,
+          'Use a supported engine, or a CLI whose compatibility policy covers this version.',
+        ].join('\n'),
+        validated: { cli, engine },
+        written: { localFile: 'skipped' as WriteState, patchFile: 'skipped' as WriteState, localPath: null, patchPath: null, backups: [] },
+        shadowedBy: null,
+        env: envView(preview),
+        cache: preview.cache,
+        daemons: { stopped: [], kept: [], note: null },
+      }
+    }
+    // 回滚要用的原样：写之前把本地覆盖文件的字节记下来（读不了就在这里失败，还没写任何东西）。
+    const previousLocal = snapshotLocalOverrides()
+
     // Step 1: the durable copy. A row that cannot be written is not fatal — the
     // local file still answers this session — but it must be reported.
     const patchWrite = writePatchRowPaths({
@@ -348,7 +431,21 @@ export const configureEnvTool = defineTool({
 
     // Step 4: prove it, in this process, without waiting for a reload.
     clearEnvironmentCache()
-    const snapshot = await resolveEnvironment({ refresh: true, timeoutMs: REPROBE_TIMEOUT_MS, signal: exec.signal })
+    let snapshot = await resolveEnvironment({ refresh: true, timeoutMs: REPROBE_TIMEOUT_MS, signal: exec.signal })
+
+    // Step 4b: 写之后再核一次。预探测和真实落盘之间磁盘可能变（另一个进程改了引擎或 CLI），
+    // 真写进去的组合若不兼容，就把两份文件都退回这次调用之前的样子，并说明退回得干不干净。
+    let lateReason: string | null = null
+    let rollbackProblems: string[] = []
+    if (localWrite.written) {
+      lateReason = engineVersionRejection(snapshot)
+      if (lateReason !== null) {
+        rollbackProblems = undoWrites(patchWrite, previousLocal)
+        clearEnvironmentCache()
+        snapshot = await resolveEnvironment({ refresh: true, timeoutMs: REPROBE_TIMEOUT_MS, signal: exec.signal })
+      }
+    }
+    const rolledBackLate = lateReason !== null
     const cliResolution = snapshot.cli
     const engineResolution = snapshot.engine
 
@@ -356,19 +453,24 @@ export const configureEnvTool = defineTool({
       ? null
       : `${patchWrite.path ?? 'cordis.patch.yml'} still says cliPath=${before.cliPath ?? '(unset)'}; the local override `
         + 'carries the new value until someone edits the row'
-    const ok = localWrite.written && snapshot.cli !== null
+    const ok = !rolledBackLate && localWrite.written && snapshot.cli !== null
 
     // Step 5: the daemons are still running on the *old* paths. Stop them so the
     // next scene/build call spawns a server that reads the new environment.
     // Gated on the local override actually landing, not on the patch row: a
     // read-only or absent cordis.patch.yml leaves the row unwritten while the
     // local override — the file this process reads — is in force.
-    const reclaim = localWrite.written
+    // 已经回滚的调用不去动 daemon：环境又变回了这次调用之前的样子。
+    const reclaim = localWrite.written && !rolledBackLate
       ? await reclaimDaemons()
       : { stopped: [], kept: [], note: null }
 
     const lines: string[] = []
-    if (ok) {
+    if (rolledBackLate) {
+      lines.push('Nothing was kept: the configuration that landed failed the compatibility check, so both files were restored to what they were before this call.')
+      lines.push(`  ${lateReason ?? ''}`)
+      for (const problem of rollbackProblems) lines.push(`  rollback problem: ${problem}`)
+    } else if (ok) {
       lines.push('Environment configured and re-probed in this session.')
     } else if (rolledBack) {
       lines.push('Nothing was changed: the patch row was written but the local override could not be, so the patch was restored.')
@@ -399,28 +501,14 @@ export const configureEnvTool = defineTool({
       message: lines.join('\n'),
       validated: { cli, engine },
       written: {
-        localFile: localState,
-        patchFile: rolledBack ? 'no' as WriteState : patchState,
+        localFile: rolledBackLate ? 'no' as WriteState : localState,
+        patchFile: rolledBack || rolledBackLate ? 'no' as WriteState : patchState,
         localPath: localWrite.path,
         patchPath: patchWrite.path,
         backups,
       },
       shadowedBy,
-      env: {
-        cli: {
-          path: cliResolution === null ? null : cliResolution.root,
-          source: cliResolution === null ? null : cliResolution.source,
-          version: cliResolution?.version ?? null,
-        },
-        engine: {
-          path: engineResolution.path,
-          source: engineResolution.source,
-          version: engineResolution.version,
-        },
-        requiredFilesPass: snapshot.requiredFilesPass,
-        compatibilityPassed: engineResolution.path !== null && engineVersionSupported(snapshot),
-        warnings: snapshot.warnings,
-      },
+      env: envView(snapshot),
       cache: snapshot.cache,
       daemons: { stopped: reclaim.stopped, kept: reclaim.kept, note: reclaim.note },
     }

@@ -243,6 +243,13 @@ export interface EngineProbeOptions {
    * root of one to decide which drive to name.
    */
   installRoot?: string
+  /**
+   * 本地覆盖文件将要持有的 `enginePath`，代替读那份文件。
+   *
+   * `undefined` 照常读文件；`null`（或空串）表示覆盖文件不点名引擎，落到后面的候选。
+   * `cocos_configure_env` 写之前用它预探测，否则磁盘上的旧值排在最前面，探到的永远是旧答案。
+   */
+  pendingOverride?: string | null
 }
 
 /** One accepted engine location. */
@@ -274,6 +281,16 @@ export interface EngineProbeOutcome {
  * patch row still matches what was recorded when it was written. Read failures
  * degrade to "no candidate" so an optional file can never stop the chain.
  */
+/** 覆盖文件里的一个值，变成候选。 */
+function overrideCandidate(value: string): EngineCandidate {
+  return {
+    label: 'local-override:enginePath',
+    path: resolve(value),
+    source: 'local-override',
+    phase: 'local-override',
+  }
+}
+
 function localOverrideCandidate(warnings: string[]): EngineCandidate | null {
   let row
   try {
@@ -286,12 +303,7 @@ function localOverrideCandidate(warnings: string[]): EngineCandidate | null {
   if (read.status !== 'usable' || read.values === undefined) return null
   const value = read.values.enginePath
   if (value === null || value.length === 0) return null
-  return {
-    label: 'local-override:enginePath',
-    path: resolve(value),
-    source: 'local-override',
-    phase: 'local-override',
-  }
+  return overrideCandidate(value)
 }
 
 /** Turn a verdict into an {@link Attempt}. */
@@ -355,7 +367,11 @@ export function resolveEngine(options: EngineProbeOptions = {}): EngineProbeOutc
   // patch row is edited by hand. Behind them, an install whose row already names
   // an enginePath could never be pointed at a new one without a reload: the tool
   // wrote both files, re-probed the old path and reported success.
-  const localCandidate = localOverrideCandidate(warnings)
+  const localCandidate = options.pendingOverride === undefined
+    ? localOverrideCandidate(warnings)
+    : options.pendingOverride === null || options.pendingOverride.length === 0
+      ? null
+      : overrideCandidate(options.pendingOverride)
   if (localCandidate !== null) direct.push(localCandidate)
 
   // ── 1.5. Explicit overrides ──────────────────────────────────────────────

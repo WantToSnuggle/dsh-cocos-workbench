@@ -29,8 +29,8 @@
  * Run with: npm run verify:daemon
  */
 
-import { execFileSync, spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
@@ -43,6 +43,20 @@ import { getMcpService, hasMcpService, mcpCall, mcpListTools } from '../lib/mcp.
 import { DEFAULT_MCP_PORT, isPortFree, pickFreePort } from '../lib/daemon/port.js'
 import { resolveLaunchPaths } from '../lib/daemon/resolve.js'
 import { CocosDaemon, READY_PROBE_INTERVAL_MS } from '../lib/daemon/manager.js'
+import { DaemonStartError } from '../lib/daemon/errors.js'
+import { resolveNode } from '../lib/env/node.js'
+import * as processTree from '../lib/daemon/process-tree.js'
+import { daemonsForProject as exactDaemonsForProject } from './shared/daemons.mjs'
+import { killTree } from './shared/browser.mjs'
+
+// 主流程里任何一个 await 抛了，顶层 await 的异常会直接结束进程，后面的 finally 走不到，本次
+// 拉起的 daemon 就留在了机器上。退出时同步地把它们收掉（exit 里只能做同步的事）。
+process.on('exit', () => {
+  if (!hasMcpService()) return
+  for (const status of getMcpService().statuses()) {
+    if (typeof status.pid === 'number' && isAlive(status.pid)) killTree(status.pid)
+  }
+})
 import { cleanupDaemons } from './cleanup-daemons.mjs'
 
 const TEST_PROJECT = process.env.COCOS_TEST_PROJECT
@@ -51,9 +65,15 @@ const TEST_PROJECT = process.env.COCOS_TEST_PROJECT
 const STARTUP_TIMEOUT_MS = Number(process.env.COCOS_STARTUP_TIMEOUT_MS ?? 180_000)
 
 const checks = []
+/** 跳过的检查：不算通过，单独计数。 */
+let skips = 0
 function check(label, ok, detail) {
   checks.push({ label, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail === undefined ? '' : ` — ${detail}`}`)
+}
+function skip(label, why) {
+  skips += 1
+  console.log(`SKIP  ${label} — ${why}`)
 }
 
 /** Flatten a tool result's content blocks into text. */
@@ -105,14 +125,12 @@ function normPath(text) {
 /**
  * The daemons that belong to one project.
  *
- * The daemon is spawned as `node <cli> start-mcp-server -j <project> -p <port>`,
- * so the project path is in its command line. This is the instance-scoped test:
- * "no daemon for the project this script drives" is a real assertion about our
- * own process, while "no daemon anywhere on the machine" is not.
+ * 匹配走 `scripts/shared/daemons.mjs`：只认命令行里 `-j <path>` 给出的项目路径，规范化之后逐字
+ * 相等才算。以前按路径子串匹配，`HelloCocos` 会把同前缀兄弟项目 `HelloCocos2` 的 daemon 也
+ * 算成我们的，别的会话的进程就被报成「我们的泄漏」。下面的自检各起了一个这样的诱饵。
  */
 function daemonsForProject(project, rows = cocosDaemons()) {
-  const needle = normPath(project)
-  return rows.filter((row) => normPath(row.command).includes(needle))
+  return exactDaemonsForProject(project, rows)
 }
 
 function describe(rows) {
@@ -126,6 +144,33 @@ function isAlive(pid) {
     return true
   } catch {
     return false
+  }
+}
+
+/** Poll a predicate until it holds or the budget runs out. */
+async function waitFor(predicate, timeoutMs) {
+  for (let waited = 0; waited < timeoutMs; waited += 100) {
+    if (predicate()) return true
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return predicate()
+}
+
+/** 一个进程的直接子进程（按 `ParentProcessId` 查，父进程已退出时也查得到）。 */
+function directChildren(pid) {
+  try {
+    const raw = execFileSync('powershell', [
+      '-NoProfile',
+      '-Command',
+      `Get-CimInstance -Query "SELECT ProcessId, Name FROM Win32_Process WHERE ParentProcessId=${pid}" | Select-Object ProcessId, Name | ConvertTo-Json -Compress`,
+    ], { encoding: 'utf8', timeout: 30_000 })
+    const parsed = JSON.parse(raw.trim() || '[]')
+    const rows = Array.isArray(parsed) ? parsed : [parsed]
+    return rows
+      .filter((row) => typeof row?.ProcessId === 'number')
+      .map((row) => ({ pid: row.ProcessId, name: String(row.Name ?? '') }))
+  } catch {
+    return []
   }
 }
 
@@ -159,6 +204,327 @@ const paths = resolveLaunchPaths({})
 check('resolves the Node 24 runtime', existsSync(paths.nodePath), paths.nodePath)
 check('resolves the cocos-cli entry', existsSync(paths.cliPath), paths.cliPath)
 check('pins no engine when the config names none', paths.enginePath === undefined, String(paths.enginePath))
+
+/**
+ * 启动前的 ABI 校验。
+ *
+ * daemon 以前只看二进制在不在就 spawn：配置里的 `nodePath` 指向系统 Node 时，要等约 20 秒的
+ * 冷启动之后才看到一句和 Node 版本毫无关系的原生模块崩溃。现在启动前先执行这个 Node 读
+ * ABI，和 DSH 自带运行时不一致就拒绝启动，一个进程都不起。
+ *
+ * 这条检查要一份真实存在、能跑、但 ABI 不同的 Node 才证明得了什么——本机 PATH 上的系统
+ * Node 就是。找不到这样的二进制时如实报 SKIP，不冒充通过。
+ *
+ * 基准和那份「ABI 不同的 Node」两个块都要用，所以算在块外。
+ */
+const abiReference = await resolveNode(undefined, 10_000)
+const expectedAbi = abiReference.resolution?.abi ?? null
+const wrongNode = expectedAbi === null ? undefined : await findNodeWithOtherAbi(expectedAbi)
+{
+  if (wrongNode === undefined) {
+    skip(
+      'a Node with the wrong ABI is refused before any process is spawned',
+      `no Node on this machine reports an ABI other than ${expectedAbi ?? 'unknown'}`,
+    )
+  } else {
+    const pidsBefore = new Set(daemonsForProject(TEST_PROJECT).map((row) => row.pid))
+    const refused = new CocosDaemon({
+      projectPath: TEST_PROJECT,
+      preferredPort: undefined,
+      startupTimeoutMs: 5_000,
+      nodePath: wrongNode.path,
+    })
+    let refusal
+    try {
+      await refused.ensureRunning('ABI guard test')
+    } catch (error) {
+      refusal = error
+    }
+    const refusalText = String(refusal?.message).replace(/\s+/g, ' ')
+    check(
+      'a Node with the wrong ABI is refused before any process is spawned',
+      refusal instanceof DaemonStartError
+        && refusalText.includes('ABI')
+        && refusalText.includes(wrongNode.abi)
+        && expectedAbi !== null && refusalText.includes(expectedAbi)
+        && refused.status().state === 'failed',
+      `${wrongNode.path} (ABI ${wrongNode.abi} vs ${expectedAbi}) → ${refusalText.slice(0, 200)}`,
+    )
+    const fresh = daemonsForProject(TEST_PROJECT).filter((row) => !pidsBefore.has(row.pid))
+    check(
+      'the refused start left no process behind',
+      fresh.length === 0 && refused.status().pid === undefined,
+      `${fresh.length} new process(es); pid ${String(refused.status().pid)}`,
+    )
+    await refused.stop()
+  }
+}
+
+// ---------------------------------------- 找不到基准时也拒绝启动，而不是照常启动
+/**
+ * 上面的校验要拿 DSH 自带运行时当基准。环境里一个基准都找不到时（没有 DSH 环境变量，`nodePath`
+ * 也不在 DSH 安装布局里），解析器给出 `abiMatch === null`——以前这时照常启动，校验恰好在这种最
+ * 说不清的环境里不管了。现在：拒绝启动，并说明无法确认 ABI。
+ *
+ * 这种情形在当前进程里造不出来（插件从 `process.execPath` 自己就能回溯到安装根），所以用子进程：
+ * 拿那份 ABI 不同的 Node 启动，环境里去掉所有 `DSH_*` 变量，走一遍真实的启动流程。
+ */
+{
+  const label = 'a start is refused when no DSH runtime can be found to compare the ABI against'
+  if (wrongNode === undefined) {
+    skip(label, `no Node on this machine reports an ABI other than ${expectedAbi ?? 'unknown'}`)
+  } else {
+    const scratch = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-abi-baseline-'))
+    const env = { ...process.env }
+    for (const name of Object.keys(env)) {
+      if (/^DSH_/i.test(name) || name === 'COCOS_DSH_PREFIX') delete env[name]
+    }
+    const libUrl = (relative) => new URL(`../lib/${relative}`, import.meta.url).href
+    // 子进程里的脚本：先报出解析器给的 `abiMatch`（前提是否成立），再真的启动一次。
+    // 看门狗是 ref 的定时器：不该起却起了的时候启动流程会一直耗着（握手等不到应答，重试用的
+    // 又是 unref 的定时器，事件循环一空 Node 就以 unsettled top-level await 退出），有了它
+    // 那种情形也能给出确定的 RESULT，并把拉起来的进程收掉。
+    const script = [
+      `const { CocosDaemon } = await import(${JSON.stringify(libUrl('daemon/manager.js'))})`,
+      `const { DaemonStartError } = await import(${JSON.stringify(libUrl('daemon/errors.js'))})`,
+      `const { resolveNode } = await import(${JSON.stringify(libUrl('env/node.js'))})`,
+      'const probe = await resolveNode(process.execPath, 10_000)',
+      "const report = (extra) => process.stdout.write('RESULT ' + JSON.stringify({ abiMatch: probe.resolution?.abiMatch ?? null, ...extra }) + '\\n')",
+      `const daemon = new CocosDaemon({ projectPath: ${JSON.stringify(scratch)}, startupTimeoutMs: 5_000, nodePath: process.execPath })`,
+      'const watchdog = setTimeout(async () => {',
+      '  try { await daemon.stop() } catch { /* 收尾失败也要把结果说出去 */ }',
+      '  report({ pending: true })',
+      '  process.exit(4)',
+      '}, 45_000)',
+      'let error = null',
+      "try { await daemon.ensureRunning('ABI baseline test') } catch (caught) { error = caught }",
+      'clearTimeout(watchdog)',
+      'const status = daemon.status()',
+      'await daemon.stop()',
+      'report({',
+      '  started: error === null,',
+      '  refused: error instanceof DaemonStartError,',
+      '  code: error?.code ?? null,',
+      '  message: error === null ? null : String(error.message).replace(/\\s+/g, " "),',
+      '  state: status.state,',
+      '  pid: status.pid ?? null,',
+      '})',
+    ].join('\n')
+    let run
+    let fresh = []
+    try {
+      run = spawnSync(wrongNode.path, ['--input-type=module', '--eval', script], {
+        cwd: scratch,
+        env,
+        encoding: 'utf8',
+        timeout: 120_000,
+        windowsHide: true,
+      })
+      fresh = daemonsForProject(scratch)
+    } finally {
+      // 不该起却起了的时候 daemon 真的会被拉起来：兜底收掉，别把它留在机器上。
+      for (const row of fresh) killTree(row.pid)
+      rmSync(scratch, { recursive: true, force: true })
+    }
+    const line = String(run?.stdout ?? '').split(/\r?\n/).find((text) => text.startsWith('RESULT '))
+    let result = null
+    if (line !== undefined) {
+      try {
+        result = JSON.parse(line.slice('RESULT '.length))
+      } catch {
+        result = null
+      }
+    }
+    if (result === null) {
+      check(
+        label,
+        false,
+        `the subprocess printed no result (exit ${String(run?.status)}): ${String(run?.stderr ?? run?.error?.message ?? '').slice(0, 300)}`,
+      )
+    } else if (result.abiMatch !== null) {
+      skip(
+        label,
+        `cannot be built on this machine: even without DSH_* the resolver finds a runtime to compare against (abiMatch ${String(result.abiMatch)})`,
+      )
+    } else {
+      const message = String(result.message)
+      const detail = result.pending === true
+        ? `not refused: the daemon was still trying to start 45 s later (abiMatch ${String(result.abiMatch)})`
+        : `${wrongNode.path} (ABI ${wrongNode.abi}, abiMatch ${String(result.abiMatch)}) → ${message.slice(0, 240)}`
+      check(
+        label,
+        result.pending !== true
+          && result.started === false
+          && result.refused === true
+          && result.code === 'daemon.start-failed'
+          && message.includes('ABI baseline')
+          && message.includes('cannot be confirmed')
+          && message.includes(String(wrongNode.abi))
+          && result.state === 'failed',
+        detail,
+      )
+      check(
+        'the start refused for a missing ABI baseline left no process behind',
+        result.pid === null && fresh.length === 0,
+        `${fresh.length} process(es) for the scratch project; pid ${String(result.pid)}`,
+      )
+    }
+  }
+}
+
+// -------------------------------- daemon 崩溃后留下的子孙进程会被收掉（父 → 子 → 孙夹具）
+/**
+ * `cocos start-mcp-server` 会再拉起 scene worker。daemon 自己崩溃时父进程已经退出，
+ * `taskkill /T` 找不到它的子树，worker 就留在了机器上，继续占着项目的 temp/ 和端口。
+ * 这里用三个普通 Node 进程搭同样的形状：只杀父进程，再看子、孙会不会被收掉。
+ * 另起一棵做对照：创建时间早于「daemon 启动时刻」的子孙（这个 PID 前任主人的孩子）不能被误杀。
+ *
+ * 夹具的子进程必须 `detached`：实测（本机 Node 25 / 24，Windows）非 detached 的子进程会跟着
+ * 父进程一起结束——父死子存这个前提要 detached 才造得出来，不然「收孤儿」永远看不到效果。
+ */
+{
+  const fixture = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-orphans-'))
+  const script = join(fixture, 'tree.mjs')
+  writeFileSync(script, [
+    "import { spawn } from 'node:child_process'",
+    "import { writeFileSync } from 'node:fs'",
+    "import { join } from 'node:path'",
+    "import { fileURLToPath } from 'node:url'",
+    'const depth = Number(process.argv[2])',
+    'const dir = process.argv[3]',
+    'writeFileSync(join(dir, `pid-${depth}`), String(process.pid))',
+    "if (depth > 0) spawn(process.execPath, [fileURLToPath(import.meta.url), String(depth - 1), dir], { stdio: 'ignore', windowsHide: true, detached: true })",
+    'setInterval(() => {}, 1000)',
+  ].join('\n'))
+  const tree = []
+  /** 起一棵三层树，等三个 pid 文件都出现；返回各层 pid 和父进程的启动时刻。 */
+  const startTree = async () => {
+    const dir = mkdtempSync(join(fixture, 'tree-'))
+    const startedAt = Date.now()
+    spawn(process.execPath, [script, '2', dir], { stdio: 'ignore', windowsHide: true })
+    const pids = {}
+    for (let waited = 0; waited < 15_000; waited += 100) {
+      let complete = true
+      for (const depth of [2, 1, 0]) {
+        if (pids[depth] !== undefined) continue
+        try {
+          pids[depth] = Number(readFileSync(join(dir, `pid-${depth}`), 'utf8'))
+        } catch {
+          complete = false
+        }
+      }
+      if (complete) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    tree.push(...[pids[2], pids[1], pids[0]].filter((pid) => typeof pid === 'number'))
+    return { startedAt, parent: pids[2], child: pids[1], grandchild: pids[0] }
+  }
+  try {
+    const first = await startTree()
+    check(
+      'the fixture tree came up (parent, child, grandchild)',
+      [first.parent, first.child, first.grandchild].every((pid) => typeof pid === 'number' && isAlive(pid)),
+      JSON.stringify(first),
+    )
+    // 只杀父进程，不杀树：这正是 daemon 意外崩溃后的形状（子进程是 detached 的，不会跟着死）。
+    process.kill(first.parent)
+    await waitFor(() => !isAlive(first.parent), 5_000)
+    if (typeof processTree.killOrphanedDescendants !== 'function') {
+      check(
+        'killing only the parent leaves the child and grandchild to be reaped',
+        false,
+        'killOrphanedDescendants is not exported from lib/daemon/process-tree.js',
+      )
+    } else {
+      const reaped = await processTree.killOrphanedDescendants(first.parent, first.startedAt)
+      check(
+        'killing only the parent leaves the child and grandchild to be reaped',
+        reaped.killed.includes(first.child)
+          && reaped.killed.includes(first.grandchild)
+          && !isAlive(first.child)
+          && !isAlive(first.grandchild),
+        `reaped ${JSON.stringify(reaped.killed)}; child alive=${isAlive(first.child)}, grandchild alive=${isAlive(first.grandchild)}`
+          + (reaped.failed.length === 0 ? '' : `; failed ${reaped.failed.join(' | ')}`),
+      )
+      const second = await startTree()
+      process.kill(second.parent)
+      await waitFor(() => !isAlive(second.parent), 5_000)
+      // 假装 daemon 一小时后才启动：这些孩子就只可能是这个 PID 前任主人的，不能动。
+      const untouched = await processTree.killOrphanedDescendants(second.parent, Date.now() + 3_600_000)
+      check(
+        'a descendant created before the daemon started is left alone (PID-reuse guard)',
+        untouched.killed.length === 0 && isAlive(second.child) && isAlive(second.grandchild),
+        `killed ${JSON.stringify(untouched.killed)}; child alive=${isAlive(second.child)}, grandchild alive=${isAlive(second.grandchild)}`,
+      )
+      const empty = await processTree.killOrphanedDescendants(second.grandchild, 0)
+      check('a process with no children is a no-op', empty.killed.length === 0 && empty.failed.length === 0, JSON.stringify(empty))
+    }
+  } finally {
+    for (const pid of tree) {
+      try {
+        execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+      } catch {
+        // already gone
+      }
+    }
+    rmSync(fixture, { recursive: true, force: true })
+  }
+}
+
+/** 第一个能跑、且 ABI 不等于 `expectedAbi` 的 Node：当前进程的 Node 加上 PATH 上的每一个。 */
+async function findNodeWithOtherAbi(expectedAbi) {
+  const seen = new Set()
+  const candidates = [process.execPath]
+  for (const dir of (process.env.PATH ?? '').split(';')) {
+    if (dir.trim() !== '') candidates.push(join(dir, 'node.exe'))
+  }
+  for (const candidate of candidates) {
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    if (!existsSync(candidate)) continue
+    const outcome = await resolveNode(candidate, 10_000)
+    const resolution = outcome.resolution
+    if (resolution !== null && resolution.abi !== expectedAbi) return { path: resolution.path, abi: resolution.abi }
+  }
+  return undefined
+}
+
+// ------------------------------------------ spawn 失败要立刻报出来，带着操作系统的原因
+/**
+ * 工作目录不存在时 spawn 只有 `error`，没有 `exit`。以前握手轮询只盯 `exit`：要空转到启动预算
+ * 耗尽，最后报「initialize 没应答」，真正的原因被盖掉。预算故意给 60 秒——报得快才算对。
+ */
+{
+  const missingProject = join(tmpdir(), `dsh-cocos-workbench-no-such-project-${process.pid}`)
+  const spawnFailed = new CocosDaemon({
+    projectPath: missingProject,
+    preferredPort: undefined,
+    startupTimeoutMs: 60_000,
+  })
+  let spawnError
+  const spawnStartedAt = Date.now()
+  try {
+    await spawnFailed.ensureRunning('spawn error test')
+  } catch (error) {
+    spawnError = error
+  }
+  const spawnText = String(spawnError?.message).replace(/\s+/g, ' ')
+  check(
+    'a spawn failure is reported at once, with the operating system reason',
+    spawnError instanceof DaemonStartError
+      && spawnText.includes('could not be spawned')
+      && spawnText.includes('ENOENT')
+      && Date.now() - spawnStartedAt < 10_000,
+    `${Date.now() - spawnStartedAt}ms ${spawnText.slice(0, 200)}`,
+  )
+  check(
+    'the failed spawn leaves the daemon failed with no process',
+    spawnFailed.status().state === 'failed' && spawnFailed.status().pid === undefined,
+    `state ${spawnFailed.status().state}`,
+  )
+  await spawnFailed.stop()
+}
 
 /**
  * 配置里的 `enginePath` 已不存在时，不能原样交给 CLI。
@@ -279,6 +645,12 @@ check(
     '-e', 'setInterval(() => {}, 1_000)',
     'start-mcp-server', '-j', TEST_PROJECT, '-p', '0',
   ], { stdio: 'ignore' })
+  // 同前缀的兄弟项目不是我们的：路径只差一个后缀，按子串匹配会被算进来（于是别人会话的进程
+  // 被当成我们的泄漏），按 `-j` 精确匹配就不会。它必须一直在场却从不被计入。
+  const sibling = spawn(process.execPath, [
+    '-e', 'setInterval(() => {}, 1_000)',
+    'start-mcp-server', '-j', `${TEST_PROJECT}-sibling`, '-p', '0',
+  ], { stdio: 'ignore' })
   try {
     await new Promise((wait) => setTimeout(wait, 1_500))
     const detected = leakedDaemons()
@@ -288,8 +660,15 @@ check(
       sawDecoy,
       `decoy pid ${decoy.pid} detected=${sawDecoy} of ${detected.length} matched`,
     )
+    check(
+      'a daemon of a sibling project that only shares our path prefix is never counted as ours (self-check)',
+      detected.every((row) => row.pid !== sibling.pid),
+      `sibling pid ${sibling.pid} counted=${detected.some((row) => row.pid === sibling.pid)}`,
+    )
   } finally {
-    try { execFileSync('taskkill', ['/PID', String(decoy.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {}
+    for (const pid of [decoy.pid, sibling.pid]) {
+      try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }) } catch { /* already gone */ }
+    }
   }
   await new Promise((wait) => setTimeout(wait, 1_500))
   const afterReap = leakedDaemons()
@@ -869,6 +1248,38 @@ if (process.env.COCOS_SKIP_BUILD === '1') {
         && new Set(known.map((entry) => entry.projectPath.toLowerCase())).size === 2,
       `${known.length} daemon(s) known: ${known.map((entry) => `${entry.projectPath} (${entry.state})`).join(', ')}`,
     )
+    // ── daemon 意外崩溃后，它留下的 scene worker 也要被收掉 ──────────────
+    // 只杀 daemon 自己（taskkill 不带 /T）：父进程一退出，taskkill /T 就找不到这棵树了，
+    // worker 以前就这么留在机器上。现在 exit 处理里会按 ParentProcessId 把子孙收掉。
+    // 收不干净时 finally 兜底，别把 worker 留在机器上，也别让它占着 secondRoot 的 temp/。
+    // 实测本机的 scene worker 是非 detached 拉起的，会跟着 daemon 一起退出，所以这条在本机
+    // 看的是「状态变 failed、没有进程留下」；detached 孤儿的收取由上面的三层夹具证明。
+    const crashedPid = second.status().pid
+    const workers = typeof crashedPid === 'number' ? directChildren(crashedPid) : []
+    try {
+      if (typeof crashedPid !== 'number' || workers.length === 0) {
+        skip(
+          'a daemon that dies on its own takes its scene worker with it',
+          `daemon pid ${String(crashedPid)} has ${workers.length} child process(es); nothing to reap`,
+        )
+      } else {
+        execFileSync('taskkill', ['/PID', String(crashedPid), '/F'], { stdio: 'ignore' })
+        const gone = await waitFor(() => workers.every((worker) => !isAlive(worker.pid)), 30_000)
+        check(
+          'a daemon that dies on its own takes its scene worker with it',
+          gone && second.status().state === 'failed',
+          `daemon pid ${crashedPid}; workers ${workers.map((worker) => `${worker.pid}(${worker.name}) alive=${isAlive(worker.pid)}`).join(', ')}; state ${second.status().state}`,
+        )
+      }
+    } finally {
+      for (const worker of workers) {
+        try {
+          execFileSync('taskkill', ['/PID', String(worker.pid), '/T', '/F'], { stdio: 'ignore' })
+        } catch {
+          // already gone
+        }
+      }
+    }
   } finally {
     await second.stop()
     rmSync(secondRoot, { recursive: true, force: true })
@@ -907,7 +1318,7 @@ check('dispose removes the MCP service', hasMcpService() === false)
 }
 
 const failed = checks.filter((entry) => !entry.ok)
-console.log(`\n${checks.length - failed.length}/${checks.length} checks passed (cold start ${(coldStartMs / 1000).toFixed(1)}s)`)
+console.log(`\n${checks.length - failed.length}/${checks.length} checks passed${skips === 0 ? '' : `, ${skips} skipped`} (cold start ${(coldStartMs / 1000).toFixed(1)}s)`)
 if (failed.length > 0) {
   console.error('FAILED:', failed.map((entry) => entry.label).join('; '))
   process.exitCode = 1

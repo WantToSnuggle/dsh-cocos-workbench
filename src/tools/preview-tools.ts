@@ -152,7 +152,8 @@ const previewTool = defineTool({
     + 'so the game can be opened in a browser or webview.\n'
     + '- action "start" (default): start (or reuse) the preview for a platform and return the URL.\n'
     + '- action "status": report the running server(s).\n'
-    + '- action "stop": close the server(s).\n'
+    + '- action "stop": close the server(s) of one project. A project is required (the argument, '
+    + 'the session default or the plugin config): with none it is rejected rather than closing every preview.\n'
     + 'The server is loopback-only, read-only, serves index.html for directory URLs, sends real '
     + 'MIME types for .js/.wasm/.json/.css/.png and friends, supports single byte ranges, and refuses '
     + 'any path that escapes the build output directory. It is closed automatically when the plugin unloads.\n'
@@ -214,13 +215,9 @@ const previewTool = defineTool({
       const projectPath = resolveProjectPath(args.project)
       const platform = (args.platform ?? '').trim()
       if (projectPath === undefined) {
-        const stopped = await manager.stop()
-        return {
-          ok: true,
-          action,
-          status: 'closed',
-          text: stopped === 0 ? 'No preview was running.' : `Stopped ${stopped} preview server(s).`,
-        }
+        // 没有任何项目可停时必须拒绝：以前这里调用无参的 stop()，把所有项目的预览一起关掉，
+        // 而调用方只是忘了传 project。
+        return rejected(action, NO_PROJECT_REASON)
       }
       const stopped = await manager.stop(projectPath, platform === '' ? undefined : platform)
       return {

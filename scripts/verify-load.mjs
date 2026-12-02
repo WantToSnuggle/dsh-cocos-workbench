@@ -24,6 +24,8 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
 import { BUILD_NOTICE_SOURCE } from '../lib/build/notice-source.js'
+import { resolveProjectPath } from '../lib/tools/project.js'
+import { resolve } from 'node:path'
 
 /**
  * The tools this plugin registers today: the layer 0 environment check, the
@@ -284,6 +286,80 @@ check(
   'cocos_create reports a local rejection without an error result',
   badSceneName.isError === false && badSceneName.value?.buildable === false,
   `isError=${badSceneName.isError} buildable=${badSceneName.value?.buildable}`,
+)
+
+// stop 不带 project、会话和配置里也没有项目时必须拒绝：以前它会调用无参的 stop()，
+// 把所有项目的预览一起关掉。这里只看返回值，不碰任何真实的预览。
+const blindStop = await ctx.tools.execute({
+  callId: 'verify-load-7',
+  name: 'cocos_preview',
+  arguments: { action: 'stop' },
+  signal: AbortSignal.timeout(10_000),
+})
+const blindStopText = blindStop.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+check(
+  'cocos_preview stop with no project anywhere is rejected instead of stopping every preview',
+  blindStop.isError === false && blindStop.value?.ok === false && blindStop.value?.action === 'stop',
+  blindStopText.split('\n')[0],
+)
+check(
+  'the rejected stop names the missing project as the reason',
+  blindStopText.includes('No Cocos project is selected'),
+  blindStopText.split('\n')[0],
+)
+
+// cocos_create 会关掉其它项目的预览（行为保留），工具描述里必须明说，模型才知道要重新起。
+const createToolSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_create')
+check(
+  'cocos_create says in its description that it closes the previews of other projects',
+  typeof createToolSchema?.description === 'string'
+  && createToolSchema.description.includes('closes the previews of every other project'),
+  typeof createToolSchema?.description === 'string' ? `${createToolSchema.description.length} chars` : 'no schema',
+)
+const previewToolSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_preview')
+check(
+  'cocos_preview says in its description that stop needs a project',
+  typeof previewToolSchema?.description === 'string' && previewToolSchema.description.includes('with none it is rejected'),
+  typeof previewToolSchema?.description === 'string' ? `${previewToolSchema.description.length} chars` : 'no schema',
+)
+
+// 相对路径的 project 一律当作"没有项目"：它会被按进程工作目录解析，而 DSH 的工作目录取决于怎么启动。
+const ABSOLUTE_PROJECT = resolve('/', 'abs', 'dir')
+check(
+  'a relative project path is rejected rather than resolved against the working directory',
+  resolveProjectPath('relative/dir') === undefined && resolveProjectPath('./here') === undefined,
+  `relative/dir -> ${String(resolveProjectPath('relative/dir'))}`,
+)
+check(
+  'an absolute project path is taken as-is',
+  resolveProjectPath(ABSOLUTE_PROJECT) === ABSOLUTE_PROJECT,
+  String(resolveProjectPath(ABSOLUTE_PROJECT)),
+)
+
+// cocos_mcp_call 是逃生口：以前把 data 全量 JSON 给模型，没有上限。结构化输出超过 20000 字符
+// 要截断并标注。直接调 render，不碰任何 MCP 服务。
+const callRender = ctx.tools.get('cocos_mcp_call')?.output?.render
+const renderCall = (value) => (typeof callRender === 'function'
+  ? callRender({ name: 'scene-dump', arguments: {} }, value).map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+  : '')
+const bigData = { rows: Array.from({ length: 2000 }, (_, index) => ({ id: index, name: `node-${index}`, path: 'db://assets/main.scene' })) }
+const bigText = renderCall({ ok: true, name: 'scene-dump', code: 200, data: bigData, text: '' })
+const bigJsonLength = JSON.stringify(bigData, null, 2).length
+check(
+  'cocos_mcp_call caps a structured payload at 20000 characters',
+  typeof callRender === 'function' && bigJsonLength > 20000 && bigText.length < bigJsonLength && bigText.length <= 20000 + 200,
+  `json=${bigJsonLength} rendered=${bigText.length}`,
+)
+check(
+  'cocos_mcp_call marks a capped payload as truncated and keeps its head',
+  /truncated/i.test(bigText) && bigText.startsWith('scene-dump ok (code 200)\n{\n  "rows": [') && bigText.includes('"id": 1999') === false,
+  bigText.slice(-140).replace(/\n/g, ' | '),
+)
+const smallText = renderCall({ ok: true, name: 'scene-dump', code: 200, data: { count: 3 }, text: '' })
+check(
+  'cocos_mcp_call leaves a small structured payload whole',
+  smallText === 'scene-dump ok (code 200)\n{\n  "count": 3\n}',
+  smallText,
 )
 
 // 6b. The build completion notice's message source is a v4 producer-owned kind.

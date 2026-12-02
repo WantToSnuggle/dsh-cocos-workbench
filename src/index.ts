@@ -28,6 +28,7 @@ import { registerConfigureEnvTools } from './tools/configure-env-tools.js'
 import { registerDoctorTools } from './tools/doctor-tools.js'
 import { registerFetchTools } from './tools/fetch-tools.js'
 import { registerFindEnvTools } from './tools/find-env-tools.js'
+import { registerGameTools } from './tools/game-tools.js'
 import { registerMcpTools } from './tools/mcp-tools.js'
 import { registerPreviewTools } from './tools/preview-tools.js'
 import { registerSceneTools } from './tools/scene-tools.js'
@@ -58,7 +59,7 @@ export interface Config {
   /**
    * 没有在「Cocos 工作台」里开过开关的工作区，工具默认可见还是隐藏。
    *
-   * 缺省 `true`：14 个工具和 Cocos 提示段对每个工作区都是关的，直到在工作台里打开一次。
+   * 缺省 `true`：15 个工具和 Cocos 提示段对每个工作区都是关的，直到在工作台里打开一次。
    * 那个选择记在 `<profile>/cocos-switch.json` 里，按工作区区分，跨重启保留。
    * 写 `false` 则全局可见、不看开关——给没有工作台可点的宿主（没有 `webServer`）留的出口。
    * 与 {@link Config.enabled} 无关：`enabled: false` 一个工具都不注册；`hidden` 全部注册、
@@ -224,7 +225,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }, 'dsh-cocos-workbench.daemon')
 
   // The prompt section comes before the tools: it tells the model the pipeline
-  // order and the traps, which is what makes fourteen tools enough instead of
+  // order and the traps, which is what makes fifteen tools enough instead of
   // registering the server's ~105 MCP tools individually.
   registerSystemPrompt(ctx, (scope) => gate.isHidden(scope))
 
@@ -248,6 +249,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   // produced, so it sits right after it: build → preview is the last two steps
   // of the "one sentence to a running artefact" chain.
   registerPreviewTools(ctx)
+  // Layer 1d: the agent playtest. It drives the very preview `cocos_preview`
+  // serves — through the workbench shell the user is looking at — so the model
+  // can test what it built and the user can watch it play.
+  registerGameTools(ctx)
   // Layer 2: status, catalog search and the raw MCP escape hatch. The 105 MCP
   // tools are never registered individually.
   registerMcpTools(ctx)
@@ -263,14 +268,14 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Every name the gate denies is registered now, so a mask computed from a
   // half-built registry can be replaced by the real one. Doing this last is the
   // whole point of the switch being a restriction rather than a registration
-  // decision: the fourteen tools are always registered, and a hidden session only
+  // decision: the fifteen tools are always registered, and a hidden session only
   // stops seeing them.
   gate.markReady()
 
   // The workbench routes are a *soft* dependency: `webServer` is a host service
   // that the desktop profile may not provide at all. Reaching it through
   // `ctx.inject` instead of the plugin's own `inject` list means a host without
-  // it leaves this child fiber pending and the fourteen tools above unaffected —
+  // it leaves this child fiber pending and the fifteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
   // `connection` 放在同一个 inject 里：每条路由都先过宿主的 DSH 访问校验，宿主给不出
@@ -293,7 +298,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   logger.info(
     'dsh-cocos-workbench %s loaded; cocos_ping, cocos_doctor, cocos_create, cocos_scene_create, cocos_scene_node, '
-    + 'cocos_scene_query, cocos_build, cocos_preview, cocos_mcp_status, cocos_mcp_list, '
+    + 'cocos_scene_query, cocos_build, cocos_preview, cocos_game, cocos_mcp_status, cocos_mcp_list, '
     + 'cocos_mcp_call, cocos_find_env, cocos_configure_env, cocos_fetch registered',
     version,
   )

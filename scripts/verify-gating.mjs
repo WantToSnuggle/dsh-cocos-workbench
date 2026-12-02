@@ -190,7 +190,7 @@ async function main() {
     await announce(h.ctx, agent)
 
     await switchTools(h, 'toggle', WS_A, true)
-    check('开：这个工作区出现全部 14 个工具', cocosNames(h.ctx, agent).length === GATEABLE_TOOL_COUNT,
+    check('开：这个工作区出现全部 15 个工具', cocosNames(h.ctx, agent).length === GATEABLE_TOOL_COUNT,
       `${cocosNames(h.ctx, agent).length}`)
     const on = await toolsOf(h, 'toggle')
     check('开：/state 报开关为开，来源是工作区记录', on.enabled === true && on.source === 'workspace', JSON.stringify(on))
@@ -205,7 +205,7 @@ async function main() {
 
     await switchTools(h, 'toggle', WS_A, false)
     check('关：零个 Cocos 工具留下', cocosNames(h.ctx, agent).length === 0, cocosNames(h.ctx, agent).join(', ') || '(none)')
-    check('关：全局视图仍然是 14 个', cocosNames(h.ctx, undefined).length === GATEABLE_TOOL_COUNT)
+    check('关：全局视图仍然是 15 个', cocosNames(h.ctx, undefined).length === GATEABLE_TOOL_COUNT)
 
     for (let i = 0; i < 5; i += 1) {
       await switchTools(h, 'toggle', WS_A, false)
@@ -251,7 +251,7 @@ async function main() {
     check('两个工作区起步时都看不到工具', cocosNames(h.ctx, a).length === 0 && cocosNames(h.ctx, b).length === 0)
 
     await switchTools(h, 'session-a', WS_A, true)
-    check('工作区 A 开：A 的会话看到 14 个', cocosNames(h.ctx, a).length === GATEABLE_TOOL_COUNT)
+    check('工作区 A 开：A 的会话看到 15 个', cocosNames(h.ctx, a).length === GATEABLE_TOOL_COUNT)
     check('工作区 A 开：B 的会话仍然是零个', cocosNames(h.ctx, b).length === 0)
     check(
       '工作区 A 开：A 的另一个会话在同一次调用里跟着变',

@@ -1,5 +1,5 @@
 /**
- * The fourteen tool names this plugin registers, in one place.
+ * The fifteen tool names this plugin registers, in one place.
  *
  * The gate has to name exactly the tools it masks, and a typo is not a silent
  * no-op: `tools.restrict()` rejects an unknown name and the throw happens while
@@ -26,6 +26,8 @@ export const COCOS_SCENE_QUERY = 'cocos_scene_query'
 export const COCOS_BUILD = 'cocos_build'
 /** `cocos_preview` — serve a build output. */
 export const COCOS_PREVIEW = 'cocos_preview'
+/** `cocos_game` — run the game in the workbench shell and play it as the agent. */
+export const COCOS_GAME = 'cocos_game'
 /** `cocos_mcp_status` — MCP daemon state. */
 export const COCOS_MCP_STATUS = 'cocos_mcp_status'
 /** `cocos_mcp_list` — search the server's ~105-tool catalog. */
@@ -55,6 +57,7 @@ export const GATEABLE_TOOLS = [
   COCOS_SCENE_QUERY,
   COCOS_BUILD,
   COCOS_PREVIEW,
+  COCOS_GAME,
   COCOS_MCP_STATUS,
   COCOS_MCP_LIST,
   COCOS_MCP_CALL,

@@ -50,7 +50,6 @@
  * @module dsh-cocos-workbench/scripts/verify-live-device
  */
 
-import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -61,6 +60,8 @@ import { fileURLToPath } from 'node:url'
 import { contentTypeFor } from '../lib/preview/mime.js'
 import { FADE_MS, PHONE_FRAME_RATIO, renderDevicePage } from '../lib/preview/device.js'
 import { qrMatrix, qrPath } from '../lib/preview/qr.js'
+import { findBrowser, killTree, launchBrowser } from './shared/browser.mjs'
+import { Cdp } from './shared/cdp.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = resolve(here, '..')
@@ -95,45 +96,6 @@ function check(label, ok, detail) {
 }
 
 // ------------------------------------------------------------------ environment
-
-/** Locate a Chromium-family browser: env override, PATH, then the usual roots. */
-function findBrowser() {
-  const override = process.env.COCOS_DEVICE_BROWSER
-  if (override !== undefined && existsSync(override)) return override
-
-  for (const command of ['msedge.exe', 'chrome.exe']) {
-    try {
-      const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      const first = out.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && existsSync(line))
-      if (first !== undefined) return first
-    } catch {
-      /* not on PATH */
-    }
-  }
-
-  const roots = [
-    process.env['ProgramFiles(x86)'],
-    process.env['ProgramFiles'],
-    process.env['ProgramW6432'],
-    process.env['LOCALAPPDATA'],
-  ].filter(root => typeof root === 'string' && root !== '')
-
-  const layouts = [
-    ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
-    ['Google', 'Chrome', 'Application', 'chrome.exe'],
-  ]
-
-  for (const root of roots) {
-    for (const layout of layouts) {
-      const candidate = join(root, ...layout)
-      if (existsSync(candidate)) return candidate
-    }
-  }
-  return null
-}
-
-// ------------------------------------------------------------------ the server
-
 /**
  * Serve the shell at `/` and the build under `/game/`, plus an SSE endpoint the
  * test can drive.
@@ -299,104 +261,7 @@ function startServer(buildDir) {
 }
 
 // ------------------------------------------------------------------ the browser
-
-/** Launch headless Edge with a debugging port on stdout/stderr. */
-function launchBrowser(executable, profileDir) {
-  const headful = process.env.COCOS_DEVICE_HEADFUL === '1'
-  const args = [
-    headful ? '--window-position=0,0' : '--headless=new',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--use-angle=swiftshader',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + profileDir,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-gpu',
-    '--window-size=1000,760',
-    'about:blank',
-  ]
-
-  const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-  const stderr = []
-  child.stderr.on('data', chunk => stderr.push(chunk.toString()))
-
-  return new Promise((done, fail) => {
-    const timer = setTimeout(
-      () => fail(new Error(`no DevTools endpoint: ${stderr.join('').slice(-600)}`)),
-      25_000,
-    )
-    const poll = () => {
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr.join(''))
-      if (match !== null) {
-        clearTimeout(timer)
-        done({ child, wsUrl: match[1] })
-        return
-      }
-      setTimeout(poll, 150)
-    }
-    poll()
-  })
-}
-
-/** Minimal CDP client: one socket, flattened sessions, promise per call. */
-class Cdp {
-  #socket
-  #nextId = 1
-  #pending = new Map()
-
-  constructor(socket) {
-    this.#socket = socket
-    socket.addEventListener('message', event => {
-      const payload = JSON.parse(typeof event.data === 'string' ? event.data : event.data.toString())
-      if (payload.id === undefined) return
-      const entry = this.#pending.get(payload.id)
-      if (entry === undefined) return
-      this.#pending.delete(payload.id)
-      if (payload.error !== undefined) entry.reject(new Error(payload.error.message))
-      else entry.resolve(payload.result)
-    })
-  }
-
-  static async attach(wsUrl) {
-    const socket = new WebSocket(wsUrl)
-    await new Promise((done, fail) => {
-      socket.addEventListener('open', done, { once: true })
-      socket.addEventListener('error', () => fail(new Error(`CDP socket failed: ${wsUrl}`)), { once: true })
-    })
-    return new Cdp(socket)
-  }
-
-  send(method, params = {}, sessionId) {
-    const id = this.#nextId++
-    const promise = new Promise((done, fail) => this.#pending.set(id, { resolve: done, reject: fail }))
-    const frame = sessionId === undefined ? { id, method, params } : { id, method, params, sessionId }
-    this.#socket.send(JSON.stringify(frame))
-    return promise
-  }
-
-  /** Evaluate in the page and return the value (throwing on a page exception). */
-  async evaluate(sessionId, expression) {
-    const result = await this.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    }, sessionId)
-    if (result.exceptionDetails !== undefined) {
-      throw new Error(result.exceptionDetails.text ?? 'evaluate threw')
-    }
-    return result.result.value
-  }
-
-  close() {
-    try {
-      this.#socket.close()
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
+// 浏览器启动与 CDP 客户端用 scripts/shared 那一份：启动失败会杀掉进程树，掉线后命令会结束。
 // ------------------------------------------------------------------ page probes
 
 /**
@@ -1242,7 +1107,7 @@ async function main() {
     return
   }
 
-  const executable = findBrowser()
+  const executable = findBrowser('COCOS_DEVICE_BROWSER')
   if (executable === null) {
     console.error('verify-live-device: no Edge or Chrome found')
     process.exitCode = 1
@@ -1250,18 +1115,27 @@ async function main() {
   }
   console.log(`verify-live-device: browser ${executable}`)
 
-  const { port, emit, subscriberCount, close, lan } = await startServer(BUILD_DIR)
   // A fresh profile per run: a reused one carries state from the previous run
   // (cookies, cached service workers) and makes failures non-reproducible.
   const profileDir = mkdtempSync(join(tmpdir(), 'cw-device-profile-'))
-  const { child, wsUrl } = await launchBrowser(executable, profileDir)
-  const cdp = await Cdp.attach(wsUrl)
-  const pid = child.pid
+  let port
+  let emit
+  let subscriberCount
+  let close
+  let lan
+  let cdp = null
+  let pid
 
   let sessionId = null
   let targetId = null
 
+  // 起服务器、起浏览器也放进 try：这两步里任何一步失败，finally 都要把已经起来的那一半收走。
+  // 以前 try 从「驱动页面」才开始，起浏览器失败会留下一个监听中的服务器和一个 profile 目录。
   try {
+    ({ port, emit, subscriberCount, close, lan } = await startServer(BUILD_DIR))
+    const launched = await launchBrowser(executable, profileDir, { headful: process.env.COCOS_DEVICE_HEADFUL === '1' })
+    cdp = await Cdp.attach(launched.wsUrl)
+    pid = launched.child.pid
     const created = await cdp.send('Target.createTarget', { url: 'about:blank' })
     targetId = created.targetId
     sessionId = (await cdp.send('Target.attachToTarget', { targetId, flatten: true })).sessionId
@@ -1724,13 +1598,10 @@ async function main() {
     if (cdp !== null && targetId !== null) {
       await cdp.send('Target.closeTarget', { targetId }).catch(() => {})
     }
-    cdp.close()
-    try {
-      child.kill()
-    } catch {
-      /* already gone */
-    }
-    await close()
+    cdp?.close()
+    // 整棵进程树一起收：只 kill 主进程会留下渲染子进程。
+    if (pid !== undefined) killTree(pid)
+    if (typeof close === 'function') await close()
     // Chrome writes asynchronously; a removal attempted while it is still
     // shutting down can leave a partial tree behind.
     await sleep(500)
@@ -1744,7 +1615,7 @@ async function main() {
   // ---------------------------------------------------------------- cleanup proof
 
   await sleep(500)
-  check('9a. the browser process is gone', pid === undefined || !alive(pid), `pid=${pid}`)
+  check('9a. the browser process is gone', pid !== undefined && !alive(pid), `pid=${pid}`)
   const stillListening = await new Promise(done => {
     const probe = createServer()
     probe.once('error', () => done(true))

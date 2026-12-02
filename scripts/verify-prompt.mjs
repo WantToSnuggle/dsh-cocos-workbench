@@ -118,6 +118,7 @@ for (const [step, tool] of [
   ['4.', 'cocos_scene_create'],
   ['5.', 'cocos_build'],
   ['6.', 'cocos_preview'],
+  ['7.', 'cocos_game'],
 ]) {
   check(`the pipeline names step ${step} ${tool}`, text.includes(`${step} ${tool}`), tool)
 }

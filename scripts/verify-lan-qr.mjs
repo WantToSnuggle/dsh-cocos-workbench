@@ -229,18 +229,20 @@ await withGuard(tokenA, async (port) => {
   const good = await request(port, `/__device/?k=${tokenA}`)
   const cookie = good.headers['set-cookie']
   const cookieText = Array.isArray(cookie) ? cookie.join('; ') : String(cookie ?? '')
+  /** 日志里的 cookie 只留属性、不留值：值就是令牌本身。 */
+  const shownCookie = cookieText.replace(new RegExp(`(${TOKEN_COOKIE}=)[^;\\s]+`), '$1***')
   check('4e. the right token is allowed', good.status === 200, `${good.status}`)
-  check('4f. the right token sets the cookie', cookieText.includes(tokenA), cookieText)
-  check('4g. the cookie is scoped to the device path', cookieText.includes(`Path=${TOKEN_PATH}`), cookieText)
+  check('4f. the right token sets the cookie', cookieText.includes(tokenA), shownCookie)
+  check('4g. the cookie is scoped to the device path', cookieText.includes(`Path=${TOKEN_PATH}`), shownCookie)
   check(
     '4h. the cookie is HttpOnly and SameSite=Lax',
     cookieText.includes('HttpOnly') && /SameSite=Lax/i.test(cookieText),
-    cookieText,
+    shownCookie,
   )
   check(
     '4i. the cookie is not Secure (the device view is plain HTTP)',
     !/;\s*Secure/i.test(cookieText),
-    cookieText,
+    shownCookie,
   )
 
   const withCookie = await request(port, '/__device/', { cookie: `${TOKEN_COOKIE}=${tokenA}` })

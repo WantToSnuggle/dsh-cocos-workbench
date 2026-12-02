@@ -41,6 +41,7 @@ import { peekEnvironment, resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
 import type { Gate } from '../gating/gate.js'
 import { getPreviewManager, isPlatformId, previewRootOf } from '../preview/manager.js'
+import type { AgentSessionView } from '../preview/server.js'
 import type { PreviewStatus } from '../preview/types.js'
 import { resolveProjectPath } from '../tools/project.js'
 import { registerAssetsRoutes } from './routes-assets.js'
@@ -613,6 +614,10 @@ export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: stri
   const preview: PreviewStatus | null = project === null || previewManager === undefined
     ? null
     : previewManager.get(project, session.platform) ?? null
+  // agent 会话跟着这个项目、这个平台的预览服务器走。
+  const playtest: AgentSessionView | null = project === null || previewManager === undefined
+    ? null
+    : previewManager.serverFor(project, session.platform)?.agentSession() ?? null
 
   const lastBuild = latestBuildFor(project)
 
@@ -633,6 +638,7 @@ export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: stri
     },
     lastBuild: lastBuild === null ? null : toBuildView(lastBuild),
     preview: preview === null ? null : toPreviewView(preview),
+    playtest,
     buildOutput: readBuildOutput(project, session.platform),
     tools: toolsViewFor(ctx, gate, sid),
   }

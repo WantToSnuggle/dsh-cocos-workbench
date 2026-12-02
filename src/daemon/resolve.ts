@@ -8,13 +8,13 @@
  * disagree about which Node or which checkout is in use, and the daemon would be
  * the one that silently picked the system Node.
  *
- * The function stays **synchronous** because the daemon calls it from inside its
- * start path, where awaiting a full environment probe (which spawns a Node
- * process to verify the ABI) would add ~120 ms to every cold start for a check
- * the resolver already performed. It therefore uses the *candidate lists* rather
- * than the verified resolution: existence is enough to spawn, and a binary that
- * exists but cannot run produces a clear `daemon.start-failed` with the child's
- * stderr attached.
+ * The function stays **synchronous** so the start path can fail fast on a missing
+ * binary or CLI script. It therefore uses the *candidate lists* rather than the
+ * verified resolution, which makes `nodePath` here only the first candidate that
+ * *exists* — the daemon does not spawn that one as-is. Before spawning it runs the
+ * Node it will use through the Env Resolver (`resolveNode`, see
+ * `CocosDaemon.#verifiedNodePath`), which executes the binary and refuses the
+ * start on an ABI mismatch: the ~120 ms is negligible next to a cold start.
  *
  * 引擎同理：配置了 `enginePath` 时，由 Env Resolver 的同步探测（`../env/engine.js`，
  * 只 stat 加读一个 package.json）给出真正要固定的引擎，见 {@link resolveLaunchPaths}。
@@ -31,7 +31,7 @@ import { DaemonStartError } from './errors.js'
 
 /** Where the daemon finds its executable and CLI script. */
 export interface LaunchPaths {
-  /** Absolute path to the Node 24 binary. */
+  /** Absolute path to the first Node candidate that exists (see the module doc). */
   nodePath: string
   /** Absolute path to `cocos-cli/dist/cli.js`. */
   cliPath: string

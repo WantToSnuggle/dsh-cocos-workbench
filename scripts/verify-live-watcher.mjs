@@ -150,9 +150,28 @@ const root = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-watcher-'))
 const assets = join(root, 'assets')
 mkdirSync(assets, { recursive: true })
 
+/**
+ * 删掉一个临时目录，失败只记下来。在各段的 `finally` 里、dispose 之后调用：中途断言抛了
+ * 异常，目录也不会留在 `%TEMP%` 里；失败本身在结尾作为检查报出来。
+ */
+const cleanupErrors = []
+function removeTempDir(directory) {
+  try {
+    rmSync(directory, { recursive: true, force: true })
+  } catch (error) {
+    cleanupErrors.push(`${directory}: ${error.message}`)
+  }
+}
+
 const watch = recorder()
 const errors = []
 let watcher
+
+/** 第一批里的每个事件都满足 `predicate`；批次为空不算过（`[].every(...)` 恒真）。 */
+const firstBatchOnly = (recorder, predicate) => {
+  const batch = recorder.batches[0] ?? []
+  return batch.length > 0 && batch.every(predicate)
+}
 
 try {
   watcher = createAssetWatcher({
@@ -196,18 +215,18 @@ try {
   )
   check(
     'a path reports the raw event types that produced it',
-    (watch.batches[0] ?? []).every((event) => event.types.length > 0
+    firstBatchOnly(watch, (event) => event.types.length > 0
       && event.types.every((type) => type === 'rename' || type === 'change')),
     (watch.batches[0] ?? []).map((event) => `${event.path}:${event.types.join('+')}`).join(', '),
   )
   check(
     'an event carries an absolute path alongside the relative one',
-    (watch.batches[0] ?? []).every((event) => event.absolutePath.startsWith(assets)),
+    firstBatchOnly(watch, (event) => event.absolutePath.startsWith(assets)),
     watch.batches[0]?.[0]?.absolutePath,
   )
   check(
     'a written file is reported as existing and not a directory',
-    (watch.batches[0] ?? []).every((event) => event.exists && !event.isDirectory),
+    firstBatchOnly(watch, (event) => event.exists && !event.isDirectory),
     `${(watch.batches[0] ?? []).filter((event) => event.exists).length} existing`,
   )
 
@@ -345,6 +364,7 @@ try {
   } catch {
     // Nothing to do: the assertions above already covered this path.
   }
+  removeTempDir(root)
 }
 
 // --- E: a watcher that cannot be opened reports and recovers ---------------
@@ -408,26 +428,17 @@ try {
   } catch {
     // Covered above.
   }
+  removeTempDir(failureRoot)
 }
 
 // --- cleanup --------------------------------------------------------------
 
-// Dispose must have released the handles; if it did not, rmSync fails on Windows
-// and the failure is worth seeing rather than hiding.
-let cleaned = true
-let cleanupError
-for (const directory of [root, failureRoot]) {
-  try {
-    rmSync(directory, { recursive: true, force: true })
-  } catch (error) {
-    cleaned = false
-    cleanupError = error.message
-  }
-}
+// 两个临时目录都已在各自的 `finally` 里、dispose 之后删过。dispose 必须已经释放句柄；
+// 没有的话 rmSync 在 Windows 上会失败，这个失败值得看见而不是藏起来。
 check(
   'the temporary directories are removable after dispose',
-  cleaned,
-  cleaned ? 'both removed' : cleanupError,
+  cleanupErrors.length === 0,
+  cleanupErrors.length === 0 ? 'both removed' : cleanupErrors.join('; '),
 )
 
 const failed = checks.filter((entry) => !entry.ok)

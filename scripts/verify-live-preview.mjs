@@ -58,10 +58,10 @@
  * ## Cleanup
  *
  * The browser, the SSE stream and the preview server are torn down in `finally`;
- * every probe file written into `assets/` is removed and a final build restores a
- * healthy `build/web-mobile`, so the next script in the chain does not inherit a
- * broken artifact. The script then proves the browser pid is gone and the port
- * refuses connections.
+ * the script then proves the browser pid is gone and the port refuses connections.
+ *
+ * 项目边界：被预览的是 `projects/MyCocos4Game` 的副本（`test-projects/LivePreview`），不是真实
+ * 项目——探针文件、被改坏的脚本、随之而来的构建都只发生在副本上，跑完副本一并删掉。
  *
  * Run with the DSH-bundled Node:
  *
@@ -69,7 +69,8 @@
  *
  * Overridable inputs:
  *
- *     COCOS_LIVE_PROJECT     project to preview (default: projects/MyCocos4Game)
+ *     COCOS_LIVE_PROJECT     source project to copy (default: projects/MyCocos4Game)
+ *     COCOS_TEST_PROJECTS    parent of the copy (default: ../test-projects)
  *     COCOS_LIVE_BROWSER     browser executable instead of PATH/registry lookup
  *     COCOS_LIVE_BOOT_MS     engine boot budget (default 120000)
  *     COCOS_LIVE_BUILD_MS    one build budget (default 300000)
@@ -78,10 +79,9 @@
  * @module dsh-cocos-workbench/scripts/verify-live-preview
  */
 
-import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { cpSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { Context } from '@deepseek-ai/cordis'
@@ -94,18 +94,43 @@ import { getMcpService } from '../lib/mcp.js'
 import { PHONE_FRAME_RATIO } from '../lib/preview/device.js'
 import { getPreviewManager } from '../lib/preview/manager.js'
 import { lanAddress } from '../lib/lan.js'
+import { findBrowser, killTree, launchBrowser } from './shared/browser.mjs'
+import { Cdp, redactSecrets } from './shared/cdp.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = resolve(here, '..')
 const workspace = resolve(pluginRoot, '..')
 
-/** The project under preview. */
-const PROJECT = process.env.COCOS_LIVE_PROJECT ?? join(workspace, 'projects', 'MyCocos4Game')
+/** 拷贝的来源：真实项目，已经有一次 web-mobile 构建。 */
+const SOURCE_PROJECT = process.env.COCOS_LIVE_PROJECT ?? join(workspace, 'projects', 'MyCocos4Game')
+const TEST_PROJECTS = process.env.COCOS_TEST_PROJECTS ?? join(workspace, 'test-projects')
+/**
+ * 本次运行用的项目副本。这个脚本会往 assets/ 里写探针、把一个脚本改坏再恢复，
+ * 这些都不该落在真实项目上：拷一份到 test-projects/ 下，跑完删掉。
+ */
+const PROJECT = join(TEST_PROJECTS, 'LivePreview')
 const PLATFORM = 'web-mobile'
 const CLI_ROOT = process.env.COCOS_LIVE_CLI ?? join(workspace, 'cocos-cli-main')
 const ENGINE_ROOT = process.env.COCOS_LIVE_ENGINE ?? join(workspace, 'engine-src')
 const BUILD_DIR = join(PROJECT, 'build', PLATFORM)
 const ASSETS = join(PROJECT, 'assets')
+
+/**
+ * 拷一份项目到 `to`：`temp/` 不拷（派生目录，daemon 起来会自己重建），`build/` 要留着——
+ * 这个脚本的前提是已有一次构建。副本换一个新的 uuid：真实项目的 daemon 可能正跑在用户
+ * 自己的会话里，共用一个 uuid 会共用 asset-db 缓存目录、互相污染 import。
+ */
+function copyProject(from, to) {
+  rmSync(to, { recursive: true, force: true })
+  cpSync(from, to, {
+    recursive: true,
+    filter: (src) => relative(from, src).split(/[\\/]/)[0] !== 'temp',
+  })
+  const manifest = join(to, 'package.json')
+  const raw = JSON.parse(readFileSync(manifest, 'utf8'))
+  raw.uuid = randomUUID()
+  writeFileSync(manifest, `${JSON.stringify(raw, null, 4)}\n`, 'utf8')
+}
 
 /** How long the engine may take to boot before the run is a failure. */
 const BOOT_MS = Number(process.env.COCOS_LIVE_BOOT_MS ?? 120_000)
@@ -188,139 +213,7 @@ async function waitFor(probe, timeoutMs, intervalMs = 100) {
 
 // ------------------------------------------------------------------ environment
 
-/** Locate a Chromium-family browser: env override, PATH, then the usual roots. */
-function findBrowser() {
-  const override = process.env.COCOS_LIVE_BROWSER
-  if (override !== undefined && existsSync(override)) return override
-
-  for (const command of ['msedge.exe', 'chrome.exe']) {
-    try {
-      const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      const first = out.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && existsSync(line))
-      if (first !== undefined) return first
-    } catch {
-      /* not on PATH */
-    }
-  }
-
-  const roots = [
-    process.env['ProgramFiles(x86)'],
-    process.env['ProgramFiles'],
-    process.env['ProgramW6432'],
-    process.env['LOCALAPPDATA'],
-  ].filter(root => typeof root === 'string' && root !== '')
-
-  const layouts = [
-    ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
-    ['Google', 'Chrome', 'Application', 'chrome.exe'],
-  ]
-
-  for (const root of roots) {
-    for (const layout of layouts) {
-      const candidate = join(root, ...layout)
-      if (existsSync(candidate)) return candidate
-    }
-  }
-  return null
-}
-
-/** Launch headless Edge with a debugging port on stderr. */
-function launchBrowser(executable, profileDir) {
-  const headful = process.env.COCOS_LIVE_HEADFUL === '1'
-  const args = [
-    headful ? '--window-position=0,0' : '--headless=new',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--use-angle=swiftshader',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + profileDir,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-gpu',
-    '--window-size=1000,760',
-    'about:blank',
-  ]
-
-  const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-  const stderr = []
-  child.stderr.on('data', chunk => stderr.push(chunk.toString()))
-
-  return new Promise((done, fail) => {
-    const timer = setTimeout(
-      () => fail(new Error(`no DevTools endpoint: ${stderr.join('').slice(-600)}`)),
-      25_000,
-    )
-    const poll = () => {
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr.join(''))
-      if (match !== null) {
-        clearTimeout(timer)
-        done({ child, wsUrl: match[1] })
-        return
-      }
-      setTimeout(poll, 150)
-    }
-    poll()
-  })
-}
-
-/** Minimal CDP client: one socket, flattened sessions, promise per call. */
-class Cdp {
-  #socket
-  #nextId = 1
-  #pending = new Map()
-
-  constructor(socket) {
-    this.#socket = socket
-    socket.addEventListener('message', event => {
-      const payload = JSON.parse(typeof event.data === 'string' ? event.data : event.data.toString())
-      if (payload.id === undefined) return
-      const entry = this.#pending.get(payload.id)
-      if (entry === undefined) return
-      this.#pending.delete(payload.id)
-      if (payload.error !== undefined) entry.reject(new Error(payload.error.message))
-      else entry.resolve(payload.result)
-    })
-  }
-
-  static async attach(wsUrl) {
-    const socket = new WebSocket(wsUrl)
-    await new Promise((done, fail) => {
-      socket.addEventListener('open', done, { once: true })
-      socket.addEventListener('error', () => fail(new Error(`CDP socket failed: ${wsUrl}`)), { once: true })
-    })
-    return new Cdp(socket)
-  }
-
-  send(method, params = {}, sessionId) {
-    const id = this.#nextId++
-    const promise = new Promise((done, fail) => this.#pending.set(id, { resolve: done, reject: fail }))
-    const frame = sessionId === undefined ? { id, method, params } : { id, method, params, sessionId }
-    this.#socket.send(JSON.stringify(frame))
-    return promise
-  }
-
-  /** Evaluate in the page and return the value (throwing on a page exception). */
-  async evaluate(sessionId, expression) {
-    const result = await this.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-    }, sessionId)
-    if (result.exceptionDetails !== undefined) {
-      throw new Error(result.exceptionDetails.text ?? 'evaluate threw')
-    }
-    return result.result.value
-  }
-
-  close() {
-    try {
-      this.#socket.close()
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
+// 浏览器查找、启动与 CDP 客户端用 scripts/shared 那一份：启动失败会杀掉进程树，掉线后命令会结束。
 // ------------------------------------------------------------------ HTTP helpers
 
 /** GET a URL and return status, lower-cased headers and text. */
@@ -374,6 +267,7 @@ async function openSse(url) {
   const decoder = new TextDecoder()
   let buffer = ''
   let closed = false
+  let ended = false
 
   const pump = (async () => {
     try {
@@ -405,6 +299,8 @@ async function openSse(url) {
       }
     } catch {
       /* aborted or socket closed; both are normal at teardown */
+    } finally {
+      ended = true
     }
   })()
 
@@ -412,6 +308,13 @@ async function openSse(url) {
     status: response.status,
     contentType: response.headers.get('content-type') ?? '',
     events,
+    /**
+     * 流还连着：对端没结束它，也没出错。`status` 只是打开那一刻记下的应答码，之后不会再变，
+     * 所以"流还开着"只能问这里。
+     */
+    get open() {
+      return !ended && !closed
+    },
     /** Every event of one type, in arrival order. */
     of(type) {
       return events.filter(event => event.name === type || event.payload?.type === type)
@@ -639,12 +542,16 @@ async function main() {
   console.log(`  project  ${PROJECT}`)
   console.log(`  build    ${BUILD_DIR}`)
 
-  const buildExists = existsSync(join(BUILD_DIR, 'index.html'))
-  check('the project has a web-mobile build to preview', buildExists, BUILD_DIR)
-  if (!buildExists) {
-    console.log('\nNothing to preview; run `cocos_build` for web-mobile first.')
+  const sourceBuilt = existsSync(join(SOURCE_PROJECT, 'build', PLATFORM, 'index.html'))
+  check('the source project has a web-mobile build to preview', sourceBuilt, SOURCE_PROJECT)
+  if (!sourceBuilt) {
+    console.log('\nNothing to preview; run `cocos_build` for web-mobile on the source project first.')
     return
   }
+  copyProject(SOURCE_PROJECT, PROJECT)
+  const buildExists = existsSync(join(BUILD_DIR, 'index.html'))
+  check('the project under preview is a copy under test-projects/ and carries the build', buildExists, BUILD_DIR)
+  if (!buildExists) return
 
   const browserExe = findBrowser()
   check('a Chromium-family browser is available', browserExe !== null, String(browserExe))
@@ -683,9 +590,6 @@ async function main() {
   let profileDir
   let browserPid
   let base = ''
-  /** The script §10.8 breaks, and its original text, so `finally` can restore it. */
-  let brokenScriptPath = null
-  let brokenScriptOriginal = null
 
   try {
     // ------------------------------------------------------------ start preview
@@ -874,8 +778,6 @@ async function main() {
     const scriptPath = join(ASSETS, 'scripts', 'GameRoot.ts')
     const scriptOriginal = existsSync(scriptPath) ? readFileSync(scriptPath, 'utf8') : null
     check('8: the project has a script to break', scriptOriginal !== null, scriptPath)
-    brokenScriptPath = scriptPath
-    brokenScriptOriginal = scriptOriginal
 
     const failAt = Date.now()
     const failBefore = sse.events.length
@@ -901,7 +803,7 @@ async function main() {
     const lanOpen = await httpPost(`${deviceUrl}lan`)
     const lanUrl = lanOpen.json?.url ?? null
     const lanQr = lanOpen.json?.qr ?? null
-    check('11: the LAN view opens on request', lanOpen.status === 200 && typeof lanUrl === 'string' && lanUrl.includes('?k='), `${lanOpen.status} ${String(lanUrl).slice(0, 64)}`)
+    check('11: the LAN view opens on request', lanOpen.status === 200 && typeof lanUrl === 'string' && lanUrl.includes('?k='), `${lanOpen.status} ${redactSecrets(String(lanUrl)).slice(0, 64)}`)
     check('11: the LAN view ships QR path data', typeof lanQr === 'string' && lanQr.startsWith('M'), `${String(lanQr).length} chars`)
 
     if (typeof lanUrl === 'string' && lanUrl !== '') {
@@ -932,7 +834,8 @@ async function main() {
       const withToken = await httpGet(lanUrl)
       const cookie = withToken.headers['set-cookie'] ?? ''
       check('11: the LAN route accepts the query token', withToken.status === 200 && withToken.text.includes('cw-shell'), `status ${withToken.status}`)
-      check('11: the token becomes a scoped HttpOnly cookie', cookie.includes('dshcocos=') && cookie.includes('HttpOnly') && cookie.includes('Path=/__device'), cookie.slice(0, 80))
+      // cookie 的值就是令牌本身（或由它派生）：detail 里只留属性，不留值。
+      check('11: the token becomes a scoped HttpOnly cookie', cookie.includes('dshcocos=') && cookie.includes('HttpOnly') && cookie.includes('Path=/__device'), String(cookie).replace(/^(dshcocos=)[^;]+/, '$1***').slice(0, 80))
 
       const wrongToken = await httpGet(`${bare}?k=${'0'.repeat(128)}`)
       check('11: a wrong token is refused', wrongToken.status === 403, `status ${wrongToken.status}`)
@@ -943,18 +846,12 @@ async function main() {
       check('11: the closed LAN view stops answering', lanAfterStop.status === 0, `status ${lanAfterStop.status}`)
     }
 
-    check('the device stream is still open at the end', sse.status === 200, `${sse.events.length} events seen`)
+    check('the device stream is still open at the end', sse.open === true && sse.status === 200, `${sse.open ? 'open' : 'ended'}; ${sse.events.length} events seen`)
   } finally {
     // ---------------------------------------------------------------- teardown
 
     if (cdp !== undefined) cdp.close()
-    if (browser !== undefined) {
-      try {
-        browser.kill()
-      } catch {
-        /* already gone */
-      }
-    }
+    if (browser !== undefined && browser.exitCode === null) killTree(browser.pid)
     if (sse !== undefined) await sse.close()
     offStart?.()
     offFinish?.()
@@ -964,52 +861,15 @@ async function main() {
     }
     await fiber.dispose().catch(() => {})
 
-    removeProbes()
-
-    // A crash mid-§10.8 must not leave the project with a syntax error, or every
-    // later script in the chain builds a broken artifact.
-    if (brokenScriptPath !== null && brokenScriptOriginal !== null) {
-      try {
-        writeFileSync(brokenScriptPath, brokenScriptOriginal, 'utf8')
-      } catch {
-        /* the recovery build below reports a stuck file */
-      }
+    // 测试项目是副本：插件释放时在途构建已被中止，也没有哪条下游脚本会再用它，直接删掉。
+    // 以前这里有「把改坏的脚本写回去、把 build/ 修好」的收尾，那是为了不让真实项目带着语法
+    // 错误和空产物留给下一条脚本；改成副本之后不再需要。
+    try {
+      rmSync(PROJECT, { recursive: true, force: true })
+    } catch {
+      /* 被占用没删掉：留给下一次运行开头的 copyProject 清理，下面那条检查会红 */
     }
-
-    // A failed build empties `build/<platform>/` — the builder clears the output
-    // before it compiles — and a recovery build already in flight can empty it
-    // again *after* this teardown starts. Either way every later script in the
-    // chain would see "nothing to preview", so wait until the build manager has
-    // been idle for a few seconds *and* index.html is on disk before exiting.
-    // `manager.stop` only stops preview servers; it never cancels a build, so an
-    // SSE `rebuilt` event is not proof that the artifact has been written back
-    // (observed race: event seen, file missing at exit, file reappeared ~8 s later).
-    const artifact = join(BUILD_DIR, 'index.html')
-    const deadline = Date.now() + BUILD_MS
-    let quietSince = Date.now()
-    let repaired = false
-    let restored = false
-    while (Date.now() < deadline) {
-      const active = buildManager?.activeFor(PROJECT)
-      const present = existsSync(artifact)
-      if (active !== undefined) {
-        quietSince = Date.now()
-      } else if (!present && !repaired) {
-        console.log('(the build output was left empty; rebuilding it before exit)')
-        try {
-          buildManager.start({ projectPath: PROJECT, platform: PLATFORM })
-        } catch {
-          /* a build started between the probe and here; the loop retries */
-        }
-        repaired = true
-        quietSince = Date.now()
-      } else if (present && Date.now() - quietSince >= 3_000) {
-        restored = true
-        break
-      }
-      await sleep(250)
-    }
-    check('the build output is restored after the run', restored, restored ? `${artifact} ready` : `${artifact} missing`)
+    check('the test copy is removed after the run', !existsSync(PROJECT), PROJECT)
 
     if (browserPid !== undefined) {
       const gone = await waitFor(() => {

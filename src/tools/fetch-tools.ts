@@ -14,14 +14,22 @@
  *
  * 两条边界：
  * - 只访问 github.com / codeload.github.com / raw.githubusercontent.com / api.github.com，
- *   镜像前缀只拼在这些地址前面；
+ *   镜像前缀只拼在这些地址前面；重定向手动跟随，每一跳都要求 https 且主机在允许名单里；
  * - 只写安装根之下的路径，且总是先写 `.part`、校验通过后再改名，失败不留半成品。
+ *
+ * 信任链（镜像是不受信任的第三方，所以完整性不能靠它）：
+ * - 单文件模式下，可执行、归档、脚本类文件必须带 `expectedSha256` 才允许走镜像，没有哈希只走直连
+ *   （直连是到 GitHub 自身的 TLS）；其它文件不带哈希也可以走镜像，带了就校验。
+ * - 子目录模式的清单固定从 api.github.com 直连取，每个文件下载后按清单里的 git blob SHA-1 校验，
+ *   所以文件本身可以放心走镜像。
+ * - 写入途中一旦超过期望大小（或硬上限）立即中止，镜像没法用无限流把盘写满。
  *
  * 取消与超时：每个请求的 signal 都与 `exec.signal` 合并，调用方取消后不会再有请求在飞。
  *
  * @module dsh-cocos-workbench/tools/fetch-tools
  */
 
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -56,6 +64,8 @@ export const BUILTIN_MIRRORS: readonly string[] = [
 
 /** moretools.app 的 GitHub 加速节点页。节点直接写在 HTML 里，抓下来就能用。 */
 const MIRROR_INDEX_URL = 'https://www.moretools.app/zh-CN/github-proxy'
+/** 节点页自己（含它的跳转）允许出现的主机。 */
+const INDEX_HOSTS: ReadonlySet<string> = new Set(['www.moretools.app', 'moretools.app'])
 
 /** 镜像缓存文件名，放在 DSH profile 目录下。 */
 const MIRROR_CACHE_FILE = 'gh-mirrors.json'
@@ -96,6 +106,59 @@ const TREE_FILE_TIMEOUT_MS = 2 * 60 * 1000
 const TREE_CONCURRENCY = 6
 const TREE_FILE_LIMIT = 500
 
+/** 没有期望大小时的硬上限：镜像没法用一个无限流把盘写满。 */
+const DEFAULT_MAX_BYTES = 4 * 1024 * 1024 * 1024
+/** git/trees 清单的上限；大仓库的 recursive 清单也只有几 MB。 */
+const LISTING_MAX_BYTES = 64 * 1024 * 1024
+/** 节点页的上限，读够了就停。 */
+const INDEX_PAGE_MAX_BYTES = 5 * 1024 * 1024
+
+/** 手动跟随重定向时最多走几跳。 */
+const MAX_REDIRECTS = 5
+
+/**
+ * 受保护的扩展名：可执行文件、归档、脚本与源码。这类内容进了引擎或编辑器就会被编译执行，
+ * 所以经不受信任的镜像下载之前必须知道它应该长什么样（`expectedSha256`）。
+ */
+const PROTECTED_EXTENSIONS: ReadonlySet<string> = new Set([
+  // 二进制与库
+  'exe', 'dll', 'node', 'pyd', 'so', 'dylib', 'wasm', 'lib', 'a', 'sys', 'scr', 'com', 'msi', 'jar', 'class',
+  // 归档：里面装的通常就是上面这些
+  'zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'deb', 'rpm', 'apk', 'appimage',
+  // 脚本与源码
+  'bat', 'cmd', 'ps1', 'sh', 'vbs', 'js', 'mjs', 'cjs', 'ts', 'py',
+])
+
+/** 目标文件的扩展名是否属于受保护的那一类（`.tar.gz` 看最后一段，`.d.ts` 算 `.ts`）。 */
+export function isProtectedDest(dest: string): boolean {
+  return PROTECTED_EXTENSIONS.has(extname(dest).toLowerCase().replace(/^\./, ''))
+}
+
+/**
+ * 镜像主机是否可能是公网地址。只做字面判断：IP 形式落在环回、私有、链路本地、未指定、
+ * 组播与保留段上的，以及 `localhost`，一律不算。域名解析到内网的情况这里看不出来，
+ * 由重定向逐跳复查兜底。
+ */
+export function isPublicMirrorHost(host: string): boolean {
+  const name = host.toLowerCase()
+  if (name === 'localhost' || name.endsWith('.localhost')) return false
+  if (name.startsWith('[') && name.endsWith(']')) {
+    // IPv6 字面量：只放过全球单播地址（2000::/3）。
+    const body = name.slice(1, -1)
+    return /^[23][0-9a-f]{3}:/.test(body)
+  }
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name)
+  if (match === null) return true
+  const first = Number(match[1])
+  const second = Number(match[2])
+  if (first === 0 || first === 10 || first === 127) return false
+  if (first === 169 && second === 254) return false
+  if (first === 172 && second >= 16 && second <= 31) return false
+  if (first === 192 && second === 168) return false
+  if (first === 100 && second >= 64 && second <= 127) return false
+  return first < 224
+}
+
 /** 有些镜像与 GitHub 的 API 对没有 UA 的请求直接拒绝。 */
 const USER_AGENT = 'dsh-cocos-workbench/cocos_fetch'
 
@@ -110,6 +173,8 @@ export interface FetchDeps {
   readonly mirrors?: readonly string[]
   /** 下载开始多久之后判断线路是否太慢。只给验证脚本把等待缩短用。 */
   readonly slowAfterMs?: number
+  /** 没有期望大小时的硬上限。只给验证脚本把它调小用。 */
+  readonly maxBytes?: number
 }
 
 /** 一条线路：空前缀是直连。 */
@@ -119,6 +184,9 @@ interface Route {
 }
 
 const DIRECT: Route = { prefix: '', label: 'direct' }
+
+/** 什么都知道不了的下载（比如清单本身）：只按状态码、长度和文件头校验。 */
+const NO_INTEGRITY: Expected = { bytes: null, sha256: null, gitBlobSha1: null }
 
 /** 一次测速的结果。 */
 interface Probe {
@@ -184,6 +252,98 @@ interface FileOutcome {
 interface TreeFile {
   path: string
   bytes: number
+  /** 清单给出的 git blob SHA-1；清单缺它或格式不对时为 null，这种文件不下载。 */
+  sha: string | null
+}
+
+/** 重定向指向了不允许的地址；记成这条线路的失败原因。 */
+class RedirectRefused extends Error {
+  constructor(message: string) {
+    super(`redirect refused: ${message}`)
+    this.name = 'RedirectRefused'
+  }
+}
+
+/** 写入途中超过了大小上限。 */
+class TooLarge extends Error {
+  constructor(readonly bytes: number, readonly cap: number) {
+    super(`size cap exceeded: more than ${cap} bytes`)
+    this.name = 'TooLarge'
+  }
+}
+
+/** 这条线路上允许出现的主机：GitHub 自身，加上（镜像线路）镜像自己的主机。 */
+function allowedHostsFor(route: Route): ReadonlySet<string> {
+  if (route.prefix === '') return ALLOWED_HOSTS
+  const mirrorHost = new URL(route.prefix).hostname.toLowerCase()
+  return new Set([...ALLOWED_HOSTS, mirrorHost])
+}
+
+/**
+ * 发请求并逐跳复查重定向。
+ *
+ * `fetch` 默认自己跟随重定向，跟到哪儿没人管：镜像完全可以 302 到内网地址或另一个主机。
+ * 这里改成手动跟随，每一跳都要求 https，且主机在 `allowedHosts` 里；不满足就抛
+ * {@link RedirectRefused}，并且不会去碰那个地址。
+ */
+async function fetchChecked(
+  fetchImpl: Fetch,
+  url: string,
+  init: RequestInit,
+  allowedHosts: ReadonlySet<string>,
+): Promise<Response> {
+  let current = url
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const response = await fetchImpl(current, { ...init, redirect: 'manual' })
+    if (response.status < 300 || response.status >= 400 || response.status === 304) return response
+    const location = response.headers.get('location')
+    await response.body?.cancel()
+    // 没有 Location 的 3xx 当普通响应交回去，由调用方按状态码拒绝。
+    if (location === null) return response
+    let next: URL
+    try {
+      next = new URL(location, current)
+    } catch {
+      throw new RedirectRefused(`malformed Location: ${location.slice(0, 80)}`)
+    }
+    const host = next.hostname.toLowerCase()
+    if (next.protocol !== 'https:' || !allowedHosts.has(host)) {
+      throw new RedirectRefused(`not allowed to follow to ${next.protocol}//${host}`)
+    }
+    current = next.toString()
+  }
+  throw new RedirectRefused(`more than ${MAX_REDIRECTS} redirects`)
+}
+
+/** 读文本响应，但最多读 `maxBytes`，读够就停，不让一个超大响应占满内存。 */
+async function readTextCapped(response: Response, maxBytes: number): Promise<string> {
+  const declared = response.headers.get('content-length')
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) throw new TooLarge(Number(declared), maxBytes)
+  if (response.body === null) return ''
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  for (;;) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    bytes += chunk.value.byteLength
+    if (bytes > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new TooLarge(bytes, maxBytes)
+    }
+    chunks.push(chunk.value)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/** 一次下载的失败原因是不是内容层面的：大小、哈希或文件头不对。 */
+function isContentFailure(verdict: string): boolean {
+  return /mismatch|truncated|HTML page|empty response|not a |bad signature|not JSON/.test(verdict)
+}
+
+/** git 对一个 blob 的 SHA-1：`"blob <size>\0"` 加内容，和 git/trees 清单里的 `sha` 同一口径。 */
+function gitBlobSha1(body: Buffer): string {
+  return createHash('sha1').update(`blob ${body.length}\0`).update(body).digest('hex')
 }
 
 /**
@@ -270,7 +430,7 @@ export function parseMirrorIndex(html: string): string[] {
     } catch {
       continue
     }
-    if (isExcludedHost(host) || BUILTIN_MIRRORS.includes(prefix) || found.includes(prefix)) continue
+    if (isExcludedHost(host) || !isPublicMirrorHost(host) || BUILTIN_MIRRORS.includes(prefix) || found.includes(prefix)) continue
     found.push(prefix)
     if (found.length >= INDEX_LIMIT) break
   }
@@ -286,7 +446,7 @@ function insideOf(root: string, path: string): string | null {
   return absolute
 }
 
-/** 候选线路：直连在前，镜像按主机名去重。 */
+/** 候选线路：直连在前，镜像按主机名去重；内网与环回地址的"镜像"不要。 */
 function buildRoutes(mirrors: readonly string[]): Route[] {
   const routes: Route[] = [DIRECT]
   const seen = new Set<string>()
@@ -297,7 +457,7 @@ function buildRoutes(mirrors: readonly string[]): Route[] {
     } catch {
       continue
     }
-    if (seen.has(host)) continue
+    if (seen.has(host) || !isPublicMirrorHost(host)) continue
     seen.add(host)
     routes.push({ prefix, label: host })
   }
@@ -349,11 +509,10 @@ async function probe(fetchImpl: Fetch, route: Route, url: string, signal: AbortS
     reason,
   })
   try {
-    const response = await fetchImpl(route.prefix + url, {
+    const response = await fetchChecked(fetchImpl, route.prefix + url, {
       signal: AbortSignal.any([signal, timeout]),
-      redirect: 'follow',
       headers: { 'user-agent': USER_AGENT },
-    })
+    }, allowedHostsFor(route))
     if (response.status !== 200) {
       await response.body?.cancel()
       return finish(false, response.status, 0, `HTTP ${response.status}`)
@@ -377,6 +536,7 @@ async function probe(fetchImpl: Fetch, route: Route, url: string, signal: AbortS
     if (!completed) await reader.cancel().catch(() => undefined)
     return finish(true, 200, bytes, null, completed)
   } catch (error) {
+    if (error instanceof RedirectRefused) return finish(false, null, 0, error.message)
     return finish(false, null, 0, describeError(error, signal, timeout))
   }
 }
@@ -418,13 +578,23 @@ async function rankRoutes(
   return { ordered, probes }
 }
 
-/** 下载一条线路：流式写 `.part`，四项校验都过才改名。 */
+/** 一次下载要知道的"应该长什么样"：期望大小、SHA-256（单文件模式）、git blob SHA-1（子目录模式）。 */
+interface Expected {
+  bytes: number | null
+  sha256: string | null
+  gitBlobSha1: string | null
+}
+
+/**
+ * 下载一条线路：流式写 `.part`，校验都过才改名。写入途中超过期望大小（或硬上限）即中止。
+ */
 async function download(
   fetchImpl: Fetch,
   route: Route,
   url: string,
   dest: string,
-  expectedBytes: number | null,
+  expected: Expected,
+  maxBytes: number,
   timeoutMs: number,
   signal: AbortSignal,
   policy: SlowPolicy,
@@ -433,15 +603,21 @@ async function download(
   const part = `${dest}.part`
   const timeout = AbortSignal.timeout(timeoutMs)
   const fail = (http: number | null, bytes: number, verdict: string): Failure => ({ ok: false, http, bytes, verdict })
+  // 期望大小已知时就用它当上限；否则用硬上限。
+  const cap = expected.bytes ?? maxBytes
+  const sha256 = expected.sha256 === null ? null : createHash('sha256')
+  // git blob 的哈希以 `"blob <size>\0"` 开头，所以必须先知道大小；没有大小就不算它。
+  const blobSha1 = expected.gitBlobSha1 === null || expected.bytes === null
+    ? null
+    : createHash('sha1').update(`blob ${expected.bytes}\0`)
   let handle: Awaited<ReturnType<typeof open>> | null = null
   let bytes = 0
   let http: number | null = null
   try {
-    const response = await fetchImpl(route.prefix + url, {
+    const response = await fetchChecked(fetchImpl, route.prefix + url, {
       signal: AbortSignal.any([signal, timeout]),
-      redirect: 'follow',
       headers: { 'user-agent': USER_AGENT },
-    })
+    }, allowedHostsFor(route))
     http = response.status
     if (response.status !== 200) {
       await response.body?.cancel()
@@ -458,8 +634,16 @@ async function download(
     for (;;) {
       const chunk = await reader.read()
       if (chunk.done) break
-      bytes += chunk.value?.byteLength ?? 0
-      await handle.write(chunk.value ?? new Uint8Array(0))
+      const piece = chunk.value ?? new Uint8Array(0)
+      bytes += piece.byteLength
+      // 上限在写入途中就生效：镜像没法用一个无限流把盘写满。
+      if (bytes > cap) {
+        await reader.cancel().catch(() => undefined)
+        throw new TooLarge(bytes, cap)
+      }
+      await handle.write(piece)
+      sha256?.update(piece)
+      blobSha1?.update(piece)
       const elapsed = Date.now() - started
       if (policy.giveUpWhenSlow && elapsed >= policy.slowAfterMs && (bytes / elapsed) * 1000 < SLOW_BYTES_PER_SECOND) {
         throw new SlowRoute(bytes, elapsed)
@@ -472,9 +656,9 @@ async function download(
     if (declared !== null && /^\d+$/.test(declared) && Number(declared) !== bytes) {
       return fail(http, bytes, `truncated: Content-Length ${declared} but received ${bytes}`)
     }
-    // 校验二：调用方给出的期望大小。
-    if (expectedBytes !== null && expectedBytes !== bytes) {
-      return fail(http, bytes, `size mismatch: expected ${expectedBytes} but received ${bytes}`)
+    // 校验二：调用方给出的期望大小（写入途中超限的那部分已经在循环里拦下了）。
+    if (expected.bytes !== null && expected.bytes !== bytes) {
+      return fail(http, bytes, `size mismatch: expected ${expected.bytes} but received ${bytes}`)
     }
     // 校验三：不是空文件。
     if (bytes === 0) return fail(http, 0, 'empty response')
@@ -488,10 +672,29 @@ async function download(
     }
     const problem = inspectHead(head, dest)
     if (problem !== null) return fail(http, bytes, problem)
+    // 校验五：SHA-256（单文件模式下调用方给了才校验）。
+    if (sha256 !== null && expected.sha256 !== null) {
+      const actual = sha256.digest('hex')
+      if (actual !== expected.sha256) return fail(http, bytes, `sha256 mismatch: expected ${expected.sha256} but got ${actual}`)
+    }
+    // 校验六：git blob SHA-1（子目录模式，清单直连取回，是这一路的信任锚）。
+    if (blobSha1 !== null && expected.gitBlobSha1 !== null) {
+      const actual = blobSha1.digest('hex')
+      if (actual !== expected.gitBlobSha1) {
+        return fail(http, bytes, `sha mismatch: the listing says ${expected.gitBlobSha1} but got ${actual}`)
+      }
+    }
     await rename(part, dest)
     return { ok: true, http: 200, bytes, verdict: 'verified', elapsedMs: Date.now() - started }
   } catch (error) {
     if (error instanceof SlowRoute) return fail(http, bytes, error.message)
+    if (error instanceof TooLarge) {
+      // 期望大小已知时，超限就是大小不符，用同一个说法让模型一眼看懂。
+      return fail(http, bytes, expected.bytes === null
+        ? `${error.message} (aborted after ${bytes} bytes)`
+        : `size mismatch: expected ${expected.bytes} but received more than ${cap} (aborted at ${bytes} bytes)`)
+    }
+    if (error instanceof RedirectRefused) return fail(http, 0, error.message)
     return fail(http, bytes, describeError(error, signal, timeout))
   } finally {
     if (handle !== null) await handle.close().catch(() => undefined)
@@ -533,13 +736,12 @@ async function loadIndexMirrors(fetchImpl: Fetch, signal: AbortSignal): Promise<
   }
   const timeout = AbortSignal.timeout(MIRROR_INDEX_TIMEOUT_MS)
   try {
-    const response = await fetchImpl(MIRROR_INDEX_URL, {
+    const response = await fetchChecked(fetchImpl, MIRROR_INDEX_URL, {
       signal: AbortSignal.any([signal, timeout]),
-      redirect: 'follow',
       headers: { 'user-agent': USER_AGENT },
-    })
+    }, INDEX_HOSTS)
     if (response.status !== 200) return []
-    const mirrors = parseMirrorIndex(await response.text())
+    const mirrors = parseMirrorIndex(await readTextCapped(response, INDEX_PAGE_MAX_BYTES))
     indexCache = { at: Date.now(), mirrors }
     const { path } = profileDirectory()
     if (path !== null) {
@@ -561,13 +763,15 @@ function selectTreeFiles(value: unknown, prefix: string, destDir: string): { fil
   const files: TreeFile[] = []
   for (const entry of record.tree) {
     if (typeof entry !== 'object' || entry === null) continue
-    const item = entry as { path?: unknown; size?: unknown; type?: unknown }
+    const item = entry as { path?: unknown; size?: unknown; type?: unknown; sha?: unknown }
     if (item.type !== 'blob' || typeof item.path !== 'string' || typeof item.size !== 'number') continue
     if (!item.path.startsWith(`${prefix}/`)) continue
     const relativePath = item.path.slice(prefix.length + 1)
     if (relativePath === '' || relativePath.includes('\0') || relativePath.split('/').includes('..')) continue
     if (insideOf(destDir, resolve(destDir, relativePath)) === null) continue
-    files.push({ path: join(destDir, ...relativePath.split('/')), bytes: item.size })
+    // 清单里的 sha 是这一路的信任锚；格式不对的当作没有，这个文件就不下。
+    const sha = typeof item.sha === 'string' && /^[0-9a-f]{40}$/.test(item.sha) ? item.sha : null
+    files.push({ path: join(destDir, ...relativePath.split('/')), bytes: item.size, sha })
   }
   return { files, truncated: record.truncated === true }
 }
@@ -589,10 +793,13 @@ export function createFetchTool(deps: FetchDeps = {}) {
       + 'root, or fetch a whole repository subdirectory. Direct GitHub access is slow and unreliable on this network, '
       + 'so the tool races a pool of public mirrors against the direct route, prefers the fastest route that passes a '
       + 'short probe, streams the download and verifies the bytes (HTTP 200, not an HTML page, declared length, '
-      + 'expected size, file signature), falling through to the next route on any mismatch. Use it instead of curl for '
-      + 'every GitHub download during an environment install. Mode 1: url + dest (+ expectedBytes). Mode 2: '
-      + 'tree { repo, ref, prefix, destDir } lists the repository through the git/trees API and downloads every blob '
-      + 'under prefix/, each checked against its listed size — this is how the engine\'s native/external/emscripten '
+      + 'expected size, file signature, and a hash whenever one is known), falling through to the next route on any '
+      + 'mismatch. Mirrors are untrusted: an executable, archive or script file needs expectedSha256 before a mirror '
+      + 'may serve it (without one it is fetched directly from GitHub), and a download stops as soon as it exceeds its '
+      + 'expected size. Use it instead of curl for every GitHub download during an environment install. Mode 1: '
+      + 'url + dest (+ expectedBytes, expectedSha256). Mode 2: tree { repo, ref, prefix, destDir } lists the '
+      + 'repository directly through the git/trees API and downloads every blob under prefix/, each checked against '
+      + 'the size and the git blob SHA-1 the listing gives — this is how the engine\'s native/external/emscripten '
       + 'directory is filled in. Only paths under the install root are written. Pass mirror=false to force the direct '
       + 'route.',
     parameters: {
@@ -609,6 +816,14 @@ export function createFetchTool(deps: FetchDeps = {}) {
       expectedBytes: {
         type: 'integer',
         description: 'Size the file must have, when it is known (e.g. the size listed by the git/trees API).',
+      },
+      expectedSha256: {
+        type: 'string',
+        description:
+          'SHA-256 the file must have (64 hex characters). Executables, archives and scripts (.exe .dll .node .wasm '
+          + '.zip .tar.gz .js .ts ...) are only downloaded through a mirror when this is given; without it they use '
+          + 'the direct route. For a GitHub release asset, the API lists it as the asset digest. Other file types '
+          + 'may omit it.',
       },
       tree: {
         type: 'object',
@@ -688,7 +903,10 @@ export function createFetchTool(deps: FetchDeps = {}) {
     async execute(args, exec) {
       const signal = exec.signal
       const timeoutMs = typeof args.timeoutMs === 'number' && args.timeoutMs > 0 ? Math.floor(args.timeoutMs) : DEFAULT_TIMEOUT_MS
+      const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES
       const allowMirror = mirrorAllowed(args.mirror)
+      // 哈希只认 64 位十六进制：别的写法直接拒绝，免得一个拼错的哈希把校验静默关掉。
+      const expectedSha256 = typeof args.expectedSha256 === 'string' ? args.expectedSha256.trim().toLowerCase() : null
       const refused = (message: string) => ({
         ok: false,
         message,
@@ -702,10 +920,13 @@ export function createFetchTool(deps: FetchDeps = {}) {
         filesFailed: 0,
       })
       const root = installRootPath()
+      if (expectedSha256 !== null && !/^[0-9a-f]{64}$/.test(expectedSha256)) {
+        return refused(`expectedSha256 must be 64 hex characters; got ${String(args.expectedSha256).slice(0, 80)}.`)
+      }
 
       // 模式二：仓库子目录。
       if (args.tree !== undefined && args.tree !== null) {
-        return fetchTree(fetchImpl, args.tree, root, await mirrors(signal), allowMirror, timeoutMs, signal, slowAfterMs)
+        return fetchTree(fetchImpl, args.tree, root, await mirrors(signal), allowMirror, maxBytes, timeoutMs, signal, slowAfterMs)
       }
 
       // 模式一：单文件。
@@ -718,12 +939,18 @@ export function createFetchTool(deps: FetchDeps = {}) {
       if (dest === null) return refused(`dest must be an absolute path under the install root ${root}: ${args.dest}`)
       const expectedBytes = typeof args.expectedBytes === 'number' && args.expectedBytes >= 0 ? args.expectedBytes : null
 
-      const routes = allowMirror ? buildRoutes(await mirrors(signal)) : [DIRECT]
-      const { ordered } = await rankRoutes(fetchImpl, url, routes, allowMirror, signal)
+      // 信任链：受保护的那类文件（可执行、归档、脚本），没有哈希就不让镜像碰它。
+      const mirrorPermitted = allowMirror && (expectedSha256 !== null || !isProtectedDest(dest))
+      const policyNote = allowMirror && !mirrorPermitted
+        ? ' Only the direct route is allowed for an executable, archive or script file without expectedSha256; pass expectedSha256 to allow mirrors.'
+        : ''
+
+      const routes = mirrorPermitted ? buildRoutes(await mirrors(signal)) : [DIRECT]
+      const { ordered } = await rankRoutes(fetchImpl, url, routes, mirrorPermitted, signal)
       const attempts: Attempt[] = []
       const started = Date.now()
       for (const [index, route] of ordered.entries()) {
-        const outcome = await download(fetchImpl, route, url, dest, expectedBytes, timeoutMs, signal, {
+        const outcome = await download(fetchImpl, route, url, dest, { bytes: expectedBytes, sha256: expectedSha256, gitBlobSha1: null }, maxBytes, timeoutMs, signal, {
           giveUpWhenSlow: index < ordered.length - 1,
           slowAfterMs,
         })
@@ -733,7 +960,7 @@ export function createFetchTool(deps: FetchDeps = {}) {
             ok: true,
             message: [
               `Downloaded ${outcome.bytes} bytes to ${dest} via ${route.label} in ${((Date.now() - started) / 1000).toFixed(1)}s.`,
-              `Verified: HTTP 200, not HTML, declared length${expectedBytes === null ? '' : ', expected size'}, file signature.`,
+              `Verified: HTTP 200, not HTML, declared length${expectedBytes === null ? '' : ', expected size'}${expectedSha256 === null ? '' : ', SHA-256'}, file signature.`,
               attempts.length > 1 ? `Earlier routes were rejected: ${attempts.slice(0, -1).map((entry) => `${entry.mirror} (${entry.verdict})`).join('; ')}.` : '',
             ].filter(Boolean).join(' '),
             path: dest,
@@ -755,7 +982,8 @@ export function createFetchTool(deps: FetchDeps = {}) {
           attempts.length === 0
             ? 'No route was available.'
             : `Routes tried: ${attempts.map((entry) => `${entry.mirror} (${entry.verdict})`).join('; ')}.`,
-        ].join(' '),
+          policyNote,
+        ].filter(Boolean).join(' '),
         path: null,
         bytes: 0,
         mirror: null,
@@ -775,6 +1003,7 @@ export function createFetchTool(deps: FetchDeps = {}) {
     root: string,
     mirrorPool: readonly string[],
     allowMirror: boolean,
+    maxBytes: number,
     budgetMs: number,
     signal: AbortSignal,
     slowAfterMs: number,
@@ -803,36 +1032,26 @@ export function createFetchTool(deps: FetchDeps = {}) {
     if (destDir === null) return empty(`tree.destDir must be an absolute path under the install root ${root}: ${String(tree.destDir)}`)
 
     const listingUrl = `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
-    const routes = allowMirror ? buildRoutes(mirrorPool) : [DIRECT]
-    const { ordered } = await rankRoutes(impl, listingUrl, routes, allowMirror, signal)
+    // 清单是这一路的信任锚：固定从 api.github.com 直连取，不经过任何镜像。
     const scratch = join(tmpdir(), `dsh-cocos-fetch-${process.pid}-${Date.now()}.json`)
     const attempts: Attempt[] = []
     let listing: unknown
-    let listingRoute: Route | null = null
-    for (const [index, route] of ordered.entries()) {
-      const outcome = await download(impl, route, listingUrl, scratch, null, budgetMs, signal, {
-        giveUpWhenSlow: index < ordered.length - 1,
-        slowAfterMs,
-      })
-      attempts.push({ mirror: route.label, http: outcome.http, bytes: outcome.bytes, verdict: outcome.verdict })
-      if (!outcome.ok) {
-        if (signal.aborted) break
-        continue
-      }
+    const listed = await download(impl, DIRECT, listingUrl, scratch, NO_INTEGRITY, LISTING_MAX_BYTES, budgetMs, signal, {
+      giveUpWhenSlow: false,
+      slowAfterMs,
+    })
+    attempts.push({ mirror: DIRECT.label, http: listed.http, bytes: listed.bytes, verdict: listed.verdict })
+    if (listed.ok) {
       try {
         listing = JSON.parse(await readFile(scratch, 'utf8'))
       } catch (error) {
-        // 这条线路给的不是 JSON（镜像的错误页之类）：记一笔换下一条线路，而不是就此放弃
-        attempts[attempts.length - 1] = { mirror: route.label, http: outcome.http, bytes: outcome.bytes, verdict: `unreadable JSON: ${String(error).slice(0, 120)}` }
-        continue
+        attempts[attempts.length - 1] = { mirror: DIRECT.label, http: listed.http, bytes: listed.bytes, verdict: `unreadable JSON: ${String(error).slice(0, 120)}` }
       }
-      listingRoute = route
-      break
     }
     await rm(scratch, { force: true }).catch(() => undefined)
-    if (listing === undefined || listingRoute === null) {
+    if (listing === undefined) {
       return {
-        ...empty(`Could not read the tree listing of ${repo} at ${ref}. Routes tried: ${attempts.map((entry) => `${entry.mirror} (${entry.verdict})`).join('; ')}.`),
+        ...empty(`Could not read the tree listing of ${repo} at ${ref} (the listing is always fetched directly from api.github.com). Route tried: ${attempts.map((entry) => `${entry.mirror} (${entry.verdict})`).join('; ')}.`),
         attempts,
       }
     }
@@ -849,20 +1068,34 @@ export function createFetchTool(deps: FetchDeps = {}) {
       return { ...empty(`${selected.files.length} files under ${prefix}/; narrow tree.prefix (limit ${TREE_FILE_LIMIT}).`), attempts }
     }
 
+    const blobUrl = (file: TreeFile): string =>
+      `https://raw.githubusercontent.com/${repo}/${ref}/${prefix}/${relative(destDir, file.path).split(sep).join('/')}`
+    // 文件本身可以走镜像：每个都有清单给的 git blob SHA-1 兜底。线路顺序按第一个文件测速来定。
+    const routes = allowMirror ? buildRoutes(mirrorPool) : [DIRECT]
+    const { ordered } = await rankRoutes(impl, blobUrl(selected.files[0]!), routes, allowMirror, signal)
+
     const outcomes = await mapLimit(selected.files, TREE_CONCURRENCY, async (file): Promise<FileOutcome> => {
-      // 已经下好且大小一致的文件跳过，重复调用不重复下载。
-      const present = await stat(file.path).then((info) => info.isFile() && info.size === file.bytes).catch(() => false)
+      if (file.sha === null) {
+        return { path: file.path, bytes: 0, ok: false, mirror: null, verdict: 'the listing gives no sha for this file, so its integrity cannot be verified' }
+      }
+      // 已经下好且与清单一致的文件跳过，重复调用不重复下载；大小相同但内容不符的要重下。
+      const present = await stat(file.path)
+        .then(async (info) => info.isFile() && info.size === file.bytes && gitBlobSha1(await readFile(file.path)) === file.sha)
+        .catch(() => false)
       if (present) return { path: file.path, bytes: file.bytes, ok: true, mirror: 'existing', verdict: null }
-      const fileUrl = `https://raw.githubusercontent.com/${repo}/${ref}/${prefix}/${relative(destDir, file.path).split(sep).join('/')}`
+      let verdict: string | null = null
       for (const [index, route] of ordered.entries()) {
-        const outcome = await download(impl, route, fileUrl, file.path, file.bytes, Math.min(budgetMs, TREE_FILE_TIMEOUT_MS), signal, {
+        const outcome = await download(impl, route, blobUrl(file), file.path, { bytes: file.bytes, sha256: null, gitBlobSha1: file.sha }, maxBytes, Math.min(budgetMs, TREE_FILE_TIMEOUT_MS), signal, {
           giveUpWhenSlow: index < ordered.length - 1,
           slowAfterMs,
         })
         if (outcome.ok) return { path: file.path, bytes: outcome.bytes, ok: true, mirror: route.label, verdict: null }
+        // 内容层面的失败（大小、哈希、文件头）比线路层面的失败（HTTP 码、超时）更能解释
+        // "为什么没下到"，所以不被后面兜底线路的失败原因盖掉。
+        if (verdict === null || (isContentFailure(outcome.verdict) && !isContentFailure(verdict))) verdict = outcome.verdict
         if (signal.aborted) break
       }
-      return { path: file.path, bytes: 0, ok: false, mirror: null, verdict: 'no route delivered a verified copy' }
+      return { path: file.path, bytes: 0, ok: false, mirror: null, verdict }
     })
     const failedFiles = outcomes.filter((entry) => !entry.ok)
     const totalBytes = outcomes.reduce((sum, entry) => sum + entry.bytes, 0)
@@ -870,11 +1103,11 @@ export function createFetchTool(deps: FetchDeps = {}) {
     return {
       ok: failedFiles.length === 0,
       message: failedFiles.length === 0
-        ? `Fetched ${outcomes.length} files (${totalBytes} bytes) under ${destDir} from ${repo}@${ref} ${prefix}/. Listing via ${listingRoute.label}.${truncatedNote}`
+        ? `Fetched ${outcomes.length} files (${totalBytes} bytes) under ${destDir} from ${repo}@${ref} ${prefix}/. Listing via direct; every file was checked against the git blob SHA-1 the listing gives.${truncatedNote}`
         : `${failedFiles.length} of ${outcomes.length} files under ${destDir} could not be fetched: ${failedFiles.slice(0, 10).map((entry) => relative(destDir, entry.path)).join(', ')}.${truncatedNote}`,
       path: null,
       bytes: totalBytes,
-      mirror: listingRoute.label,
+      mirror: DIRECT.label,
       elapsedMs: 0,
       attempts,
       files: outcomes.map((entry) => ({ path: entry.path, bytes: entry.bytes, ok: entry.ok, mirror: entry.mirror, verdict: entry.verdict })),

@@ -40,12 +40,26 @@ import * as plugin from '../lib/index.js'
 import { getMcpService } from '../lib/mcp.js'
 import { runProcess } from '../lib/env/process.js'
 import { resolveLaunchFromEnvironment } from '../lib/env/resolver.js'
+import { resolveNode } from '../lib/env/node.js'
 
 const checks = []
 function check(label, ok, detail) {
   checks.push({ label, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail === undefined ? '' : ` — ${detail}`}`)
 }
+/** 跳过的检查：不算通过，单独计数。 */
+let skips = 0
+function skip(label, why) {
+  skips += 1
+  console.log(`SKIP  ${label} — ${why}`)
+}
+
+/**
+ * DSH 自带运行时的实测结果（不带任何覆盖）：下面「用的是自带 Node」（A 组）和「找一份 ABI 不同
+ * 的坏 Node」（D 组）都以它为基准，不写死目录布局或 ABI 数字。
+ */
+const bundledResolution = (await resolveNode(undefined, 10_000)).resolution
+const bundledNodePath = bundledResolution?.path ?? null
 
 /** The real engine checkout on this machine. */
 const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? 'E:/A08_AIGC/game/OpenCocos/engine-src'
@@ -236,8 +250,12 @@ try {
     )
     check(
       'fresh: the bundled Node 24 was used, not the system Node',
-      typeof created.value?.nodePath === 'string' && created.value.nodePath.includes('primary-runtime'),
-      created.value?.nodePath,
+      // 基准由解析器实测（DSH 自带运行时、不带头衔覆盖），不写死目录布局：布局换了或者换台
+      // 机器装在别处，`primary-runtime` 这个子串就什么也证明不了。
+      typeof bundledNodePath === 'string'
+        && typeof created.value?.nodePath === 'string'
+        && samePath(created.value.nodePath, bundledNodePath),
+      `${created.value?.nodePath} vs bundled ${bundledNodePath}`,
     )
     check(
       'fresh: the engine override was handed to the CLI',
@@ -489,19 +507,16 @@ try {
   }
 
   // ── D. An unusable toolchain is reported, never thrown ─────────────────
-  // A node whose module ABI is not 137 cannot load Cocos native modules, so
-  // forcing one through `nodePath` must stop the tool before it spawns
-  // anything. The bad node is *discovered by measurement*, not assumed to be
-  // `process.execPath`: under the DSH-bundled Node 24 — the plugin's real
-  // runtime, ABI 137 — execPath is the good one, and treating it as the bad
-  // one skipped this whole scenario on the very runtime that ships.
-  const badNode = await findNodeWithOtherAbi('137')
+  // A node whose module ABI is not the bundled runtime's cannot load Cocos native
+  // modules, so forcing one through `nodePath` must stop the tool before it spawns
+  // anything. The reference ABI and the bad node are both *discovered by
+  // measurement*, not assumed: under the DSH-bundled Node 24 — the plugin's real
+  // runtime — execPath is the good one, and treating it as the bad one skipped
+  // this whole scenario on the very runtime that ships.
+  const badNode = bundledResolution === null ? undefined : await findNodeWithOtherAbi(bundledResolution.abi)
   if (badNode === undefined) {
-    check(
-      'toolchain: skipped because no node with an ABI other than 137 exists on this machine',
-      true,
-      'skip',
-    )
+    // 跳过不是通过：单独计数，摘要里如实列出。
+    skip('toolchain: an unusable node is reported, not thrown', `no node with an ABI other than ${bundledResolution?.abi ?? 'unknown'} exists on this machine`)
   } else {
     const broken = await loadPlugin({ nodePath: badNode.path })
     try {
@@ -623,7 +638,7 @@ try {
 }
 
 const failed = checks.filter((entry) => !entry.ok)
-console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`)
+console.log(`\n${checks.length - failed.length}/${checks.length} checks passed${skips === 0 ? '' : `, ${skips} skipped`}`)
 if (failed.length > 0) {
   console.error('FAILED:', failed.map((entry) => entry.label).join('; '))
   process.exitCode = 1

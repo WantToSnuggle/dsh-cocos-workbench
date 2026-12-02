@@ -67,11 +67,147 @@ const FALLBACK_DESIGN = { width: 960, height: 640 }
 
 /** One message pushed to the phone shell over its event stream. */
 export interface DeviceEvent {
-  type: 'building' | 'rebuilt' | 'failed' | 'ping'
+  type: 'building' | 'rebuilt' | 'failed' | 'ping' | 'agent'
   at?: number
   sizeBytes?: number
   errorLine?: string
+  /** `type: 'agent'` 时的指令本体。 */
+  command?: AgentCommand
 }
+
+/** agent 上报体的大小上限：一张 480 宽的 JPEG 截图 base64 之后只有几十 KB。 */
+const AGENT_BODY_LIMIT = 4 * 1024 * 1024
+
+/** 壳多久没上报就视为已经不在了。SSE 每 20 秒 ping 一次，这里留了两次的余量。 */
+const AGENT_SHELL_TTL_MS = 45_000
+
+/** agent 多久没有新请求就结束会话；真人输入随之解锁。 */
+const AGENT_IDLE_MS = 60_000
+
+/**
+ * 一步 agent 操作。
+ *
+ * 坐标在 `normalized` 空间是画布的 0–1（y 向下），在 `design` 空间是设计分辨率像素（y 向上，
+ * 与 UI 节点的世界坐标同一个数）。
+ */
+export interface AgentStep {
+  type: 'move' | 'down' | 'drag' | 'up' | 'click' | 'key' | 'wait'
+  x?: number
+  y?: number
+  /** `move` / `drag` 的时长，毫秒。 */
+  durationMs?: number
+  /** `key` 的 `KeyboardEvent.code`，例如 `Space`、`KeyR`、`Enter`。 */
+  code?: string
+  /** `key`：省略时按下再抬起；`true` 只按下；`false` 只抬起。 */
+  down?: boolean
+  /** `key` 按住多久再抬起，毫秒。 */
+  holdMs?: number
+  /** `click` 的次数：1 或 2。 */
+  count?: number
+  /** `wait` 的时长，毫秒。 */
+  ms?: number
+}
+
+/** 一次观测要带回什么。 */
+export interface AgentObserve {
+  /** 引擎画完一帧后截图（JPEG，最长边不超过 `maxSide`）。 */
+  screenshot?: boolean
+  /** 场景树里活动节点的摘要。 */
+  scene?: boolean
+  /** 自上一次观测以来游戏打印的日志和未捕获的错误。 */
+  logs?: boolean
+  maxSide?: number
+}
+
+/** Host 经 SSE 下发给壳的一条 agent 指令。 */
+export interface AgentCommand {
+  /** 配对号；壳的结果上报原样带回。只有 `control` 的消息为 0。 */
+  seq: number
+  /** `start`：锁定真人输入并显示 agent 光标；`stop`：解锁并隐藏。 */
+  control?: 'start' | 'stop'
+  steps?: readonly AgentStep[]
+  observe?: AgentObserve
+  /** 坐标空间，默认 `normalized`。 */
+  space?: 'normalized' | 'design'
+  /** 步骤做完后等引擎跑几帧再观测，毫秒。 */
+  settleMs?: number
+}
+
+/** 一个连着事件流的壳。 */
+export interface AgentShellInfo {
+  readonly id: string
+  /** `workbench`：嵌在工作台 iframe 里，会应答 agent 指令；`standalone`：单独打开的页面，只显示不回答。 */
+  readonly role: 'workbench' | 'standalone'
+  readonly since: number
+  readonly lastSeen: number
+  readonly visible: boolean
+  readonly gameReady: boolean
+  readonly sceneName: string | null
+}
+
+/** `/state` 里给面板的会话摘要。 */
+export interface AgentSessionView {
+  readonly active: boolean
+  /** 本次会话里 agent 已完成的请求数。 */
+  readonly step: number
+  readonly since: number | null
+  /** 上一次会话怎么结束的：`stop` / `user` / `idle` / `shell`。 */
+  readonly lastReason: string | null
+  /** Host 正在等一个工作台壳出现（`cocos_game run` 的等待期），面板据此切到预览。 */
+  readonly wantsShell: boolean
+  /** 当前连着的壳的数量。 */
+  readonly shells: number
+}
+
+/** 壳对一条 agent 指令的回答。 */
+export interface AgentResult {
+  readonly seq: number
+  readonly ok: boolean
+  readonly code?: string
+  readonly message?: string
+  /** 实际执行的步骤数。 */
+  readonly applied: number
+  readonly shell: {
+    readonly id: string
+    readonly visible: boolean
+    readonly gameReady: boolean
+    readonly sceneName: string | null
+    readonly fps: number | null
+    readonly buildStamp: string | null
+    readonly canvasWidth: number
+    readonly canvasHeight: number
+    readonly visibleWidth: number
+    readonly visibleHeight: number
+  }
+  readonly scene?: readonly unknown[]
+  readonly probe?: unknown
+  readonly logs?: { readonly lines: readonly string[]; readonly errors: readonly string[]; readonly truncated: boolean }
+  readonly screenshot?: { readonly dataUrl: string; readonly width: number; readonly height: number } | null
+}
+
+/** agent 请求没能完成；`code` 是给模型看的稳定错误码。 */
+export class AgentRequestError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'AgentRequestError'
+    this.code = code
+  }
+}
+
+/** 给模型读的错误说明，一处写死，工具与路由都从这里取。 */
+export const AGENT_MESSAGES = {
+  idle: 'The preview server is not listening; call cocos_game with action "run" first.',
+  absent: 'No workbench shell is showing this preview. Open the Cocos workbench tab in the right sidebar '
+    + '(the panel switches to the preview by itself) and try again.',
+  hidden: 'The workbench preview is hidden because another tab or window is in front, so the game is paused. '
+    + 'Ask the user to bring the workbench back into view, then try again.',
+  busy: 'Another cocos_game request is still running in the shell; wait for it to finish.',
+  timeout: 'The workbench shell did not answer in time. It may be frozen or reloading; try again.',
+  stopped: 'The agent playtest session is over.',
+  user: 'The user stopped the agent playtest from the workbench.',
+} as const
 
 /** What `GET /__device/state` reports. */
 export interface DeviceState {
@@ -288,6 +424,25 @@ export class PreviewServer {
   /** Injected rebuild hook; absent means `POST /__device/rebuild` is refused. */
   #requestBuild: (() => Promise<DeviceRebuildResult>) | undefined
 
+  // -- agent 试玩 -------------------------------------------------------------
+  /** 连着事件流并上报过的壳，按它自己生成的 id 记。 */
+  #agentShells = new Map<string, AgentShellInfo>()
+  /** 在途的 agent 请求，按配对号记。同一时刻最多一条。 */
+  #agentPending = new Map<number, {
+    resolve: (result: AgentResult) => void
+    reject: (error: AgentRequestError) => void
+    timer: NodeJS.Timeout
+    signal: AbortSignal | undefined
+    onAbort: (() => void) | undefined
+  }>()
+  #agentSeq = 0
+  #agentActive = false
+  #agentStep = 0
+  #agentSince: number | null = null
+  #agentLastReason: string | null = null
+  #agentIdleTimer: NodeJS.Timeout | undefined
+  #agentWantsShell = false
+
   constructor(options: PreviewServerOptions) {
     this.projectPath = options.projectPath
     this.platform = options.platform
@@ -424,6 +579,8 @@ export class PreviewServer {
     const server = this.#server
     this.#server = undefined
     if (this.#state !== 'closed') this.#state = 'closed'
+    // agent 会话先收尾：壳收到 stop 会自己解锁，在途的请求不能等到超时。
+    this.#resetAgent()
     // Phone shells hold long-lived event streams; closing them first is what
     // lets `close()` finish instead of waiting for a socket timeout.
     this.#closeDeviceStreams()
@@ -509,6 +666,14 @@ export class PreviewServer {
       return
     }
     const bodyless = method === 'HEAD'
+
+    // 静态文件同样认 Host：把别人的域名解析到 127.0.0.1 的页面读不到 /__device/*，但读得走
+    // 构建产物本身。只认 Host、不认 Origin——iframe、<img>、<script> 加载静态资源时都可能
+    // 带着别的 Origin，那不是攻击。
+    if (!this.#deviceRequestAdmitted(request, false)) {
+      this.#sendText(response, 403, 'Refused: the Host does not name this server.\n', bodyless)
+      return
+    }
 
     const target = this.#resolveTarget(pathname)
     if (target.kind === 'forbidden') {
@@ -755,7 +920,7 @@ export class PreviewServer {
   }
 
   /**
-   * 是否接受这次对手机壳路由的请求。
+   * 是否接受这次对手机壳路由的请求；静态路径（`#handle`）也用它，只取其中的 Host 那一条。
    *
    * 浏览器里的任何网页都能向 `127.0.0.1:<port>` 发请求：GET 的响应读不到，但一个
    * 「简单 POST」不需要预检就会到达——不设防的话，一个陌生页面就能反复触发 Cocos 构建，
@@ -861,6 +1026,16 @@ export class PreviewServer {
       return
     }
 
+    // 壳对 agent 指令的回答。只有工作台那个壳会发，也只在本机 socket 上收。
+    if (pathname === `${DEVICE_PREFIX}/agent`) {
+      if (method !== 'POST') {
+        this.#sendText(response, 405, `Method ${method} is not allowed here.\n`, bodyless, { Allow: 'POST' })
+        return
+      }
+      this.#handleAgentReport(request, response, bodyless)
+      return
+    }
+
     if (pathname === `${DEVICE_PREFIX}/` || pathname === DEVICE_PREFIX) {
       if (method !== 'GET' && method !== 'HEAD') {
         this.#sendText(response, 405, `Method ${method} is not allowed here.\n`, bodyless, { Allow: 'GET, HEAD' })
@@ -875,6 +1050,7 @@ export class PreviewServer {
         // iframe would request a path the build output does not contain.
         gameBasePath: `${DEVICE_PREFIX}${DEFAULT_GAME_BASE_PATH}`,
         eventsPath: `${DEVICE_PREFIX}/events`,
+        agentPath: `${DEVICE_PREFIX}/agent`,
       })
       const payload = Buffer.from(html, 'utf8')
       response.writeHead(200, {
@@ -1071,6 +1247,316 @@ export class PreviewServer {
       'Content-Length': String(payload.byteLength),
     })
     response.end(payload)
+  }
+
+  // ------------------------------------------------------------------ agent playtest
+
+  /**
+   * 连着的壳，过期的先清掉。
+   *
+   * 一个壳正常离开时会发 `bye`，但崩溃或断网不会；SSE 的 ping 每轮都会让它续命，
+   * 所以超过 {@link AGENT_SHELL_TTL_MS} 没动静的一定已经不在了。
+   */
+  agentShells(): AgentShellInfo[] {
+    const now = Date.now()
+    const live: AgentShellInfo[] = []
+    for (const [id, shell] of this.#agentShells) {
+      if (now - shell.lastSeen > AGENT_SHELL_TTL_MS) this.#agentShells.delete(id)
+      else live.push(shell)
+    }
+    return live
+  }
+
+  /** 第一个能应答 agent 指令的壳：优先可见且游戏已就绪的那个。 */
+  workbenchShell(): AgentShellInfo | undefined {
+    const shells = this.agentShells().filter((shell) => shell.role === 'workbench')
+    return shells.find((shell) => shell.visible && shell.gameReady) ?? shells[0]
+  }
+
+  /** `/state` 给面板的会话摘要。 */
+  agentSession(): AgentSessionView {
+    return {
+      active: this.#agentActive,
+      step: this.#agentStep,
+      since: this.#agentSince,
+      lastReason: this.#agentLastReason,
+      wantsShell: this.#agentActive || this.#agentWantsShell,
+      shells: this.agentShells().length,
+    }
+  }
+
+  /** `cocos_game run` 等壳出现期间置位，面板据此切到预览；`false` 只清这一位。 */
+  setAgentWantsShell(wants: boolean): void {
+    this.#agentWantsShell = wants
+  }
+
+  /**
+   * 把一条指令下发给工作台壳，等它的回答。
+   *
+   * 同一时刻只允许一条在途：两路鼠标事件交错会互相抢引擎里同一个 0 号触点。
+   * `signal` 中止时立刻撤下在途请求，让工具体尽快落地。
+   */
+  agentRequest(
+    command: Omit<AgentCommand, 'seq'>,
+    options: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<AgentResult> {
+    if (this.#state !== 'listening') {
+      return Promise.reject(new AgentRequestError('preview.idle', AGENT_MESSAGES.idle))
+    }
+    if (this.#agentPending.size > 0) {
+      return Promise.reject(new AgentRequestError('agent.busy', AGENT_MESSAGES.busy))
+    }
+    const shell = this.workbenchShell()
+    if (shell === undefined || this.#deviceStreams.size === 0) {
+      return Promise.reject(new AgentRequestError('shell.absent', AGENT_MESSAGES.absent))
+    }
+    if (!shell.visible) return Promise.reject(new AgentRequestError('shell.hidden', AGENT_MESSAGES.hidden))
+
+    this.#armAgentSession()
+    const seq = ++this.#agentSeq
+    const payload: AgentCommand = { ...command, seq }
+    return new Promise<AgentResult>((resolveRequest, rejectRequest) => {
+      const timer = setTimeout(() => {
+        this.#agentPending.delete(seq)
+        rejectRequest(new AgentRequestError('shell.timeout', AGENT_MESSAGES.timeout))
+      }, options.timeoutMs)
+      timer.unref?.()
+      const signal = options.signal
+      const onAbort = (): void => {
+        const pending = this.#agentPending.get(seq)
+        if (pending === undefined) return
+        this.#agentPending.delete(seq)
+        clearTimeout(pending.timer)
+        pending.reject(new AgentRequestError('ABORTED', 'The cocos_game call was cancelled.'))
+      }
+      this.#agentPending.set(seq, { resolve: resolveRequest, reject: rejectRequest, timer, signal, onAbort })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.broadcast({ type: 'agent', command: payload })
+    })
+  }
+
+  /**
+   * 结束 agent 会话：壳收到 `stop` 后解锁真人输入。
+   *
+   * @returns 是否真的结束了一个进行中的会话。
+   */
+  endAgentSession(reason: 'stop' | 'user' | 'idle' | 'shell'): boolean {
+    this.#agentWantsShell = false
+    if (this.#agentIdleTimer !== undefined) {
+      clearTimeout(this.#agentIdleTimer)
+      this.#agentIdleTimer = undefined
+    }
+    if (!this.#agentActive) return false
+    this.#agentActive = false
+    this.#agentLastReason = reason
+    const message = reason === 'user' ? AGENT_MESSAGES.user : AGENT_MESSAGES.stopped
+    this.#rejectAgentPending(new AgentRequestError('agent.stopped', message))
+    this.broadcast({ type: 'agent', command: { seq: 0, control: 'stop' } })
+    return true
+  }
+
+  /** 新会话的第一条指令先让壳进入锁定态；之后每条指令都续一次空闲计时。 */
+  #armAgentSession(): void {
+    if (!this.#agentActive) {
+      this.#agentActive = true
+      this.#agentSince = Date.now()
+      this.#agentLastReason = null
+      this.broadcast({ type: 'agent', command: { seq: 0, control: 'start' } })
+    }
+    if (this.#agentIdleTimer !== undefined) clearTimeout(this.#agentIdleTimer)
+    this.#agentIdleTimer = setTimeout(() => {
+      this.#agentIdleTimer = undefined
+      this.endAgentSession('idle')
+    }, AGENT_IDLE_MS)
+    this.#agentIdleTimer.unref?.()
+  }
+
+  #rejectAgentPending(error: AgentRequestError): void {
+    for (const [seq, pending] of [...this.#agentPending]) {
+      this.#agentPending.delete(seq)
+      clearTimeout(pending.timer)
+      if (pending.onAbort !== undefined) pending.signal?.removeEventListener('abort', pending.onAbort)
+      pending.reject(error)
+    }
+  }
+
+  /** 服务器要关了：会话、在途请求、壳登记一样不留。 */
+  #resetAgent(): void {
+    this.#agentWantsShell = false
+    if (this.#agentIdleTimer !== undefined) {
+      clearTimeout(this.#agentIdleTimer)
+      this.#agentIdleTimer = undefined
+    }
+    if (this.#agentActive) {
+      this.#agentActive = false
+      this.#agentLastReason = 'shell'
+      // 流还开着就先告诉壳解锁；已经断了的话，壳会在流断开时自己解锁。
+      this.broadcast({ type: 'agent', command: { seq: 0, control: 'stop' } })
+    }
+    this.#rejectAgentPending(new AgentRequestError('preview.idle', AGENT_MESSAGES.idle))
+    this.#agentShells.clear()
+  }
+
+  /** `POST /__device/agent`：壳的登记、心跳、回答与停止请求。 */
+  #handleAgentReport(request: IncomingMessage, response: ServerResponse, bodyless: boolean): void {
+    if (request.socket.localPort !== this.#port) {
+      this.#sendText(response, 403, 'Refused: agent reports are accepted on the loopback server only.\n', bodyless)
+      return
+    }
+    readJsonBody(request, AGENT_BODY_LIMIT).then(
+      (body) => {
+        const payload = Buffer.from(JSON.stringify({ ok: this.#ingestAgentReport(body) }), 'utf8')
+        response.writeHead(200, {
+          ...commonHeaders(),
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(payload.byteLength),
+        })
+        response.end(payload)
+      },
+      (error: unknown) => {
+        const code = error instanceof AgentRequestError ? error.code : 'body.invalid'
+        this.#sendText(response, code === 'body.too-large' ? 413 : 400, `Refused: ${code}\n`, bodyless)
+      },
+    )
+  }
+
+  /** 收下一份上报并更新登记。辨认不了的上报原样丢弃。 */
+  #ingestAgentReport(body: unknown): boolean {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return false
+    const report = body as Record<string, unknown>
+    const id = typeof report.shellId === 'string' ? report.shellId.slice(0, 64) : ''
+    if (id === '') return false
+    const type = report.type
+
+    if (type === 'bye') {
+      this.#agentShells.delete(id)
+      if (this.#agentActive) {
+        this.#rejectAgentPending(new AgentRequestError('shell.absent', AGENT_MESSAGES.absent))
+        this.endAgentSession('shell')
+      }
+      return true
+    }
+    // 壳里「停止」按钮：与面板上的停止是同一个动作。
+    if (type === 'abort') {
+      this.endAgentSession('user')
+      return true
+    }
+    if (type !== 'hello' && type !== 'ping' && type !== 'ready' && type !== 'result') return false
+
+    const previous = this.#agentShells.get(id)
+    const sceneName = typeof report.sceneName === 'string' ? report.sceneName.slice(0, 80) : null
+    this.#agentShells.set(id, {
+      id,
+      role: report.role === 'workbench' ? 'workbench' : 'standalone',
+      since: previous === undefined ? Date.now() : previous.since,
+      lastSeen: Date.now(),
+      visible: report.visible === true,
+      gameReady: report.gameReady === true,
+      sceneName: sceneName ?? previous?.sceneName ?? null,
+    })
+
+    if (type === 'hello' && this.#agentActive) {
+      // 流重连，或第二个工作台窗口：把当前的锁定态补发给它。
+      this.broadcast({ type: 'agent', command: { seq: 0, control: 'start' } })
+    }
+
+    if (type === 'result') {
+      const pending = this.#agentPending.get(Number(report.seq))
+      // 迟到的回答（已超时或已取消）没有人在等：丢弃。
+      if (pending === undefined) return true
+      this.#agentPending.delete(Number(report.seq))
+      clearTimeout(pending.timer)
+      if (pending.onAbort !== undefined) pending.signal?.removeEventListener('abort', pending.onAbort)
+      this.#agentStep += 1
+      this.#armAgentSession()
+      pending.resolve(agentResultOf(report))
+    }
+    return true
+  }
+}
+
+/** 读一个 JSON 请求体，超过 `limit` 字节就拒绝。 */
+function readJsonBody(request: IncomingMessage, limit: number): Promise<unknown> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    request.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        request.destroy()
+        rejectBody(new AgentRequestError('body.too-large', `The report exceeds ${limit} bytes.`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('error', (error: Error) => rejectBody(error))
+    request.on('end', () => {
+      try {
+        resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        rejectBody(new AgentRequestError('body.invalid', 'The report is not JSON.'))
+      }
+    })
+  })
+}
+
+function finiteNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((line): line is string => typeof line === 'string').slice(0, 120) : []
+}
+
+/** 把壳的回答整理成 {@link AgentResult}；缺的字段补成「没有」，不猜。 */
+function agentResultOf(report: Record<string, unknown>): AgentResult {
+  const shellRaw = typeof report.shell === 'object' && report.shell !== null
+    ? (report.shell as Record<string, unknown>)
+    : {}
+  const shotRaw = typeof report.screenshot === 'object' && report.screenshot !== null
+    ? (report.screenshot as Record<string, unknown>)
+    : null
+  const rawData = shotRaw === null ? undefined : shotRaw.dataUrl
+  const dataUrl = typeof rawData === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(rawData)
+    ? rawData
+    : null
+  const logsRaw = typeof report.logs === 'object' && report.logs !== null
+    ? (report.logs as Record<string, unknown>)
+    : null
+  return {
+    seq: Number(report.seq),
+    ok: report.ok === true,
+    ...(typeof report.code === 'string' ? { code: report.code } : {}),
+    ...(typeof report.message === 'string' ? { message: report.message } : {}),
+    applied: Number.isInteger(report.applied) && Number(report.applied) > 0 ? Number(report.applied) : 0,
+    shell: {
+      id: typeof shellRaw.id === 'string' ? shellRaw.id : '',
+      visible: shellRaw.visible === true,
+      gameReady: shellRaw.gameReady === true,
+      sceneName: typeof shellRaw.sceneName === 'string' ? shellRaw.sceneName : null,
+      fps: typeof shellRaw.fps === 'number' && Number.isFinite(shellRaw.fps) ? Math.round(shellRaw.fps) : null,
+      buildStamp: typeof shellRaw.buildStamp === 'string' ? shellRaw.buildStamp : null,
+      canvasWidth: finiteNumber(shellRaw.canvasWidth),
+      canvasHeight: finiteNumber(shellRaw.canvasHeight),
+      visibleWidth: finiteNumber(shellRaw.visibleWidth),
+      visibleHeight: finiteNumber(shellRaw.visibleHeight),
+    },
+    ...(Array.isArray(report.scene) ? { scene: report.scene.slice(0, 80) } : {}),
+    ...('probe' in report ? { probe: report.probe } : {}),
+    ...(logsRaw === null ? {} : {
+      logs: {
+        lines: stringArray(logsRaw.lines),
+        errors: stringArray(logsRaw.errors),
+        truncated: logsRaw.truncated === true,
+      },
+    }),
+    ...(dataUrl === null ? {} : {
+      screenshot: {
+        dataUrl,
+        width: finiteNumber(shotRaw?.width),
+        height: finiteNumber(shotRaw?.height),
+      },
+    }),
   }
 }
 

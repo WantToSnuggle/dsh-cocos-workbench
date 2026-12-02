@@ -296,6 +296,14 @@ export interface ResolveEnvironmentOptions {
   cliPath?: string
   /** Explicit engine root; wins over every other engine probe. */
   enginePath?: string
+  /**
+   * 按「profile 本地覆盖文件将要持有的值」探测，而不是读那份文件。
+   *
+   * `cocos_configure_env` 在写入之前用它做兼容性校验：`null` 表示覆盖文件里这一项是空的，
+   * 解析会落到行、环境变量、固定安装根等其它候选上。带上它的探测既不读也不写进程缓存——
+   * 那是一份「还没发生的答案」，不能顶掉当前环境的缓存。
+   */
+  pendingOverride?: { cliPath: string | null; enginePath: string | null }
   /** Explicit Node binary; wins over the DSH-bundled runtime. */
   nodePath?: string
   /** Directory holding this plugin, used for sibling probing. */

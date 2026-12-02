@@ -22,7 +22,7 @@
 
 import { readFileSync } from 'node:fs'
 
-import { McpHttpError, McpRpcError, McpTransportError } from './errors.js'
+import { McpHttpError, McpRpcError, McpTimeoutError, McpTransportError } from './errors.js'
 import type { McpToolInfo, McpToolOutcome } from './types.js'
 
 /**
@@ -212,6 +212,18 @@ export class McpClient {
       text = await response.text()
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
+      // 等到超时才断开，和连接被拒、进程死掉不是一回事：服务端多半还活着（构建还在跑）。
+      // 调用方主动取消的不算超时。
+      if (timeout.aborted && signal?.aborted !== true) {
+        const method = typeof (body as { method?: unknown }).method === 'string'
+          ? (body as { method: string }).method
+          : 'request'
+        throw new McpTimeoutError(
+          `MCP request "${method}" to ${this.url} did not answer within ${timeoutMs}ms`,
+          { url: this.url, method, timeoutMs },
+          error,
+        )
+      }
       throw new McpTransportError(
         `MCP request to ${this.url} failed: ${reason}`,
         { url: this.url, timeoutMs },

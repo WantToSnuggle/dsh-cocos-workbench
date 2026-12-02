@@ -16,6 +16,7 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -90,6 +91,29 @@ async function httpGet(url, options = {}) {
     body: buffer,
     text: buffer.toString('utf8'),
   }
+}
+
+/** 一个带着指定 `Host` 的 GET：fetch 不让改这个头，所以走 `node:http`。 */
+function requestWithHost(url, host) {
+  return new Promise((resolveRequest, reject) => {
+    const target = new URL(url)
+    const request = httpRequest({
+      host: target.hostname,
+      port: target.port,
+      path: target.pathname,
+      method: 'GET',
+      headers: { host },
+    }, (response) => {
+      const chunks = []
+      response.on('data', (chunk) => chunks.push(chunk))
+      response.on('end', () => {
+        resolveRequest({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') })
+      })
+      response.on('error', reject)
+    })
+    request.on('error', reject)
+    request.end()
+  })
 }
 
 // ============================================================ A. pure functions
@@ -191,7 +215,9 @@ console.log('\n--- A2. an oddly spelled document root still contains what it nam
 const rootSpellings = [
   ['trailing separator', `${BUILD_ROOT}${sep}`],
   ['mixed separators', `${BUILD_ROOT.replace(/\\/g, '/')}/`],
-  ['dot-dot segment', join(BUILD_ROOT, '..', PLATFORM)],
+  // 按字面拼，不过 `join`：`join` 会把 `..` 规范化掉，这条就和没有 `..` 的原路径一模一样，
+  // 用例看着在跑，其实什么也没测。
+  ['dot-dot segment', `${BUILD_ROOT}${sep}..${sep}${PLATFORM}`],
 ]
 for (const [label, root] of rootSpellings) {
   const server = new PreviewServer({ projectPath: TEST_PROJECT, platform: PLATFORM, root, port: 0 })
@@ -248,6 +274,24 @@ check('GET / is the real index.html', indexResponse.text.includes('Cocos Creator
 check('index.html advertises its length', indexResponse.headers['content-length'] === String(indexResponse.body.length), indexResponse.headers['content-length'])
 check('the preview is never cached', (indexResponse.headers['cache-control'] ?? '').includes('no-store'), indexResponse.headers['cache-control'])
 check('sniffing is disabled', indexResponse.headers['x-content-type-options'] === 'nosniff')
+
+// DNS 重绑定：一个把别人的域名解析到 127.0.0.1 的页面读不到 /__device/*（那边认 Host），
+// 但以前读得走构建产物本身。静态路径现在也认 Host，而且只认 Host：iframe、<img>、
+// <script> 加载静态资源时都可能带着别的 Origin，那不是攻击。
+const foreignHost = await requestWithHost(base, 'evil.example:7456')
+check(
+  'a static request whose Host names another server is refused',
+  foreignHost.status === 403 && /Host/.test(foreignHost.text) && !foreignHost.text.includes('Cocos Creator'),
+  `${foreignHost.status} ${foreignHost.text.trim()}`,
+)
+const ownHost = await requestWithHost(base, `127.0.0.1:${port}`)
+check(
+  'a static request naming the server itself is served',
+  ownHost.status === 200 && ownHost.text.includes('Cocos Creator'),
+  String(ownHost.status),
+)
+const localName = await requestWithHost(base, `localhost:${port}`)
+check('localhost is an accepted Host for a loopback listener', localName.status === 200, String(localName.status))
 
 // The four resource classes a web-mobile build actually loads.
 const styleResponse = await httpGet(`${base}style.css`)

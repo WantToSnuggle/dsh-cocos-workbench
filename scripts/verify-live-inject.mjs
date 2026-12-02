@@ -34,14 +34,16 @@
  * @module dsh-cocos-workbench/scripts/verify-live-inject
  */
 
-import { execFileSync, spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { TOUCH_POLYFILL, injectTouchPolyfill } from '../lib/preview/inject.js'
 import { contentTypeFor } from '../lib/preview/mime.js'
+import { findBrowser, killTree, launchBrowser } from './shared/browser.mjs'
+import { Cdp } from './shared/cdp.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = resolve(here, '..')
@@ -190,52 +192,7 @@ if (indexExists) {
 
 console.log('\n--- [B] live page in headless Edge ---\n')
 
-/**
- * Resolve a Chromium-family browser without pinning this machine's layout.
- *
- * An explicit `COCOS_INJECT_BROWSER` override wins. Otherwise probe the standard
- * Windows install roots, read from the environment rather than written out as
- * absolute paths, so the same script works on another machine with a different
- * drive layout or a per-user install. `where` is tried first because a browser
- * on `PATH` is the most portable answer of all, but Edge's application directory
- * is normally *not* on `PATH`, so the directory probes are the ones that fire.
- *
- * @returns Absolute path to a usable executable, or null.
- */
-function findBrowser() {
-  const override = process.env.COCOS_INJECT_BROWSER
-  if (override !== undefined && existsSync(override)) return override
-
-  for (const command of ['msedge.exe', 'chrome.exe']) {
-    try {
-      const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      const first = out.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== '' && existsSync(line))
-      if (first !== undefined) return first
-    } catch {
-      /* not on PATH */
-    }
-  }
-
-  const roots = [
-    process.env['ProgramFiles(x86)'],
-    process.env['ProgramFiles'],
-    process.env['ProgramW6432'],
-    process.env['LOCALAPPDATA'],
-  ].filter((root) => typeof root === 'string' && root !== '')
-
-  const layouts = [
-    ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
-    ['Google', 'Chrome', 'Application', 'chrome.exe'],
-  ]
-
-  for (const root of roots) {
-    for (const layout of layouts) {
-      const candidate = join(root, ...layout)
-      if (existsSync(candidate)) return candidate
-    }
-  }
-  return null
-}
+// 浏览器查找、启动、进程树处理与 CDP 客户端用 scripts/shared 那一份：启动失败会杀掉进程树，掉线后命令会结束。
 
 /** Serve one build directory, injecting the polyfill into `index.html` only. */
 function startServer(root, inject) {
@@ -270,96 +227,6 @@ function startServer(root, inject) {
     server.once('error', fail)
     server.listen(0, '127.0.0.1', () => done({ server, port: server.address().port }))
   })
-}
-
-/** Launch headless Edge and return its browser-level DevTools WebSocket URL. */
-function launchBrowser(executable) {
-  const child = spawn(executable, [
-    '--headless=new',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--use-angle=swiftshader',
-    '--remote-debugging-port=0',
-    '--user-data-dir=' + join(pluginRoot, '.qa-artifacts', 'cdp-inject-profile'),
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-gpu',
-    '--window-size=900,600',
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-
-  const stderr = []
-  child.stderr.on('data', (chunk) => stderr.push(chunk.toString()))
-
-  return new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`no DevTools endpoint: ${stderr.join('').slice(-600)}`)), 25_000)
-    const poll = () => {
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr.join(''))
-      if (match) {
-        clearTimeout(timer)
-        done({ child, wsUrl: match[1] })
-        return
-      }
-      if (child.exitCode !== null) {
-        clearTimeout(timer)
-        fail(new Error(`browser exited with ${child.exitCode}: ${stderr.join('').slice(-600)}`))
-        return
-      }
-      setTimeout(poll, 120)
-    }
-    poll()
-  })
-}
-
-/** Minimal CDP client: one browser socket, flattened sessions per page. */
-class Cdp {
-  #socket
-  #nextId = 1
-  #pending = new Map()
-  #listeners = []
-
-  constructor(socket) {
-    this.#socket = socket
-    socket.onmessage = (event) => {
-      const message = JSON.parse(event.data)
-      if (message.id !== undefined && this.#pending.has(message.id)) {
-        const entry = this.#pending.get(message.id)
-        this.#pending.delete(message.id)
-        if (message.error !== undefined) entry.fail(new Error(JSON.stringify(message.error)))
-        else entry.done(message.result)
-        return
-      }
-      for (const listener of this.#listeners) listener(message)
-    }
-  }
-
-  static async attach(wsUrl) {
-    const socket = new WebSocket(wsUrl)
-    await new Promise((done, fail) => {
-      socket.onopen = done
-      socket.onerror = () => fail(new Error(`CDP socket failed: ${wsUrl}`))
-    })
-    return new Cdp(socket)
-  }
-
-  send(method, params = {}, sessionId) {
-    const id = this.#nextId++
-    const promise = new Promise((done, fail) => this.#pending.set(id, { done, fail }))
-    this.#socket.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) }))
-    return promise
-  }
-
-  onMessage(listener) {
-    this.#listeners.push(listener)
-  }
-
-  close() {
-    try {
-      this.#socket.close()
-    } catch {
-      /* already gone */
-    }
-  }
 }
 
 /**
@@ -466,7 +333,6 @@ async function probePage(cdp, url, touch) {
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {})
   }
 }
-
 /** True while the pid still exists. */
 function isAlive(pid) {
   try {
@@ -474,15 +340,6 @@ function isAlive(pid) {
     return true
   } catch {
     return false
-  }
-}
-
-/** Kill a whole process tree; `child.kill()` leaves renderer children behind. */
-function killTree(pid) {
-  try {
-    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-  } catch {
-    /* already gone */
   }
 }
 
@@ -496,7 +353,7 @@ async function portAnswers(port) {
   }
 }
 
-const executable = findBrowser()
+const executable = findBrowser('COCOS_INJECT_BROWSER')
 check('a browser is available without pinning an install path', executable !== null,
   executable ?? 'none of msedge.exe / chrome.exe on PATH')
 
@@ -505,6 +362,7 @@ let controlServer
 let browser
 let cdp
 let browserPid = null
+let profileDir
 
 if (executable !== null && indexExists) {
   try {
@@ -517,7 +375,9 @@ if (executable !== null && indexExists) {
     const controlIndex = await (await fetch(`http://127.0.0.1:${controlServer.port}/index.html`)).text()
     check('the control server serves the build untouched', !controlIndex.includes(TOUCH_POLYFILL), 'no polyfill')
 
-    browser = await launchBrowser(executable)
+    // profile 是一次性的，跑完删掉；以前固定用 .qa-artifacts/cdp-inject-profile，从不清理。
+    profileDir = mkdtempSync(join(tmpdir(), 'dsh-inject-profile-'))
+    browser = await launchBrowser(executable, profileDir, { windowSize: '900,600' })
     browserPid = browser.child.pid
     cdp = await Cdp.attach(browser.wsUrl)
     console.log(`  [browser] pid ${browserPid}`)
@@ -574,6 +434,11 @@ if (executable !== null && indexExists) {
     if (browser !== undefined) killTree(browser.child.pid)
     for (const server of [injectedServer, controlServer]) {
       if (server !== undefined) await new Promise((done) => server.server.close(done))
+    }
+    // 浏览器进程树收走之后再删 profile；还被占用的那一瞬删不掉也没关系，%TEMP% 里的一个目录无害。
+    if (profileDir !== undefined) {
+      await new Promise((done) => setTimeout(done, 800))
+      try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* 还被占用 */ }
     }
   }
 } else if (executable === null) {

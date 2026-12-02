@@ -62,7 +62,7 @@
  * Run with: npm run verify:doctor
  */
 import fs from 'node:fs'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -74,8 +74,9 @@ import * as plugin from '../lib/index.js'
 import { describeFixLocation, isRunnableFix, profilePatchPath, suggestFixes } from '../lib/env/fixes.js'
 import { abiForNodeVersion, nodeCandidates, resolveNode } from '../lib/env/node.js'
 import { clearEnvironmentCache, configureEnvironmentDefaults, resolveEnvironment } from '../lib/env/resolver.js'
-import { readPatchRowPaths } from '../lib/env/patch-row.js'
+import { readPatchRowPaths, writePatchRowPaths } from '../lib/env/patch-row.js'
 import { localOverridesPath } from '../lib/env/profile.js'
+import * as envConfig from '../lib/env/env-config.js'
 import {
   describeInstallRoot,
   FIXED_CLI_DIR,
@@ -291,7 +292,15 @@ try {
     && healthy.value.requiredFiles.every((row) => row.present === true),
     `${healthy.value?.requiredFiles?.length} rows`,
   )
-  check('healthy: the toolchain is complete', healthy.value?.toolchainComplete === true)
+  // 工具链齐不齐是这台机器的事，不是代码对不对的事：没下载 static/tools 的 checkout 上它就该是
+  // false。所以断言的是「结论和修复清单互相说得通」——齐的时候没有 download-tools 的修复，
+  // 不齐的时候一定有。
+  const toolchainFix = (healthy.value?.fixes ?? []).find((fix) => fix.command.includes('download-tools'))
+  check(
+    'healthy: the toolchain verdict and its repair list agree (complete → no download-tools fix; incomplete → one)',
+    healthy.value?.toolchainComplete === true ? toolchainFix === undefined : toolchainFix !== undefined,
+    `toolchainComplete=${String(healthy.value?.toolchainComplete)} fix=${toolchainFix === undefined ? 'none' : 'download-tools'}`,
+  )
   check(
     'healthy: the CLI doctor ran and agreed',
     healthy.value?.doctor?.ran === true && healthy.value?.doctor?.ok === true,
@@ -664,6 +673,105 @@ try {
     `${cliRendered.split('\n').slice(0, 3).join(' / ')} :: ${(cliFix?.note ?? '').slice(0, 150)}`,
   )
 
+  // ── 9c. The patch-row writer: YAML quoting, locating, insertion ──────────
+  // 写进去的值要让 loader（一个真正的 YAML 解析器）读出同一个字符串，而不只是让本模块自己的
+  // 宽松读取器读对。带 YAML 语法字符的路径写成单引号标量（里面唯一的规则：单引号写两遍）；
+  // 普通路径保持原样，不给用户的文件平白加引号。
+  const patchRowFile = '- id: cocos4\n  name: dsh-cocos-workbench\n  config:\n    enabled: true\n'
+  const trickyPaths = [
+    ['a path with ` #`', 'D:/cocos #1/cli', "cliPath: 'D:/cocos #1/cli'"],
+    ['a path with a single quote', "D:/it's/cli", "cliPath: 'D:/it''s/cli'"],
+    ['a path starting with `[`', '[work]/cli', "cliPath: '[work]/cli'"],
+    ['a path with `: `', 'D:/a: b/cli', "cliPath: 'D:/a: b/cli'"],
+  ]
+  for (const [label, value, line] of trickyPaths) {
+    writeFileSync(profilePatch, patchRowFile)
+    try {
+      const result = writePatchRowPaths({ cliPath: value })
+      const text = readFileSync(profilePatch, 'utf8')
+      check(`9c ${label} is written as a single-quoted YAML scalar and reads back whole`,
+        result.written === true && result.row.cliPath === value && text.includes(`\n    ${line}\n`),
+        text.split('\n').find((entry) => entry.includes('cliPath')))
+    } finally {
+      rmSync(profilePatch, { force: true })
+    }
+  }
+  writeFileSync(profilePatch, patchRowFile)
+  try {
+    const plain = writePatchRowPaths({ cliPath: 'C:\\Program Files\\DSH\\cli' })
+    const plainText = readFileSync(profilePatch, 'utf8')
+    check('9c an ordinary path is written without quotes',
+      plain.written === true && plainText.includes('\n    cliPath: C:\\Program Files\\DSH\\cli\n'),
+      plainText.split('\n').find((entry) => entry.includes('cliPath')))
+  } finally {
+    rmSync(profilePatch, { force: true })
+  }
+
+  // 定位：只有 `config:` 的直接子键才是它的值。行一级的同名键、更深一层的同名键都不是。
+  writeFileSync(profilePatch, [
+    '- id: cocos4',
+    '  name: dsh-cocos-workbench',
+    '  cliPath: D:/row-level/cli',
+    '  config:',
+    '    enabled: true',
+    '    nested:',
+    '      cliPath: D:/nested/cli',
+    '  enginePath: D:/row-level/engine',
+    '',
+  ].join('\n'))
+  try {
+    const located = readPatchRowPaths()
+    check('9c a row-level or nested key of the same name is not read as the config value',
+      located.exists === true && located.cliPath === null && located.enginePath === null,
+      JSON.stringify(located))
+    const inserted = writePatchRowPaths({ cliPath: 'D:/real/cli' })
+    const patchLines = readFileSync(profilePatch, 'utf8').split('\n')
+    check('9c a new key is inserted after the whole child subtree, not inside a nested key',
+      inserted.written === true
+        && patchLines.indexOf('    cliPath: D:/real/cli') === patchLines.indexOf('      cliPath: D:/nested/cli') + 1
+        && patchLines.includes('  enginePath: D:/row-level/engine'),
+      patchLines.join(' | '))
+    check('9c the inserted key is read back as the config value',
+      readPatchRowPaths().cliPath === 'D:/real/cli',
+      JSON.stringify(readPatchRowPaths()))
+  } finally {
+    rmSync(profilePatch, { force: true })
+  }
+
+  // ── 9d. 手搭的快照没有和真实快照漂移 ─────────────────────────────────────
+  // 9、10 两组喂给建议层的是手搭的快照。真实快照的形状一变（字段改名、嵌套换层），替身
+  // 还停在旧形状上，建议层对着它恒绿。这里拿解析器真正产出的快照，逐字段核对手搭的那一份：
+  // 手搭的每个字段在真实快照上都要在，且类型对得上（null 与对象互算兼容——同一字段在不同
+  // 机器上一边是「找到了」一边是「没找到」）。
+  const realSnapshot = await resolveEnvironment({ projectPath: PROJECT, refresh: true, timeoutMs: 30_000 })
+  const shapeDrift = (handBuilt, real, path = '') => {
+    const drift = []
+    for (const [key, value] of Object.entries(handBuilt)) {
+      const at = path === '' ? key : `${path}.${key}`
+      if (!(key in real)) {
+        drift.push(`${at} (missing on the real snapshot)`)
+        continue
+      }
+      const actual = real[key]
+      const bothObjects = value !== null && actual !== null
+        && typeof value === 'object' && typeof actual === 'object' && !Array.isArray(value) && !Array.isArray(actual)
+      if (bothObjects) {
+        drift.push(...shapeDrift(value, actual, at))
+        continue
+      }
+      if (value !== null && actual !== null && typeof value !== typeof actual) drift.push(`${at} (${typeof value} vs ${typeof actual})`)
+    }
+    return drift
+  }
+  const noCliDrift = shapeDrift(noCliSnapshot, realSnapshot)
+  check('9d the hand-built no-CLI snapshot still has the real snapshot shape (no field drifted)',
+    noCliDrift.length === 0, noCliDrift.join('; ') || 'no drift')
+  // 建议层对真实快照也不能出错：这台机器上环境是什么样就是什么样，只要求「不抛、给回数组」。
+  const realFixes = suggestFixes(realSnapshot)
+  check('9d the fix layer answers a real resolver snapshot without throwing',
+    Array.isArray(realFixes) && realFixes.every((fix) => typeof fix.problem === 'string'),
+    `${realFixes.length} fix(es): ${realFixes.map((fix) => fix.problem.slice(0, 50)).join(' | ') || '(none)'}`)
+
   // ── 10. Fix shape: CLI found, engine missing ─────────────────────────────
   // Same reasoning: on this machine `<cli>/config.local.json` always supplies an
   // engine, so the "engine half is missing" state is asserted at the suggestion
@@ -681,6 +789,10 @@ try {
     cliError: null,
   }
   const noEngineFixes = suggestFixes(noEngineSnapshot)
+  // 9d 的另一半：这份手搭的快照也要和真实快照对得上（见 9d）。
+  const noEngineDrift = shapeDrift(noEngineSnapshot, realSnapshot)
+  check('9d the hand-built no-engine snapshot still has the real snapshot shape (no field drifted)',
+    noEngineDrift.length === 0, noEngineDrift.join('; ') || 'no drift')
   const engineFix = noEngineFixes.find((fix) => fix.problem.includes('Engine SDK'))
   const engineRendered = engineFix === undefined ? '' : describeFixLocation(engineFix)
   check(
@@ -712,11 +824,25 @@ try {
   // ── 11. The resolver explains an empty engine probe list ─────────────────
   // With no CLI and no explicit enginePath there is genuinely nothing to probe.
   // The old error read `… probed: ` and stopped, which looks like a bug.
-  const noCliEnv = await resolveEnvironment({
-    projectPath: PROJECT,
-    pluginRoot: join(scratch, 'plugin-nowhere'),
-    refresh: true,
-  })
+  // 「找不到 CLI」这个前提要造出来：装了引擎的机器上固定安装根就能回答 CLI，上面那句
+  // resolve 照样找到一整套环境，根本不报错。所以这一段把 DSH_DATA_ROOT 指到一个空目录。
+  const savedDataRootForProbe = process.env.DSH_DATA_ROOT
+  process.env.DSH_DATA_ROOT = join(scratch, 'no-install-root')
+  resetInstallRootCache()
+  let noCliEnv
+  try {
+    noCliEnv = await resolveEnvironment({
+      projectPath: PROJECT,
+      pluginRoot: join(scratch, 'plugin-nowhere'),
+      refresh: true,
+    })
+  } finally {
+    if (savedDataRootForProbe === undefined) delete process.env.DSH_DATA_ROOT
+    else process.env.DSH_DATA_ROOT = savedDataRootForProbe
+    resetInstallRootCache()
+    // 「什么都找不到」的快照不能留给后面的段落。
+    clearEnvironmentCache()
+  }
   const engineError = (noCliEnv.errors ?? []).find((error) => error.includes('Engine SDK'))
   check(
     'empty-probe: the engine error never ends in a bare `probed: `',
@@ -937,6 +1063,129 @@ try {
       && readOnlyResult?.value?.env?.cli?.source === 'local-override',
       `${readOnlyResult?.value?.env?.cli?.source} at ${readOnlyResult?.value?.env?.cli?.path}`,
     )
+    // ── 26. 兼容性校验在写入之前：不通过就一个字节都不写 ─────────────────
+    // 以前是先写两份文件、再重探测，`compatibilityPassed` 只用来算输出字段——一个
+    // CLI 明确不支持的引擎版本照样被写进 profile，之后的构建才失败。现在写之前先按
+    // 「将要生效的合并值」探一遍：引擎版本已知、且不在 CLI 支持范围内 → 拒绝，两份文件
+    // 一个字节都不动。fixture 引擎写 3.8.7（Creator 3.x），内置策略是 ~4.0.0。
+    const cfgEngineBad = join(scratch, 'cfg-engine-3-8')
+    mkdirSync(cfgEngineBad, { recursive: true })
+    writeFileSync(join(cfgEngineBad, 'package.json'), JSON.stringify({ name: 'cocos-creator', version: '3.8.7' }))
+    const patchBeforeRefusal = readFileSync(cfgPatch, 'utf8')
+    const localBeforeRefusal = cfgLocal !== null && existsSync(cfgLocal) ? readFileSync(cfgLocal, 'utf8') : null
+    const backupsBefore = readdirSync(PROFILE_DIR).filter((name) => name.includes('.bak-')).length
+    const incompatible = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+      callTool(ctx, 'cocos_configure_env', { enginePath: cfgEngineBad }))
+    check(
+      'incompatible: the call is refused before anything is written',
+      incompatible.value?.ok === false
+      && incompatible.value?.written?.localFile === 'skipped'
+      && incompatible.value?.written?.patchFile === 'skipped',
+      JSON.stringify(incompatible.value?.written),
+    )
+    check(
+      'incompatible: the message names the engine version and the supported range',
+      String(incompatible.value?.message).includes('3.8.7')
+      && String(incompatible.value?.message).includes('Nothing was written')
+      && String(incompatible.value?.message).includes('~4.0.0'),
+      String(incompatible.value?.message).split('\n').slice(0, 3).join(' / ').slice(0, 220),
+    )
+    const backupsAfter = readdirSync(PROFILE_DIR).filter((name) => name.includes('.bak-')).length
+    check(
+      'incompatible: neither file changed and no backup was created',
+      readFileSync(cfgPatch, 'utf8') === patchBeforeRefusal
+      && (localBeforeRefusal === null
+        ? cfgLocal === null || !existsSync(cfgLocal)
+        : cfgLocal !== null && existsSync(cfgLocal) && readFileSync(cfgLocal, 'utf8') === localBeforeRefusal)
+      && backupsAfter === backupsBefore,
+      `patch unchanged=${readFileSync(cfgPatch, 'utf8') === patchBeforeRefusal}; backups ${backupsBefore} → ${backupsAfter}`,
+    )
+    check(
+      'incompatible: the report still shows the engine it judged',
+      incompatible.value?.env?.engine?.version === '3.8.7'
+      && samePath(incompatible.value?.env?.engine?.path, cfgEngineBad)
+      && incompatible.value?.env?.compatibilityPassed === false,
+      JSON.stringify(incompatible.value?.env?.engine),
+    )
+    // 正对照：同一个调用换成受支持的引擎就写得进去，证明上面拦住的是兼容性而不是别的东西。
+    const compatible = await withPlugin({ projectPath: PROJECT }, async (ctx) =>
+      callTool(ctx, 'cocos_configure_env', { enginePath: cfgEngine }))
+    check(
+      'compatible engine: the same call writes and re-probes as before',
+      compatible.value?.ok === true
+      && compatible.value?.written?.localFile === 'yes'
+      && compatible.value?.env?.engine?.version === '4.0.0-beta.7'
+      && samePath(compatible.value?.env?.engine?.path, cfgEngine),
+      JSON.stringify(compatible.value?.env?.engine),
+    )
+
+    // ── 27. pendingOverride：按「将要生效的值」探测，且不污染进程缓存 ────────
+    clearEnvironmentCache()
+    const cachedBefore = await resolveEnvironment({ projectPath: PROJECT, refresh: true })
+    const pending = await resolveEnvironment({
+      projectPath: PROJECT,
+      refresh: true,
+      pendingOverride: { cliPath: cfgCli, enginePath: cfgEngineBad },
+    })
+    check(
+      'pending override: the preview resolves the values it was handed, not the file',
+      samePath(pending.cli?.root, cfgCli)
+      && samePath(pending.engine.path, cfgEngineBad)
+      && pending.cli?.source === 'local-override'
+      && pending.engine.source === 'local-override'
+      && pending.engine.version === '3.8.7',
+      `${pending.cli?.source} at ${pending.cli?.root}; engine ${pending.engine.version}`,
+    )
+    check(
+      'pending override: the incompatible engine is exactly what the resolver flags',
+      pending.errors.some((error) => error.includes('3.8.7') && error.includes('supported range')),
+      pending.errors.join(' | ').slice(0, 200),
+    )
+    const cachedAfter = await resolveEnvironment({ projectPath: PROJECT })
+    check(
+      'pending override: the process cache still holds the pre-call answer',
+      cachedAfter.cache === 'cached'
+      && samePath(cachedAfter.cli?.root, cachedBefore.cli?.root)
+      && samePath(cachedAfter.engine.path, cachedBefore.engine.path),
+      `${cachedAfter.cache}: ${cachedAfter.cli?.root} / ${cachedAfter.engine.path}`,
+    )
+    const cleared = await resolveEnvironment({
+      projectPath: PROJECT,
+      refresh: true,
+      pendingOverride: { cliPath: null, enginePath: null },
+    })
+    check(
+      'pending override: null falls through to the row and the other candidates',
+      cleared.cli?.source !== 'local-override' && cleared.engine.source !== 'local-override',
+      `${cleared.cli?.source} / ${cleared.engine.source}`,
+    )
+
+    // ── 28. 回滚用的本地文件快照：恢复成原字节，原先没有文件就删掉 ──────────
+    if (typeof envConfig.snapshotLocalOverrides !== 'function' || typeof envConfig.restoreLocalOverrides !== 'function') {
+      check(
+        'rollback: the local override snapshot restores the exact previous bytes',
+        false,
+        'snapshotLocalOverrides/restoreLocalOverrides are not exported from lib/env/env-config.js',
+      )
+    } else if (cfgLocal !== null) {
+      const present = envConfig.snapshotLocalOverrides()
+      writeFileSync(cfgLocal, '{"schemaVersion":1,"cliPath":null,"enginePath":null,"shadow":null}\n')
+      const restored = envConfig.restoreLocalOverrides(present)
+      check(
+        'rollback: the local override snapshot restores the exact previous bytes',
+        restored.restored === true && readFileSync(cfgLocal).equals(present.bytes),
+        `restored=${restored.restored}; ${restored.reason ?? 'no reason'}`,
+      )
+      rmSync(cfgLocal, { force: true })
+      const absent = envConfig.snapshotLocalOverrides()
+      writeFileSync(cfgLocal, '{}\n')
+      const dropped = envConfig.restoreLocalOverrides(absent)
+      check(
+        'rollback: a file that did not exist before the call is removed again',
+        absent.bytes === null && dropped.restored === true && !existsSync(cfgLocal),
+        `absent bytes=${String(absent.bytes)}; exists=${existsSync(cfgLocal)}`,
+      )
+    }
   } finally {
     // Later scenarios assert the fixed install root answers with nothing
     // configured, so this scenario must leave no override and no row behind.
@@ -1096,16 +1345,19 @@ try {
 
   // The other half of that rule: once nothing is configured, the drives are the
   // last thing left, and they are consulted exactly once per process.
+  // 装在首选盘上的机器根本不用枚举（首选根直接命中），只有首选根不存在时才去问别的盘。两
+  // 种机器上各自的正确答案不同，按前提分支断言。
   delete process.env.DSH_DATA_ROOT
   resetInstallRootCache()
   try {
     const lastResort = resolveInstallRoot()
+    const preferredInstalled = process.platform === 'win32' && existsSync(`${PREFERRED_DRIVE}:/DSH-Data/cocos`)
     check(
-      'install-root: the drives are consulted when both halves failed',
+      'install-root: with nothing configured the preferred drive answers without enumeration when installed, otherwise the drives are consulted',
       process.platform === 'win32'
-        ? lastResort.enumerated === true && lastResort.scope === 'drive'
+        ? lastResort.scope === 'drive' && lastResort.enumerated === !preferredInstalled
         : lastResort.scope === 'home',
-      JSON.stringify(lastResort),
+      `preferredInstalled=${String(preferredInstalled)} ${JSON.stringify(lastResort)}`,
     )
     check(
       'install-root: the enumeration is not repeated on the next call',
@@ -1298,7 +1550,37 @@ try {
   }
 
 } finally {
-  rmSync(scratch, { recursive: true, force: true })
+  // 25 组把 profile 里的 patch 行设成过只读，它的备份也带着只读属性；Windows 上 rmSync 碰到
+  // 只读文件直接 EPERM 抛出，摘要就再也打不出来。先把里面的文件都改回可写，再删。
+  removeScratch(scratch)
+}
+
+/**
+ * 删掉临时目录：先把目录和文件改回可写（Windows 上 rmSync 遇到只读条目直接 EPERM），删不掉
+ * 也只警告一句——判定是上面的检查给的，不该被清理失败吞掉。
+ */
+function removeScratch(dir) {
+  try {
+    chmodSync(dir, 0o700)
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = join(dir, entry.name)
+      if (entry.isDirectory()) removeScratch(child)
+      else {
+        try {
+          chmodSync(child, 0o644)
+        } catch {
+          // 条目已经不在了
+        }
+      }
+    }
+  } catch {
+    // 读不了目录内容：交给下面的 rmSync 再试一次
+  }
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch (error) {
+    console.warn(`(could not remove ${dir}: ${error?.code ?? error})`)
+  }
 }
 
 const failed = checks.filter((entry) => !entry.ok)

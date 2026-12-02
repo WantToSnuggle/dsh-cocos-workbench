@@ -31,6 +31,9 @@
  *
  * Run with: npm run verify:acceptance
  * Artifacts: .qa-artifacts/acceptance/ (report.json, screenshots)
+ *
+ * 退出码：0 全部准则通过；1 有准则没通过（断言失败，或者中途抛异常没跑完，都算）；
+ * 2 前提不满足；3 一条检查都没执行。做不了的断言记成 SKIP，单独计数，不算通过。
  */
 
 import { spawn } from 'node:child_process'
@@ -46,6 +49,8 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
 import { runProcess } from '../lib/env/process.js'
+import { findBrowser, killTree, launchBrowser } from './shared/browser.mjs'
+import { Cdp } from './shared/cdp.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = resolve(HERE, '..')
@@ -87,11 +92,18 @@ mkdirSync(ARTIFACTS, { recursive: true })
 /** Criterion verdicts, in §10 order. */
 const criteria = new Map()
 const checks = []
+/** 没能做出的断言：既不算通过也不算失败，单独计数，免得机器上缺一个前提就读成一片绿。 */
+const skips = []
 
 function check(label, ok, detail) {
   checks.push({ label, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail === undefined ? '' : ` — ${detail}`}`)
   return ok
+}
+
+function skip(label, reason) {
+  skips.push({ label, reason })
+  console.log(`SKIP  ${label} — ${reason}`)
 }
 
 /** The criterion whose section is executing, so a throw can be attributed. */
@@ -111,11 +123,19 @@ function criterion(id, title) {
       if (!ok) row.passed = false, row.failures.push(`${label}${detail === undefined ? '' : ` — ${detail}`}`)
       return ok
     },
-    /** Record an exception as a criterion failure instead of losing the report. */
+    /** 机器上缺一个前提，这条断言做不了：不算通过，单独计数。 */
+    skipped(label, reason) {
+      skip(`§10.${id} ${label}`, reason)
+    },
+    /**
+     * 把异常记成准则失败，报告不至于丢。同时登记成一条失败的检查：退出码和 report.json 的
+     * failures 都从 checks 来，只记在准则上就会出现"摘要 FAIL、退出码 0"。
+     */
     broke(error) {
       row.passed = false
+      row.assertions += 1
       row.failures.push(`threw before finishing: ${error?.stack ?? error}`)
-      console.log(`  ✗ [${id}] threw before finishing: ${error?.message ?? error}`)
+      check(`§10.${id} finished without throwing`, false, `threw before finishing: ${error?.message ?? error}`)
     },
   }
   active = handle
@@ -332,15 +352,6 @@ function describeProcesses(rows) {
   return JSON.stringify(rows.map((row) => ({ pid: row.pid, ppid: row.ppid, cmd: String(row.command).slice(0, 110) })))
 }
 
-/** Kill one process tree by pid, ignoring "already gone". */
-function killTree(pid) {
-  return new Promise((done) => {
-    const child = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-    child.once('exit', () => done())
-    child.once('error', () => done())
-  })
-}
-
 function isAlive(pid) {
   return new Promise((done) => {
     const child = spawn('powershell', ['-NoProfile', '-Command', `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }`], { stdio: ['ignore', 'pipe', 'ignore'] })
@@ -353,83 +364,41 @@ function isAlive(pid) {
 
 // ── CDP probe: does the preview URL actually render? ─────────────────────────
 
-const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
-
 async function cdpProbe(url, outPng, waitMs = 25_000) {
-  const profile = mkdtempSync(join(tmpdir(), 'edge-accept-'))
-  const child = spawn(EDGE, [
-    '--headless=new',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--use-angle=swiftshader',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`,
-    '--window-size=900,600',
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-
-  const stderrChunks = []
-  child.stderr.on('data', (chunk) => stderrChunks.push(chunk.toString()))
-
-  const wsUrl = await new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`no DevTools endpoint: ${stderrChunks.join('').slice(-800)}`)), 25_000)
-    const poll = () => {
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderrChunks.join(''))
-      if (match) { clearTimeout(timer); done(match[1]); return }
-      setTimeout(poll, 120)
-    }
-    poll()
-  })
-
-  const ws = new WebSocket(wsUrl)
-  await new Promise((done, fail) => { ws.onopen = done; ws.onerror = fail })
-
-  let nextId = 1
-  const pending = new Map()
+  // 浏览器位置可以被环境变量覆盖，不再写死作者机器上的安装路径。
+  const browser = findBrowser()
+  if (browser === null) throw new Error('no Chromium browser found for the CDP probe: set COCOS_LIVE_BROWSER to msedge.exe or chrome.exe')
+  const profile = mkdtempSync(join(tmpdir(), 'accept-profile-'))
   const logs = []
   const errors = []
-
-  function send(method, params = {}, sessionId) {
-    const id = nextId++
-    return new Promise((done, fail) => {
-      pending.set(id, { done, fail })
-      ws.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) }))
-    })
-  }
-
-  ws.onmessage = (event) => {
-    const message = JSON.parse(event.data)
-    if (message.id && pending.has(message.id)) {
-      const { done, fail } = pending.get(message.id)
-      pending.delete(message.id)
-      if (message.error) fail(new Error(JSON.stringify(message.error)))
-      else done(message.result)
-      return
-    }
-    const { method, params } = message
-    if (method === 'Runtime.consoleAPICalled') {
+  let child
+  let cdp
+  try {
+    // spawn 失败、超时、提前退出三种情况 launchBrowser 都会先杀掉进程树再抛错。
+    const launched = await launchBrowser(browser, profile, { windowSize: '900,600' })
+    child = launched.child
+    cdp = await Cdp.attach(launched.wsUrl)
+    cdp.on('Runtime.consoleAPICalled', (params) => {
       logs.push(`[${params.type}] ${params.args.map((a) => a.value ?? a.description ?? a.type).join(' ')}`)
-    } else if (method === 'Runtime.exceptionThrown') {
+    })
+    cdp.on('Runtime.exceptionThrown', (params) => {
       errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text)
-    } else if (method === 'Log.entryAdded') {
-      const entry = params.entry
+    })
+    cdp.on('Log.entryAdded', ({ entry }) => {
       const line = `${entry.source}: ${entry.text}${entry.url === undefined ? '' : ` (${entry.url})`}`
       if (entry.level === 'error') errors.push(line)
       else logs.push(line)
-    }
-  }
-
-  try {
-    const { targetId } = await send('Target.createTarget', { url: 'about:blank' })
-    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true })
-    await send('Runtime.enable', {}, sessionId)
-    await send('Log.enable', {}, sessionId)
-    await send('Network.enable', {}, sessionId)
-    await send('Page.enable', {}, sessionId)
-    await send('Page.navigate', { url }, sessionId)
+    })
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' })
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true })
+    await cdp.send('Runtime.enable', {}, sessionId)
+    await cdp.send('Log.enable', {}, sessionId)
+    await cdp.send('Network.enable', {}, sessionId)
+    await cdp.send('Page.enable', {}, sessionId)
+    await cdp.send('Page.navigate', { url }, sessionId)
     await new Promise((done) => setTimeout(done, waitMs))
 
-    const probe = await send('Runtime.evaluate', {
+    const probe = await cdp.send('Runtime.evaluate', {
       expression: `(() => {
         const cc = window.cc
         const out = {
@@ -458,14 +427,15 @@ async function cdpProbe(url, outPng, waitMs = 25_000) {
       returnByValue: true,
     }, sessionId)
 
-    const shot = await send('Page.captureScreenshot', { format: 'png' }, sessionId)
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId)
     writeFileSync(outPng, Buffer.from(shot.data, 'base64'))
 
     return { probe: probe.result.value ?? {}, logs, errors, screenshot: outPng }
   } finally {
-    try { ws.close() } catch {}
-    child.kill()
-    setTimeout(() => { try { rmSync(profile, { recursive: true, force: true }) } catch {} }, 500)
+    cdp?.close()
+    // 先收走整棵进程树（浏览器还带着 GPU 进程），再删 profile。
+    if (child !== undefined && child.exitCode === null) killTree(child.pid)
+    try { rmSync(profile, { recursive: true, force: true }) } catch {}
   }
 }
 
@@ -503,6 +473,22 @@ async function ourProcesses() {
 
 console.log(`baseline: ${BASELINE.length} foreign Cocos process(es) already running (ignored by §10.7)`)
 
+// 前提：这份验收要在 test-projects/ 下新建一个项目。目录写不了时（典型的是命令跑在只允许写
+// 仓库的沙箱里），后面每条准则都会以 EPERM/ENOENT 连锁失败，还要把各处超时等满才结束。所以
+// 一开始就试一下，不行直接按「前提不满足」（退出码 2）退出。
+{
+  const probe = join(TEST_PROJECTS, `.acceptance-write-probe-${process.pid}`)
+  try {
+    mkdirSync(probe)
+    rmSync(probe, { recursive: true, force: true })
+  } catch (error) {
+    console.error(`precondition not met: cannot create a directory under ${TEST_PROJECTS}`
+      + ` (${error instanceof Error ? error.message : String(error)}).`)
+    console.error('This acceptance run creates a fresh project there; run it with write access to that directory.')
+    process.exit(2)
+  }
+}
+
 /**
  * Self-check: the narrowed §10.7 detector must still fire on a real leak.
  *
@@ -527,7 +513,7 @@ console.log(`baseline: ${BASELINE.length} foreign Cocos process(es) already runn
       `decoy pid ${decoy.pid} detected=${sawDecoy} of ${detected.length} matched`,
     )
   } finally {
-    await killTree(decoy.pid)
+    killTree(decoy.pid)
   }
   await new Promise((done) => setTimeout(done, 1_500))
   const afterReap = await ourProcesses()
@@ -583,16 +569,15 @@ const c1 = criterion(1, 'cocos_doctor reports structured state and names what is
         ? `no wrong-ABI node on this machine; §10.1 ABI scenario skipped. measured: ${badNode.measured.join(', ') || 'none'}`
         : `wrong-ABI node: ${badNode.path} reports ABI ${badNode.abi} (expected ${EXPECTED_ABI})`,
     )
+    // 这两种情况是机器上缺前提，断言做不了：记成 SKIP（单独计数），不再记成一条通过的检查。
     if (badNode.path === undefined) {
-      c1.ok(
-        `1b: skipped — no node with an ABI other than ${EXPECTED_ABI} exists on this machine`,
-        true,
+      c1.skipped(
+        `1b: no node with an ABI other than ${EXPECTED_ABI} exists on this machine`,
         `measured: ${badNode.measured.join(', ') || 'none'}`,
       )
     } else if (!existsSync(CONTROL_PROJECT)) {
-      c1.ok(
-        '1b: skipped — the control project is missing',
-        true,
+      c1.skipped(
+        '1b: the control project is missing',
         `${CONTROL_PROJECT} does not exist, so the ABI clash cannot be isolated from a path error`,
       )
     } else {
@@ -917,13 +902,15 @@ try {
       afterDispose.length === 0,
       `${afterDispose.length} process(es) of ours${afterDispose.length === 0 ? '' : `: ${describeProcesses(afterDispose)}`}`,
     )
-    for (const row of afterDispose) await killTree(row.pid)
+    for (const row of afterDispose) killTree(row.pid)
   }
 
   // ═══ §10.7 (part 2): a real DSH tree, disposed and then hard-killed ═════════
-  {
+  await guard(c7, async () => {
     const home = join(PLUGIN_ROOT, '.dsh-verify', `acceptance-home-${process.pid}-${Date.now().toString(36)}`)
     const overlay = join(PLUGIN_ROOT, '.dsh-verify', `acceptance-overlay-${process.pid}.yml`)
+    /** 最近一次 runChild 起的 DSH 子进程；finally 靠它收尾。 */
+    let running
 
     /** Run the real-DSH child and return what it reported. */
     async function runChild(mode) {
@@ -935,6 +922,8 @@ try {
         '--home', home,
         '--overlay', overlay,
       ], { stdio: ['ignore', 'pipe', 'pipe'] })
+      // 断言走到一半抛了，finally 也要能把它的整棵进程树收走。
+      running = child
 
       let out = ''
       let err = ''
@@ -942,22 +931,26 @@ try {
       child.stderr.on('data', (chunk) => { err += chunk.toString() })
 
       const result = await new Promise((done) => {
-        const timer = setTimeout(() => { child.kill(); done({ timedOut: true, out, err }) }, 480_000)
+        // 超时要杀整棵树：只 kill 直接子进程的话，它拉起的 daemon 和预览服务会留在机器上。
+        const timer = setTimeout(() => { killTree(child.pid); done({ timedOut: true, out, err }) }, 480_000)
+        const report = () => {
+          const match = /CHILD_RESULT (\{.*\})/.exec(out)
+          return match ? JSON.parse(match[1]) : null
+        }
         if (mode === 'hold') {
           const poll = setInterval(() => {
             if (out.includes('CHILD_HOLDING')) {
               clearInterval(poll)
               clearTimeout(timer)
-              const match = /CHILD_RESULT (\{.*\})/.exec(out)
-              done({ report: match ? JSON.parse(match[1]) : null, out, err, holding: true })
+              done({ report: report(), out, err, holding: true })
             }
           }, 300)
-          child.once('exit', () => { clearInterval(poll); clearTimeout(timer) })
+          // 没等到 CHILD_HOLDING 就退出了（启动失败之类）也要结算：否则这个 Promise 永远不完成，脚本挂死。
+          child.once('exit', (code) => { clearInterval(poll); clearTimeout(timer); done({ code, report: report(), out, err, holding: false }) })
         } else {
           child.once('exit', (code) => {
             clearTimeout(timer)
-            const match = /CHILD_RESULT (\{.*\})/.exec(out)
-            done({ code, report: match ? JSON.parse(match[1]) : null, out, err })
+            done({ code, report: report(), out, err })
           })
         }
       })
@@ -979,10 +972,11 @@ try {
       // can lie: the pid the child reported (direct, no filtering involved) and the
       // narrowed process scan (catches a daemon that re-parented under a new pid).
       const childDaemonPid = report?.daemon?.pid
-      const childDaemonAlive = typeof childDaemonPid === 'number' ? await isAlive(childDaemonPid) : false
+      // 子进程没报出 pid 或端口时不能算过：值缺失本身就是失败，否则下面两条断言恒真。
+      const childDaemonAlive = typeof childDaemonPid === 'number' ? await isAlive(childDaemonPid) : null
       const survivors = await ourProcesses()
       const port = report?.preview?.port
-      const portFree = port === null || port === undefined ? true : await isPortFree(port)
+      const portFree = typeof port === 'number' ? await isPortFree(port) : null
       c7.evidence(`after graceful exit: child daemon pid ${childDaemonPid} alive=${childDaemonAlive}; our Cocos processes=${describeProcesses(survivors)} preview port ${port} free=${portFree}`)
       c7.ok('7a: the daemon pid the child reported is dead', childDaemonAlive === false, `pid ${childDaemonPid}`)
       c7.ok('7a: no Cocos MCP server of ours survives DSH exit', survivors.length === 0, `${survivors.length} process(es) of ours`)
@@ -994,28 +988,39 @@ try {
       console.log(`\n--- [7b] real DSH child (hard kill) ---\n${hard.out.slice(-2500)}\n`)
       c7.ok('7b: the child reported its pids before being killed', hard.report !== null)
       if (hard.report !== null) {
-        await killTree(hard.child.pid)
+        killTree(hard.child.pid)
         await new Promise((done) => setTimeout(done, 2_500))
         const orphans = await ourProcesses()
         c7.evidence(`after SIGKILL of DSH: surviving Cocos processes of ours=${describeProcesses(orphans)}`)
         c7.evidence(orphans.length === 0
           ? 'hard kill leaves nothing behind'
           : 'hard kill orphans are expected (no cleanup handler runs on SIGKILL); reaping them now')
-        for (const row of orphans) await killTree(row.pid)
+        for (const row of orphans) killTree(row.pid)
         const hardDaemonPid = hard.report.daemon?.pid
         await new Promise((done) => setTimeout(done, 1_500))
-        const hardDaemonAlive = typeof hardDaemonPid === 'number' ? await isAlive(hardDaemonPid) : false
+        // 同 7a：值缺失不算过。
+        const hardDaemonAlive = typeof hardDaemonPid === 'number' ? await isAlive(hardDaemonPid) : null
         const hardPort = hard.report.preview?.port
-        const hardFree = hardPort === null || hardPort === undefined ? true : await isPortFree(hardPort)
+        const hardFree = typeof hardPort === 'number' ? await isPortFree(hardPort) : null
         c7.evidence(`after reaping: child daemon pid ${hardDaemonPid} alive=${hardDaemonAlive}; preview port ${hardPort} free=${hardFree}`)
         c7.ok('7b: the daemon pid the child reported is gone after reaping', hardDaemonAlive === false, `pid ${hardDaemonPid}`)
-        c7.ok('7b: the preview port is released after a hard kill too', hardFree, `port ${hardPort}`)
+        c7.ok('7b: the preview port is released after a hard kill too', hardFree === true, `port ${hardPort}`)
       }
     } finally {
-      try { rmSync(home, { recursive: true, force: true }) } catch {}
-      try { rmSync(overlay, { force: true }) } catch {}
+      // 硬杀分支的收尾必须无条件执行：子进程还在等（hold 模式）、报告为空、或者断言中途抛了，
+      // 都不能把一整棵 DSH 进程树和它的 daemon 留在机器上。
+      try {
+        if (running !== undefined && running.exitCode === null) killTree(running.pid)
+        await new Promise((done) => setTimeout(done, 2_500))
+        const leftovers = await ourProcesses()
+        for (const row of leftovers) killTree(row.pid)
+        c7.evidence(`leftover Cocos processes of ours after the hard-kill branch (reaped)=${describeProcesses(leftovers)}`)
+      } finally {
+        try { rmSync(home, { recursive: true, force: true }) } catch {}
+        try { rmSync(overlay, { force: true }) } catch {}
+      }
     }
-  }
+  })
 
   // ═══ report ═════════════════════════════════════════════════════════════════
   const elapsed = Date.now() - startedAll
@@ -1026,9 +1031,10 @@ try {
     project: PROJECT,
     platform: PLATFORM,
     elapsedMs: elapsed,
-    checks: { total: checks.length, passed: checks.length - failedChecks.length, failed: failedChecks.length },
+    checks: { total: checks.length, passed: checks.length - failedChecks.length, failed: failedChecks.length, skipped: skips.length },
     criteria: verdicts,
     failures: failedChecks,
+    skips,
   }, null, 2)}\n`)
 
   console.log('\n================ acceptance summary ================')
@@ -1037,9 +1043,17 @@ try {
     for (const note of row.evidence) console.log(`        · ${note}`)
     for (const note of row.failures) console.log(`        ✗ ${note}`)
   }
-  console.log(`\n${checks.length - failedChecks.length}/${checks.length} checks passed in ${(elapsed / 1000).toFixed(1)}s`)
+  for (const entry of skips) console.log(`SKIP     ${entry.label} — ${entry.reason}`)
+  const passed = checks.length - failedChecks.length
+  console.log(`\n${passed}/${checks.length} checks passed in ${(elapsed / 1000).toFixed(1)}s${skips.length > 0 ? `; ${skips.length} skipped (not counted as passed)` : ''}`)
   console.log(`report: ${join(ARTIFACTS, 'report.json')}`)
-  if (failedChecks.length > 0) {
-    console.error('FAILED:', failedChecks.map((entry) => entry.label).join('; '))
+  // 退出码跟着准则走：一条准则没通过（断言失败，或者中途抛异常没跑完）脚本就是失败。
+  const failedCriteria = verdicts.filter((row) => row.passed !== true)
+  if (failedChecks.length > 0 || failedCriteria.length > 0) {
+    console.error('FAILED:', [...failedChecks.map((entry) => entry.label), ...failedCriteria.map((row) => `§10.${row.id}`)].join('; '))
     process.exitCode = 1
+  } else if (checks.length === 0) {
+    // 一条检查都没执行不可能是绿：用 3 和"有检查失败"（1）、"前提不满足"（2）区分开。
+    console.error('NOT RUN: no check executed')
+    process.exitCode = 3
   }

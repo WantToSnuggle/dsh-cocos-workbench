@@ -35,9 +35,25 @@ export class DaemonStartError extends DaemonError {
 
 /** Transport-level failure: connection refused, timeout, malformed payload. */
 export class McpTransportError extends DaemonError {
-  constructor(message: string, details?: Record<string, unknown>, cause?: unknown) {
-    super('mcp.transport-error', message, details, cause)
+  constructor(
+    message: string,
+    details?: Record<string, unknown>,
+    cause?: unknown,
+    code = 'mcp.transport-error',
+  ) {
+    super(code, message, details, cause)
     this.name = 'McpTransportError'
+  }
+}
+
+/**
+ * 这次请求把时间预算等完了。服务端进程多半还活着（构建还在跑），所以这不是「换一条路
+ * 再试一次」的理由，调用方要按超时处理。
+ */
+export class McpTimeoutError extends McpTransportError {
+  constructor(message: string, details?: Record<string, unknown>, cause?: unknown) {
+    super(message, details, cause, 'mcp.timeout')
+    this.name = 'McpTimeoutError'
   }
 }
 

@@ -142,11 +142,18 @@ export class McpService {
     return this.#registry.statuses()
   }
 
-  /** Stop one project's server, keeping the restart budget. */
+  /**
+   * Stop one project's server, keeping the restart budget.
+   *
+   * Looks the daemon up without creating one: a `stop` for a project that never
+   * had a daemon must not leave an idle entry behind (that is what `statuses()`
+   * would then report as a known daemon).
+   */
   async stop(projectPath?: string): Promise<void> {
     const target = projectPath ?? this.#defaultProjectPath
     if (target === undefined) return
-    await this.#registry.get(target).stop()
+    const daemon = this.#registry.find(target)
+    if (daemon !== undefined) await daemon.stop()
   }
 
   /**
@@ -195,8 +202,8 @@ export class McpService {
         kept.push({ projectPath: entry.projectPath, state: entry.state, inflight: entry.inflight })
         continue
       }
-      // `stop` goes through `registry.get()`, which returns the existing entry —
-      // no idle daemon is created for a project that never had one.
+      // `stop` looks the entry up without creating one, so no idle daemon is
+      // created for a project that never had one.
       await this.stop(entry.projectPath)
       stopped.push(entry.projectPath)
     }

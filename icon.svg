@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Cocos Workbench">
+  <rect width="36" height="36" rx="8" fill="#2f6fed"/>
+  <rect x="10" y="6.5" width="16" height="23" rx="3.5" fill="#ffffff"/>
+  <rect x="12" y="9.5" width="12" height="16" rx="1.5" fill="#0f1b2d"/>
+  <path d="M16.4 14.2 L21.2 17.5 L16.4 20.8 Z" fill="#3ddc84"/>
+  <rect x="15.5" y="27" width="5" height="1.6" rx="0.8" fill="#ffffff"/>
+</svg>

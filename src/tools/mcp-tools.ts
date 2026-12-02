@@ -196,6 +196,12 @@ const TOOL_GROUPS = [
 const DESCRIPTION_LIMIT = 160
 
 /**
+ * `cocos_mcp_call` 是逃生口，一次调用可能带回整棵场景树：结构化输出超过这个长度就截断，
+ * 并在结尾标明原长度。
+ */
+const STRUCTURED_OUTPUT_LIMIT = 20_000
+
+/**
  * Group a tool name by catalog prefix, then by infix.
  *
  * Prefix alone is not enough: `apply-prefab-changes`, `revert-prefab` and
@@ -424,7 +430,9 @@ const callTool = defineTool({
         const hint = failureHint([value.reason ?? '', value.text].filter((s) => s !== '').join('\n'))
         return [{ type: 'text', text: hint === '' ? head : `${head}\n${hint}` }]
       }
-      const payload = value.data === undefined ? value.text : JSON.stringify(value.data, null, 2)
+      const payload = value.data === undefined
+        ? value.text
+        : clipStructured(JSON.stringify(value.data, null, 2))
       return [{ type: 'text', text: `${value.name} ok${value.code === undefined ? '' : ` (code ${value.code})`}\n${payload}` }]
     },
   },
@@ -447,6 +455,13 @@ const callTool = defineTool({
     return { card: 'generic', title: `cocos_mcp_call ${args.name}`, kind: 'execute' }
   },
 })
+
+/** 截断超长的结构化输出，并在结尾标明原长度。 */
+function clipStructured(payload: string): string {
+  if (payload.length <= STRUCTURED_OUTPUT_LIMIT) return payload
+  return `${payload.slice(0, STRUCTURED_OUTPUT_LIMIT)}\n… (truncated: the first ${STRUCTURED_OUTPUT_LIMIT} of ${payload.length} characters; `
+    + 'narrow the query to see the rest)'
+}
 
 /** Project one outcome onto the tool's canonical output shape. */
 function toOutput(outcome: McpToolOutcome): {

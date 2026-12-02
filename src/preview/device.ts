@@ -23,6 +23,10 @@
  * - **触屏 → 鼠标。** 引擎的触摸回调会 `preventDefault`，浏览器因此不会在点按之后补发鼠标事件，
  *   按鼠标写的游戏逻辑在手机上就是死的。壳把第一根手指翻译成
  *   `mousedown` / `mousemove` / `mouseup`，并补上 `click` 与 `dblclick`。
+ * - **agent 试玩。** agent 经事件流收到指令，在这里被合成为同样的鼠标 / 键盘事件，画布上画一个
+ *   agent 光标，用户看得见它在点哪里；观测（场景摘要、日志、截图）经 `POST /__device/agent` 报回去。
+ *   试玩期间真人输入被拦下并提示「无法操作」：真人一插手就会让 agent 误判。只有嵌在工作台里的
+ *   壳会应答指令，单独打开的页面只显示。
  *
  * 同源是 `contentDocument` 可达的前提，所以游戏挂在本页面的子路径下，而不是另一个端口。
  *
@@ -77,6 +81,13 @@ export const DEFAULT_LAN_PATH = '/__device/lan'
 /** Where the page asks the preview server to close that link again. */
 export const DEFAULT_LAN_STOP_PATH = '/__device/lan/stop'
 
+/**
+ * Where the page reports agent observations (hello / ping / result / abort / bye).
+ *
+ * Absolute for the same reason as {@link DEFAULT_LAN_PATH}.
+ */
+export const DEFAULT_AGENT_PATH = '/__device/agent'
+
 /** Everything {@link renderDevicePage} needs. */
 export interface DevicePageOptions {
   /** Logical width of the game's design resolution, in pixels. */
@@ -91,6 +102,8 @@ export interface DevicePageOptions {
   readonly lanPath?: string
   /** LAN-link teardown endpoint. Defaults to {@link DEFAULT_LAN_STOP_PATH}. */
   readonly lanStopPath?: string
+  /** Agent report endpoint. Defaults to {@link DEFAULT_AGENT_PATH}. */
+  readonly agentPath?: string
   /** UI language. Defaults to `zh`. */
   readonly locale?: 'zh' | 'en'
 }
@@ -112,6 +125,9 @@ const TEXT = {
     lanOpen: '手机扫码打开（同一 Wi-Fi）',
     lanClose: '关闭真机链路',
     lanFailed: '真机链路开不起来',
+    agentLock: 'Agent 试玩中，无法操作',
+    agentChip: 'Agent 试玩中',
+    agentStop: '停止 Agent 试玩',
   },
   en: {
     title: 'Phone shell preview',
@@ -128,6 +144,9 @@ const TEXT = {
     lanOpen: 'Scan on a phone on the same Wi-Fi',
     lanClose: 'Close the phone link',
     lanFailed: 'Could not open the phone link',
+    agentLock: 'Agent is playing, cannot operate',
+    agentChip: 'Agent is playing',
+    agentStop: 'Stop Agent playtest',
   },
 } as const
 
@@ -342,6 +361,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
   color: rgba(232, 238, 247, 0.75);
   min-height: 20px;
@@ -356,6 +376,96 @@ body {
 .cw-dot[data-state="building"] { background: #fbbf24; }
 .cw-dot[data-state="failed"] { background: #f87171; }
 .cw-status[data-state="failed"] { color: #fca5a5; }
+.cw-status .cw-spacer { flex: 1 1 auto; }
+/*
+ * agent 试玩。琥珀色是 agent 的颜色：光标、轨迹、屏幕内圈和状态条角标都用它，
+ * 与游戏的画面和壳原有的蓝色选中态区分开。
+ */
+.cw-agent-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  display: none;
+}
+.cw-agent-layer[data-on="true"] { display: block; }
+.cw-agent-trail {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.cw-agent-trail polyline {
+  fill: none;
+  stroke: #fbbf24;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.55;
+}
+.cw-agent-cursor { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+.cw-agent-arrow { display: block; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6)); }
+.cw-agent-cursor[data-down="true"] .cw-agent-arrow path { fill: #f97316; }
+.cw-agent-tag {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #fbbf24;
+  color: #101318;
+  font: 600 10px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.cw-agent-ripple {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 40px;
+  height: 40px;
+  margin: -20px 0 0 -20px;
+  border-radius: 50%;
+  border: 2px solid #fbbf24;
+  opacity: 0;
+}
+.cw-agent-ripple[data-run="true"] { animation: cw-agent-ripple 460ms ease-out; }
+@keyframes cw-agent-ripple {
+  from { transform: scale(0.25); opacity: 0.9; }
+  to { transform: scale(1.6); opacity: 0; }
+}
+/* 试玩期间屏幕内圈亮一道琥珀色：用户一眼就知道现在是 agent 在操作。 */
+.cw-screen[data-agent="on"] { box-shadow: inset 0 0 0 2px rgba(251, 191, 36, 0.75); }
+.cw-agent-lock {
+  position: absolute;
+  left: 50%;
+  top: 12px;
+  transform: translateX(-50%);
+  z-index: 5;
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(16, 19, 24, 0.86);
+  color: #fde68a;
+  font-size: 12px;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.cw-agent-lock[data-show="true"] { opacity: 1; }
+.cw-agent-chip {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  border-radius: 999px;
+  color: #fde68a;
+}
+.cw-agent-chip[data-on="true"] { display: inline-flex; }
+.cw-agent-chip .cw-btn { padding: 2px 10px; font-size: 12px; }
 `.trim()
 
 /**
@@ -374,6 +484,7 @@ const SCRIPT = `
     events: __EVENTS__,
     lan: __LAN__,
     lanStop: __LAN_STOP__,
+    agent: __AGENT_PATH__,
     fadeMs: __FADE_MS__,
     design: { w: __DESIGN_W__, h: __DESIGN_H__ },
     frame: { portrait: __PHONE_RATIO_PORTRAIT__, landscape: __PHONE_RATIO_LANDSCAPE__ }
@@ -399,6 +510,13 @@ const SCRIPT = `
   var lanLink = document.getElementById("cw-lan-link");
   var lanMessage = document.getElementById("cw-lan-message");
   var lanClose = document.getElementById("cw-lan-close");
+  var agentLayer = document.getElementById("cw-agent");
+  var agentCursor = document.getElementById("cw-agent-cursor");
+  var agentTrail = document.getElementById("cw-agent-trail");
+  var agentRipple = document.getElementById("cw-agent-ripple");
+  var agentLock = document.getElementById("cw-agent-lock");
+  var agentChip = document.getElementById("cw-agent-chip");
+  var agentStop = document.getElementById("cw-agent-stop");
 
   var active = "a";
   var orientation = "landscape";
@@ -434,8 +552,14 @@ const SCRIPT = `
     fitStage();
   }
 
-  landscapeBtn.addEventListener("click", function () { applyOrientation("landscape"); });
-  portraitBtn.addEventListener("click", function () { applyOrientation("portrait"); });
+  landscapeBtn.addEventListener("click", function () {
+    if (guard()) return;
+    applyOrientation("landscape");
+  });
+  portraitBtn.addEventListener("click", function () {
+    if (guard()) return;
+    applyOrientation("portrait");
+  });
 
   // ---------------------------------------------------------------- status bar
 
@@ -532,15 +656,21 @@ const SCRIPT = `
    */
   function sendKey(canvas, type, code, key, repeat) {
     var win = canvas.ownerDocument.defaultView;
-    canvas.dispatchEvent(new win.KeyboardEvent(type, {
-      code: code,
-      key: key,
-      bubbles: true,
-      cancelable: true,
-      repeat: repeat === true,
-      composed: true,
-      view: win
-    }));
+    // 和 sendMouse 一样打着 sending 标记：试玩期间的真人拦截靠它放行壳自己的合成事件。
+    sending = true;
+    try {
+      canvas.dispatchEvent(new win.KeyboardEvent(type, {
+        code: code,
+        key: key,
+        bubbles: true,
+        cancelable: true,
+        repeat: repeat === true,
+        composed: true,
+        view: win
+      }));
+    } finally {
+      sending = false;
+    }
   }
 
   /** 向游戏画布派发一个合成的左键鼠标事件。 */
@@ -570,6 +700,8 @@ const SCRIPT = `
    */
   function forwardKey(event) {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    // agent 试玩期间真人的按键不进游戏：试玩的结论只能来自 agent 自己的操作。
+    if (agent.active) return;
     var canvas = activeCanvas();
     if (canvas !== null) sendKey(canvas, event.type, event.code, event.key, event.repeat);
   }
@@ -623,6 +755,8 @@ const SCRIPT = `
    * 游戏里的文本框（EditBox）正在输入时不抢按键。
    */
   function trackStickKey(event) {
+    // 试玩期间 WASD 只归 agent：真人的方向键不推摇杆。
+    if (agent.active) return;
     var target = event.target;
     var typing = target !== null
       && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable === true);
@@ -681,6 +815,13 @@ const SCRIPT = `
   }
 
   function onTouch(event, canvas) {
+    // agent 试玩期间：任何手指都不进游戏，也不让浏览器补发鼠标，只提示无法操作。
+    if (agent.active) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      noticeLock();
+      return;
+    }
     var point = ownTouch(event);
     // 不是第一根手指：原样留给引擎。
     if (point === null) return;
@@ -746,17 +887,23 @@ const SCRIPT = `
       updateStick();
     }, true);
     if (canvas !== null) attachTouchBridge(canvas);
+    attachAgentHooks(win, canvas);
     // 旧帧卸载时不会再送来那根手指的 touchend / touchcancel。不在这里清掉的话
     // finger.id 会一直停在它身上，新帧里所有触摸都不再被认领，触摸转鼠标直到刷新页面都失效。
     finger.id = null;
     // 重建换上来的新游戏没见过"按住的键"对应的那次按下，补一次。
     stick.down = false;
     updateStick();
+    // 新帧里的游戏是从头开始的：上一帧攒下的截图和待截图标记都不再作数。
+    agent.shot = null;
+    agent.wantShot = false;
+    waitScene();
   }
 
   window.addEventListener("keydown", function (event) {
-    // 工具栏按钮拿到焦点后，空格会变成它自己的点击；这个键游戏要用。
-    if (event.code === "Space" && event.target !== null && event.target.tagName === "BUTTON") event.preventDefault();
+    // 工具栏按钮拿到焦点后，空格会变成它自己的点击；这个键游戏要用。试玩期间游戏不收真人的键，
+    // 空格留给键盘用户按壳里的按钮。
+    if (!agent.active && event.code === "Space" && event.target !== null && event.target.tagName === "BUTTON") event.preventDefault();
     forwardKey(event);
     trackStickKey(event);
   });
@@ -765,6 +912,812 @@ const SCRIPT = `
     trackStickKey(event);
   });
   window.addEventListener("blur", releaseStick);
+
+  // ---------------------------------------------------------------- agent playtest
+
+  /**
+   * agent 试玩的状态。
+   *
+   * 只有嵌在工作台里的壳（window.parent !== window）会应答指令：同一时刻只能有一双手在
+   * 操作游戏。单独打开的页面只显示 agent 的光标与操作，不应答。
+   */
+  var agent = {
+    id: "shell-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+    embedded: false,
+    active: false,
+    busy: false,
+    // 光标位置，活动画布的归一化坐标。
+    x: 0.5,
+    y: 0.5,
+    down: false,
+    // agent 按下的键：code -> "stick"（WASD，走摇杆）或 "key"。
+    keys: {},
+    trail: [],
+    lockTimer: null,
+    lastFrameAt: Date.now(),
+    frames: 0,
+    fpsAt: Date.now(),
+    fps: 0,
+    wantShot: false,
+    shotSide: 480,
+    shot: null,
+    canCapture: false,
+    logs: [],
+    logsTruncated: false
+  };
+  try { agent.embedded = window.parent !== window; } catch (error) { agent.embedded = false; }
+
+  function agentError(code, message) {
+    var error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  function sleep(ms) {
+    return new Promise(function (done) { setTimeout(done, ms); });
+  }
+
+  function clamp(value, low, high, fallback) {
+    var number = typeof value === "number" && isFinite(value) ? value : fallback;
+    return Math.min(high, Math.max(low, number));
+  }
+
+  function round(value) { return Math.round(value * 1000) / 1000; }
+
+  /** 活动帧上的引擎；游戏没起来或帧不可达时为 null。 */
+  function activeEngine() {
+    try {
+      var win = frameFor(active).contentWindow;
+      var cc = win === null ? null : win.cc;
+      if (cc === undefined || cc === null || cc.director === undefined) return null;
+      var canvas = activeCanvas();
+      return canvas === null ? null : { win: win, cc: cc, canvas: canvas };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function sceneNameOf() {
+    var engine = activeEngine();
+    if (engine === null) return null;
+    try {
+      var scene = engine.cc.director.getScene();
+      return scene === null || scene === undefined || typeof scene.name !== "string" ? null : scene.name;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /**
+   * 页面在不在、引擎有没有场景。
+   *
+   * 被切到后台或被藏起来时 rAF 会停（引擎跟着暂停），这时观测拿到的是一帧静止的旧画面，
+   * 所以「超过 1.5 秒没渲染过」也算不可见。
+   */
+  function shellStatus() {
+    return {
+      visible: document.visibilityState !== "hidden" && Date.now() - agent.lastFrameAt < 1500,
+      gameReady: sceneNameOf() !== null,
+      sceneName: sceneNameOf()
+    };
+  }
+
+  /** 每份上报都带的身份：谁在报、是哪种壳、现在什么状态。 */
+  function report(payload) {
+    var body = JSON.stringify(Object.assign(
+      { shellId: agent.id, role: agent.embedded ? "workbench" : "standalone" },
+      shellStatus(),
+      payload
+    ));
+    try {
+      fetch(CONFIG.agent, { method: "POST", headers: { "content-type": "application/json" }, body: body, keepalive: true })
+        .catch(function () { /* 服务器不在了就没有谁在等这份上报 */ });
+    } catch (error) {
+      /* 同上 */
+    }
+  }
+
+  // -- 看得见的那一半：光标、轨迹、涟漪、锁定提示 ------------------------------
+
+  function placeCursor(x, y) {
+    agent.x = clamp(x, 0, 1);
+    agent.y = clamp(y, 0, 1);
+    // 箭头图的热点在 (2, 1.5)：把它对到目标点上。
+    agentCursor.style.transform = "translate(" + (agent.x * stage.clientWidth - 2).toFixed(1) + "px, "
+      + (agent.y * stage.clientHeight - 1.5).toFixed(1) + "px)";
+  }
+
+  function ripple() {
+    // 位置走 left/top，动画独占 transform。
+    agentRipple.style.left = (agent.x * stage.clientWidth).toFixed(1) + "px";
+    agentRipple.style.top = (agent.y * stage.clientHeight).toFixed(1) + "px";
+    agentRipple.setAttribute("data-run", "false");
+    // 先撤掉再挂上，连续两次按下才会各放一次动画。
+    void agentRipple.offsetWidth;
+    agentRipple.setAttribute("data-run", "true");
+  }
+
+  function pushTrail() {
+    agent.trail.push((agent.x * stage.clientWidth).toFixed(1) + "," + (agent.y * stage.clientHeight).toFixed(1));
+    if (agent.trail.length > 40) agent.trail.shift();
+    agentTrail.setAttribute("points", agent.trail.join(" "));
+  }
+
+  function resetTrail() {
+    agent.trail = [];
+    agentTrail.setAttribute("points", "");
+  }
+
+  function noticeLock() {
+    if (agent.lockTimer !== null) clearTimeout(agent.lockTimer);
+    agentLock.setAttribute("data-show", "true");
+    agent.lockTimer = setTimeout(function () {
+      agent.lockTimer = null;
+      agentLock.setAttribute("data-show", "false");
+    }, 1600);
+  }
+
+  /** 壳自己那些按钮的守门：试玩期间点了只提示，不执行。 */
+  function guard() {
+    if (!agent.active) return false;
+    noticeLock();
+    return true;
+  }
+
+  function setAgentActive(on) {
+    if (agent.active === on) return;
+    agent.active = on;
+    agentLayer.setAttribute("data-on", on ? "true" : "false");
+    agentChip.setAttribute("data-on", on ? "true" : "false");
+    screen.setAttribute("data-agent", on ? "on" : "off");
+    // 游戏帧不再能被 Tab 进去：真人一旦把焦点挪进游戏，按键就直达引擎，壳拦不住。
+    ["a", "b"].forEach(function (slot) {
+      if (on) frames[slot].setAttribute("tabindex", "-1");
+      else frames[slot].removeAttribute("tabindex");
+    });
+    if (on) {
+      // 真人按着的方向全部放开，免得和 agent 抢引擎里同一个 0 号触点；按着的手指从此不再被认领。
+      held = {};
+      updateStick();
+      finger.id = null;
+      // 游戏帧若还带着焦点，真人的按键会直达引擎；拿不走也没关系，壳这一层不再转发。
+      try { frameFor(active).contentWindow.blur(); } catch (error) { /* 同上 */ }
+      return;
+    }
+    // 会话结束：agent 按着的一切也放开，不给真人留下一个卡住的触点。
+    releaseAgentInput();
+    agentLock.setAttribute("data-show", "false");
+  }
+
+  // -- 真人输入的拦截 ---------------------------------------------------------
+
+  /**
+   * 拦在游戏帧 window 的捕获阶段，先于引擎绑在画布上的鼠标监听。
+   *
+   * 壳自己合成的鼠标事件带着 sending 标记，照常通过。键盘在这里只能收尾：引擎的键盘监听
+   * 绑在同一个 window 上且更早，所以真正的防线是试玩开始时拿走游戏帧的焦点。
+   */
+  function blockHumanMouse(event) {
+    if (!agent.active || sending) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.type !== "mousemove" && event.type !== "wheel") noticeLock();
+  }
+
+  // -- 合成输入：与真人走同一条路 ---------------------------------------------
+
+  function agentMouse(canvas, type, buttons, detail) {
+    sendMouse(canvas, type, agent.x * canvas.clientWidth, agent.y * canvas.clientHeight, buttons, detail);
+  }
+
+  function agentPress(canvas) {
+    agent.down = true;
+    agentCursor.setAttribute("data-down", "true");
+    ripple();
+    agentMouse(canvas, "mousedown", 1);
+  }
+
+  function agentRelease(canvas) {
+    if (!agent.down) return;
+    agent.down = false;
+    agentCursor.setAttribute("data-down", "false");
+    agentMouse(canvas, "mouseup", 0);
+    resetTrail();
+  }
+
+  /**
+   * 把光标移到画布上的归一化坐标。
+   *
+   * durationMs 小于一帧时直接跳过去。拖动中每一拍都派发 mousemove，摇杆类游戏才吃得到路径；
+   * 悬停移动只在终点派发一次。用 setTimeout 而不是 rAF 推进：页面被切走时 rAF 会停，
+   * 那样这次移动永远不会结束；这里能当场报 shell.hidden。
+   */
+  function agentMove(x, y, durationMs, canvas) {
+    var fromX = agent.x;
+    var fromY = agent.y;
+    var toX = clamp(x, 0, 1);
+    var toY = clamp(y, 0, 1);
+    var duration = durationMs === undefined ? 120 : durationMs;
+    var distance = Math.max(Math.abs(toX - fromX) * canvas.clientWidth, Math.abs(toY - fromY) * canvas.clientHeight);
+    if (duration < 20 || distance < 2) {
+      placeCursor(toX, toY);
+      agentMouse(canvas, "mousemove", agent.down ? 1 : 0);
+      if (agent.down) pushTrail();
+      return Promise.resolve();
+    }
+    return new Promise(function (done, fail) {
+      var startedAt = Date.now();
+      var tick = function () {
+        if (document.visibilityState === "hidden") {
+          fail(agentError("shell.hidden", "The workbench preview was hidden while the agent was moving."));
+          return;
+        }
+        var t = Math.min(1, (Date.now() - startedAt) / duration);
+        // ease-out：起步快、到点前减速，像是在瞄准。
+        var eased = 1 - (1 - t) * (1 - t);
+        placeCursor(fromX + (toX - fromX) * eased, fromY + (toY - fromY) * eased);
+        if (agent.down || t >= 1) agentMouse(canvas, "mousemove", agent.down ? 1 : 0);
+        if (agent.down) pushTrail();
+        if (t < 1) setTimeout(tick, 16);
+        else done();
+      };
+      setTimeout(tick, 16);
+    });
+  }
+
+  /**
+   * 场景里第一个 Canvas 节点的世界包围盒。
+   *
+   * design 坐标以它的左下角为原点、y 向上，与 UI 节点的世界位置是同一套数。
+   */
+  function uiBoxOf() {
+    var fallback = { x: 0, y: 0, w: CONFIG.design.w, h: CONFIG.design.h };
+    var engine = activeEngine();
+    if (engine === null) return fallback;
+    try {
+      var cc = engine.cc;
+      var found = null;
+      var walk = function (node) {
+        if (found !== null) return;
+        if (node.getComponent !== undefined && node.getComponent("cc.Canvas") !== null) { found = node; return; }
+        (node.children || []).forEach(walk);
+      };
+      var scene = cc.director.getScene();
+      if (scene !== null) walk(scene);
+      if (found === null) return fallback;
+      var box = found.getComponent("cc.UITransform").getBoundingBoxToWorld();
+      return { x: box.x, y: box.y, w: box.width > 0 ? box.width : fallback.w, h: box.height > 0 ? box.height : fallback.h };
+    } catch (error) {
+      return fallback;
+    }
+  }
+
+  /** 一步里的坐标换成画布的归一化坐标；缺任何一个分量时返回 null。 */
+  function pointOf(step, space, uiBox) {
+    if (typeof step.x !== "number" || typeof step.y !== "number" || !isFinite(step.x) || !isFinite(step.y)) return null;
+    if (space === "design") {
+      return { x: (step.x - uiBox.x) / uiBox.w, y: 1 - (step.y - uiBox.y) / uiBox.h };
+    }
+    return { x: step.x, y: step.y };
+  }
+
+  var KEY_NAMES = {
+    Space: " ", Enter: "Enter", Escape: "Escape", Tab: "Tab", Backspace: "Backspace",
+    ArrowUp: "ArrowUp", ArrowDown: "ArrowDown", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight",
+    ShiftLeft: "Shift", ShiftRight: "Shift", ControlLeft: "Control", ControlRight: "Control",
+    AltLeft: "Alt", AltRight: "Alt"
+  };
+
+  function keyOf(code) {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^Numpad[0-9]$/.test(code)) return code.slice(6);
+    return KEY_NAMES.hasOwnProperty(code) ? KEY_NAMES[code] : code;
+  }
+
+  /** 按下或抬起一个键。W/A/S/D 与真人按键一样：既进键盘事件，也推动摇杆。 */
+  function agentKey(code, down) {
+    var canvas = activeCanvas();
+    if (canvas === null) return;
+    if (DIRS.hasOwnProperty(code)) {
+      held[code] = down;
+      updateStick();
+    }
+    if (down) agent.keys[code] = DIRS.hasOwnProperty(code) ? "stick" : "key";
+    else delete agent.keys[code];
+    sendKey(canvas, down ? "keydown" : "keyup", code, keyOf(code), false);
+  }
+
+  /** 会话结束时把 agent 按着的一切放开。 */
+  function releaseAgentInput() {
+    var canvas = activeCanvas();
+    if (canvas !== null) agentRelease(canvas);
+    Object.keys(agent.keys).forEach(function (code) {
+      if (canvas !== null) sendKey(canvas, "keyup", code, keyOf(code), false);
+      if (DIRS.hasOwnProperty(code)) held[code] = false;
+    });
+    agent.keys = {};
+    agent.down = false;
+    agentCursor.setAttribute("data-down", "false");
+    if (canvas !== null) updateStick();
+    resetTrail();
+  }
+
+  /** 一步的时长；缺省 120ms。 */
+  function durationOf(step) {
+    return clamp(step.durationMs, 0, 5000, 120);
+  }
+
+  function stepNeedsPoint(type) {
+    return Promise.reject(agentError("step.invalid", '"' + type + '" needs numeric x and y.'));
+  }
+
+  function applyAgentStep(step, canvas, space, uiBox) {
+    if (step === null || typeof step !== "object") {
+      return Promise.reject(agentError("step.invalid", "A step must be an object."));
+    }
+    var point = pointOf(step, space, uiBox);
+    // down / up 不带坐标时就在原地按下或抬起。
+    var target = point === null ? { x: agent.x, y: agent.y } : point;
+    switch (step.type) {
+      case "move":
+        if (point === null) return stepNeedsPoint("move");
+        return agentMove(point.x, point.y, durationOf(step), canvas);
+      case "down":
+        return agentMove(target.x, target.y, 0, canvas).then(function () { agentPress(canvas); });
+      case "drag":
+        if (point === null) return stepNeedsPoint("drag");
+        if (!agent.down) agentPress(canvas);
+        return agentMove(point.x, point.y, durationOf(step), canvas);
+      case "up":
+        return agentMove(target.x, target.y, 0, canvas).then(function () { agentRelease(canvas); });
+      case "click": {
+        if (point === null) return stepNeedsPoint("click");
+        var count = step.count === 2 ? 2 : 1;
+        var chain = agentMove(point.x, point.y, durationOf(step), canvas);
+        var round = 0;
+        var once = function () {
+          round += 1;
+          agentPress(canvas);
+          return sleep(40).then(function () {
+            agentRelease(canvas);
+            agentMouse(canvas, "click", 0, round);
+            return sleep(60);
+          });
+        };
+        for (var index = 0; index < count; index += 1) chain = chain.then(once);
+        if (count === 2) chain = chain.then(function () { agentMouse(canvas, "dblclick", 0, 2); });
+        return chain;
+      }
+      case "key": {
+        if (typeof step.code !== "string" || step.code === "") {
+          return Promise.reject(agentError("step.invalid", '"key" needs a code such as "Space" or "KeyR".'));
+        }
+        if (step.down === undefined) {
+          // 省略 down：按下、停一下、抬起。
+          agentKey(step.code, true);
+          return sleep(clamp(step.holdMs, 0, 5000, 60)).then(function () { agentKey(step.code, false); });
+        }
+        agentKey(step.code, step.down === true);
+        return Promise.resolve();
+      }
+      case "wait":
+        return sleep(clamp(step.ms, 0, 20000, 0));
+      default:
+        return Promise.reject(agentError("step.invalid", 'Unknown step type "' + String(step.type) + '".'));
+    }
+  }
+
+  // -- 观测：截图、日志、场景摘要 ---------------------------------------------
+
+  /**
+   * 在引擎画完一帧的回调里截一张。
+   *
+   * 只能在那里截：引擎没有开 preserveDrawingBuffer，出了这个回调画布读出来就是黑的。
+   */
+  function capture(canvas) {
+    try {
+      var scale = Math.min(1, agent.shotSide / Math.max(canvas.width, canvas.height));
+      var off = document.createElement("canvas");
+      off.width = Math.max(1, Math.round(canvas.width * scale));
+      off.height = Math.max(1, Math.round(canvas.height * scale));
+      off.getContext("2d").drawImage(canvas, 0, 0, off.width, off.height);
+      var url = off.toDataURL("image/jpeg", 0.72);
+      return url.indexOf("data:image/jpeg;base64,") === 0 ? { dataUrl: url, width: off.width, height: off.height } : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  var LOG_CAP = 300;
+
+  /** 对象只报构造类名，不展开：展开一个节点或场景能把上报撑到几 MB。 */
+  function logText(value) {
+    if (value === null || value === undefined) return String(value);
+    if (typeof value === "object") {
+      return value.constructor !== undefined && typeof value.constructor.name === "string"
+        ? "[object " + value.constructor.name + "]"
+        : "[object]";
+    }
+    return typeof value === "string" ? value.slice(0, 300) : String(value);
+  }
+
+  function pushLog(level, args) {
+    var text = "";
+    for (var index = 0; index < args.length; index += 1) text += (index === 0 ? "" : " ") + logText(args[index]);
+    agent.logs.push({ level: level, text: text.slice(0, 300) });
+    if (agent.logs.length > LOG_CAP) {
+      agent.logs.shift();
+      agent.logsTruncated = true;
+    }
+  }
+
+  /** 取走攒下的日志；之后的新日志留给下一次观测。 */
+  function takeLogs() {
+    var lines = [];
+    var errors = [];
+    agent.logs.forEach(function (entry) {
+      (entry.level === "error" ? errors : lines).push(entry.text);
+    });
+    agent.logs = [];
+    var truncated = agent.logsTruncated;
+    agent.logsTruncated = false;
+    if (lines.length > 60) { lines = lines.slice(-60); truncated = true; }
+    if (errors.length > 30) { errors = errors.slice(-30); truncated = true; }
+    return { lines: lines, errors: errors, truncated: truncated };
+  }
+
+  function classNameOf(cc, component) {
+    if (cc.js !== undefined && cc.js !== null && typeof cc.js.getClassName === "function") {
+      try {
+        var name = cc.js.getClassName(component);
+        if (typeof name === "string" && name !== "") return name;
+      } catch (error) { /* 退回构造函数名 */ }
+    }
+    return component.constructor !== undefined && component.constructor !== null ? component.constructor.name : "?";
+  }
+
+  /** 对象上自己的、不带下划线的基础类型字段。只读数据属性，不触发 getter。 */
+  function plainFields(value, limit) {
+    var out = null;
+    var seen = 0;
+    try {
+      Object.keys(value).every(function (key) {
+        if (key.charCodeAt(0) === 95) return true;
+        var descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (descriptor === undefined || descriptor.get !== undefined) return true;
+        var field = descriptor.value;
+        if (typeof field === "number" || typeof field === "boolean") {
+          out = out || {};
+          out[key] = field;
+          seen += 1;
+        } else if (typeof field === "string") {
+          out = out || {};
+          out[key] = field.slice(0, 80);
+          seen += 1;
+        } else if (Array.isArray(field)) {
+          out = out || {};
+          out[key + "Length"] = field.length;
+          seen += 1;
+        }
+        return seen < limit;
+      });
+    } catch (error) {
+      /* 读不了就少一个字段 */
+    }
+    return out;
+  }
+
+  var COMPONENT_FIELDS = {
+    "cc.Label": ["string"],
+    "cc.RichText": ["string"],
+    "cc.EditBox": ["string"],
+    "cc.ProgressBar": ["progress"],
+    "cc.Button": ["interactable"],
+    "cc.Animation": ["playing"],
+    "cc.Slider": ["progress"]
+  };
+
+  /**
+   * 一个组件值得带给 agent 的只读字段。
+   *
+   * 引擎自带组件只挑几个有名的（Label 的文字、进度条的进度……）；游戏自己的组件给一层基础
+   * 字段，再给一层对象里的数值（player.x / player.y 这类），分数、生命值就在这里。
+   */
+  function fieldsOf(component, name) {
+    if (COMPONENT_FIELDS.hasOwnProperty(name)) {
+      var picked = null;
+      COMPONENT_FIELDS[name].forEach(function (key) {
+        var value = component[key];
+        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+          picked = picked || {};
+          picked[key] = typeof value === "string" ? value.slice(0, 200) : value;
+        }
+      });
+      return picked;
+    }
+    if (name.slice(0, 3) === "cc.") return null;
+    var fields = plainFields(component, 8);
+    if (fields === null) return null;
+    try {
+      Object.keys(component).forEach(function (key) {
+        if (key.charCodeAt(0) === 95) return;
+        var descriptor = Object.getOwnPropertyDescriptor(component, key);
+        if (descriptor === undefined || descriptor.get !== undefined) return;
+        var value = descriptor.value;
+        if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+        var inner = plainFields(value, 4);
+        var numeric = inner !== null && Object.keys(inner).some(function (field) { return typeof inner[field] === "number"; });
+        if (numeric) fields[key] = inner;
+      });
+    } catch (error) {
+      /* 同上 */
+    }
+    return fields;
+  }
+
+  var SCENE_MAX_ROWS = 40;
+  var SCENE_MAX_DEPTH = 6;
+
+  /**
+   * 场景树里活动节点的摘要。
+   *
+   * rect 是带 UITransform 的节点在画布上的归一化包围盒 [x, y, w, h]（y 向下），
+   * 中心点就是点它时该用的坐标。
+   */
+  function sceneSummary() {
+    var engine = activeEngine();
+    if (engine === null) return [];
+    var cc = engine.cc;
+    var box = uiBoxOf();
+    var rows = [];
+    var walk = function (node, path, depth) {
+      if (rows.length >= SCENE_MAX_ROWS || node.activeInHierarchy === false) return;
+      var row = { path: path + "/" + node.name };
+      var components = [];
+      var transform = null;
+      (node.components || []).forEach(function (component) {
+        var name = classNameOf(cc, component);
+        components.push(name);
+        if (name === "cc.UITransform") transform = component;
+        var fields = fieldsOf(component, name);
+        if (fields !== null) row[name] = fields;
+      });
+      row.components = components;
+      if (transform !== null) {
+        try {
+          var rect = transform.getBoundingBoxToWorld();
+          if (rect.width > 0 && rect.height > 0) {
+            row.rect = [
+              round((rect.x - box.x) / box.w),
+              round(1 - (rect.y + rect.height - box.y) / box.h),
+              round(rect.width / box.w),
+              round(rect.height / box.h)
+            ];
+          }
+        } catch (error) {
+          /* 没有包围盒就不报 */
+        }
+      }
+      // 场景根节点自己不占一行：它的名字已经在 shell.sceneName 里。
+      if (depth > 0) rows.push(row);
+      if (depth >= SCENE_MAX_DEPTH) return;
+      (node.children || []).forEach(function (child) { walk(child, row.path, depth + 1); });
+    };
+    try {
+      var scene = cc.director.getScene();
+      if (scene !== null) walk(scene, "", 0);
+    } catch (error) {
+      /* 走不动就返回已经走到的 */
+    }
+    return rows;
+  }
+
+  function buildStamp() {
+    var src = frameFor(active).getAttribute("src") || "";
+    var match = /[?&]v=(\d+)/.exec(src);
+    return match === null ? (src === "" ? null : src) : match[1];
+  }
+
+  function observeGame(observe) {
+    var engine = activeEngine();
+    var canvas = activeCanvas();
+    var size = engine !== null && engine.cc.view !== undefined ? engine.cc.view.getVisibleSize() : null;
+    var out = {
+      shell: Object.assign({ id: agent.id }, shellStatus(), {
+        fps: Math.round(agent.fps),
+        buildStamp: buildStamp(),
+        canvasWidth: canvas === null ? 0 : canvas.clientWidth,
+        canvasHeight: canvas === null ? 0 : canvas.clientHeight,
+        visibleWidth: size === null ? CONFIG.design.w : size.width,
+        visibleHeight: size === null ? CONFIG.design.h : size.height
+      })
+    };
+    if (observe.scene === true) out.scene = sceneSummary();
+    if (observe.logs === true) out.logs = takeLogs();
+    if (observe.screenshot === true) out.screenshot = agent.canCapture ? agent.shot : null;
+    // 游戏自己给 agent 留的出口：返回什么由游戏决定（分数、关卡……）。
+    if (engine !== null && typeof engine.win.__cocosAgentProbe === "function") {
+      try {
+        out.probe = engine.win.__cocosAgentProbe();
+      } catch (error) {
+        out.probe = { error: String(error && error.message ? error.message : error) };
+      }
+    }
+    return out;
+  }
+
+  /** 执行一条指令的步骤，再观测。任何一步出错都停在那里，把已执行的数据带回去。 */
+  function runAgentSteps(command) {
+    var canvas = activeCanvas();
+    if (!shellStatus().visible) {
+      return Promise.reject(agentError("shell.hidden", "The workbench preview is hidden, so the game is paused."));
+    }
+    if (canvas === null || canvas.clientWidth <= 0 || !shellStatus().gameReady) {
+      return Promise.reject(agentError("shell.reloading", "The game is still loading in the workbench shell; wait and retry."));
+    }
+    var space = command.space === "design" ? "design" : "normalized";
+    var uiBox = space === "design" ? uiBoxOf() : null;
+    var steps = Array.isArray(command.steps) ? command.steps.slice(0, 64) : [];
+    var observe = command.observe !== null && typeof command.observe === "object" ? command.observe : {};
+    var shotSide = clamp(observe.maxSide, 160, 960, 480);
+    agent.shotSide = shotSide;
+    agent.shot = null;
+    // 先挂上标记：settle 的这几百毫秒里引擎画过的那一帧就是截图。
+    agent.wantShot = observe.screenshot === true && agent.canCapture;
+    var applied = 0;
+    var chain = Promise.resolve();
+    steps.forEach(function (step) {
+      chain = chain.then(function () {
+        return applyAgentStep(step, canvas, space, uiBox).then(function () { applied += 1; });
+      });
+    });
+    var settle = clamp(command.settleMs, 0, 5000, 120);
+    // 截图要等引擎真的画过一帧：至少留 150ms。
+    if (observe.screenshot === true && agent.canCapture && settle < 150) settle = 150;
+    return chain.then(function () {
+      return sleep(settle).then(function () {
+        agent.wantShot = false;
+        if (!shellStatus().visible) {
+          throw agentError("shell.hidden", "The workbench preview was hidden while the agent was playing.");
+        }
+        return Object.assign({ applied: applied }, observeGame(observe));
+      });
+    });
+  }
+
+  // -- 指令入口与游戏帧上的挂钩 -------------------------------------------------
+
+  function onAgentCommand(command) {
+    if (command === null || typeof command !== "object") return;
+    if (command.control === "start") { setAgentActive(true); return; }
+    if (command.control === "stop") { setAgentActive(false); return; }
+    if (!agent.embedded) return;
+    if (agent.busy) {
+      report({ type: "result", seq: command.seq, ok: false, code: "agent.busy", message: "Another agent command is still running." });
+      return;
+    }
+    setAgentActive(true);
+    agent.busy = true;
+    runAgentSteps(command).then(function (result) {
+      agent.busy = false;
+      report(Object.assign({ type: "result", seq: command.seq, ok: true }, result));
+    }, function (error) {
+      agent.busy = false;
+      report({
+        type: "result",
+        seq: command.seq,
+        ok: false,
+        code: error && error.code ? error.code : "agent.failed",
+        message: error && error.message ? error.message : String(error)
+      });
+    });
+  }
+
+  /**
+   * 把刚加载好的游戏帧接进 agent 桥：真人输入的拦截、日志、错误、帧回调。
+   *
+   * 每个游戏帧各挂一套，帧被换掉时随它的 window 一起消失。
+   */
+  function attachAgentHooks(win, canvas) {
+    agent.canCapture = false;
+    ["mousedown", "mouseup", "mousemove", "click", "dblclick", "contextmenu", "wheel", "keydown", "keyup"]
+      .forEach(function (type) { win.addEventListener(type, blockHumanMouse, true); });
+
+    if (win.console !== undefined && win.console !== null) {
+      ["log", "warn", "error"].forEach(function (level) {
+        var native = win.console[level];
+        if (typeof native !== "function") return;
+        win.console[level] = function () {
+          pushLog(level, arguments);
+          return native.apply(win.console, arguments);
+        };
+      });
+    }
+    win.addEventListener("error", function (event) {
+      pushLog("error", [String(event.message || "Error") + (event.filename ? " (" + event.filename + ":" + event.lineno + ")" : "")]);
+    });
+    win.addEventListener("unhandledrejection", function (event) {
+      pushLog("error", ["Unhandled promise rejection: " + logText(event.reason)]);
+    });
+
+    hookEngine(win, canvas, 0);
+  }
+
+  /**
+   * 引擎相关的那一半挂钩：包住 cc.log，挂上帧回调。
+   *
+   * 帧的 load 事件早于引擎模块执行，这时 win.cc 多半还没有：没等到就过 100ms 再看，
+   * 最多等 20 秒。挂上了就不再试，所以不会重复挂；帧被换掉了就不再等它。
+   */
+  function hookEngine(win, canvas, tries) {
+    var cc = win.cc;
+    if (cc === undefined || cc === null || cc.director === undefined || typeof cc.director.on !== "function") {
+      try {
+        if (frameFor(active).contentWindow !== win) return;
+      } catch (error) {
+        return;
+      }
+      if (tries < 200) setTimeout(function () { hookEngine(win, canvas, tries + 1); }, 100);
+      return;
+    }
+    // 两件事都只做这一次：重来一遍会把 cc.log 包两层，同一条日志记两遍。
+    // 游戏脚本里的 cc.log 不经过 console.log（它启动时就绑好了），得单独包一层。
+    ["log", "warn", "error"].forEach(function (level) {
+      var native = cc[level];
+      if (typeof native !== "function") return;
+      try {
+        cc[level] = function () {
+          pushLog(level, arguments);
+          return native.apply(cc, arguments);
+        };
+      } catch (error) {
+        /* 只读就不管 */
+      }
+    });
+    // 实测这个值是 "director_after_draw"；cc.Director 上读不到时直接用字面量。
+    var afterDraw = cc.Director !== undefined && cc.Director !== null ? cc.Director.EVENT_AFTER_DRAW : "director_after_draw";
+    try {
+      cc.director.on(afterDraw, function () {
+        agent.frames += 1;
+        var now = Date.now();
+        if (now - agent.fpsAt >= 1000) {
+          agent.fps = agent.frames * 1000 / (now - agent.fpsAt);
+          agent.frames = 0;
+          agent.fpsAt = now;
+        }
+        if (agent.wantShot) {
+          agent.wantShot = false;
+          agent.shot = capture(canvas);
+        }
+      });
+      agent.canCapture = true;
+    } catch (error) {
+      agent.canCapture = false;
+    }
+  }
+
+  /** 游戏帧加载后等引擎把场景立起来，再向 Host 报一声就绪；cocos_game run 等的就是它。 */
+  function waitScene() {
+    var tries = 0;
+    var poll = function () {
+      if (sceneNameOf() !== null) { report({ type: "ready" }); return; }
+      tries += 1;
+      if (tries < 160) setTimeout(poll, 250);
+    };
+    poll();
+  }
+
+  agentStop.addEventListener("click", function () {
+    setAgentActive(false);
+    report({ type: "abort" });
+  });
+
+  // 渲染心跳：被切到后台或被藏起来时 rAF 会停，这是「页面不可见」的判据。
+  (function beat() {
+    agent.lastFrameAt = Date.now();
+    window.requestAnimationFrame(beat);
+  })();
 
   // ---------------------------------------------------------------- events
 
@@ -802,6 +1755,14 @@ const SCRIPT = `
       setStatus("ready", "__READY__");
       return;
     }
+    // 连上就自报家门：Host 据此知道工作台壳在不在、可不可见。
+    source.onopen = function () {
+      report({ type: "hello" });
+    };
+    // 流断了 Host 就到不了这里：先解锁。重连成功后 Host 会把进行中的会话补发回来。
+    source.onerror = function () {
+      setAgentActive(false);
+    };
     // Both shapes are handled: a named event (event: rebuilt) and a single
     // message carrying {"type":"rebuilt"}. The server side is free to use
     // either without this page needing to change.
@@ -812,18 +1773,27 @@ const SCRIPT = `
         /* not JSON; ignore */
       }
     };
-    ["building", "rebuilt", "failed", "ping"].forEach(function (name) {
+    ["building", "rebuilt", "failed", "agent", "ping"].forEach(function (name) {
       source.addEventListener(name, function (message) {
-        if (name === "ping") return;
+        if (name === "ping") {
+          // 顺手的续命，Host 靠它知道这个壳还活着。
+          report({ type: "ping" });
+          return;
+        }
         if (message.data) {
           try {
-            onEvent(JSON.parse(message.data));
+            var payload = JSON.parse(message.data);
+            if (name === "agent") {
+              onAgentCommand(payload !== null && typeof payload === "object" ? payload.command : null);
+              return;
+            }
+            onEvent(payload);
             return;
           } catch (error) {
             /* fall through to the bare name */
           }
         }
-        onEvent({ type: name });
+        if (name !== "agent") onEvent({ type: name });
       });
     });
   }
@@ -831,6 +1801,7 @@ const SCRIPT = `
   // ---------------------------------------------------------------- buttons
 
   refreshBtn.addEventListener("click", function () {
+    if (guard()) return;
     if (active === "a" || active === "b") swapTo(bust());
   });
 
@@ -949,15 +1920,22 @@ const SCRIPT = `
   }
 
   deviceBtn.addEventListener("click", function () {
+    if (guard()) return;
     if (lanPanel.getAttribute("data-state") === "open" || lanPanel.getAttribute("data-state") === "failed") closeLan();
     else openLan();
   });
 
-  lanClose.addEventListener("click", function () { closeLan(); });
+  lanClose.addEventListener("click", function () {
+    if (guard()) return;
+    closeLan();
+  });
 
   // ---------------------------------------------------------------- boot
 
-  applyOrientation("landscape");
+  // 初始方向：工作台可以用地址参数指定（面板「游戏」页的「方向」下拉框选了竖屏时带上
+  // ?orientation=portrait），壳就按竖屏起来；不带参数或值不认识时是默认的横屏。
+  var wantedOrientation = new URLSearchParams(window.location.search).get("orientation");
+  applyOrientation(wantedOrientation === "portrait" ? "portrait" : "landscape");
   requestAnimationFrame(fitStage);
   window.addEventListener("resize", fitStage);
   if (typeof ResizeObserver !== "undefined") {
@@ -969,6 +1947,13 @@ const SCRIPT = `
 
   window.addEventListener("pagehide", function () {
     stopTicker();
+    // 走的时候说一声：Host 马上就知道工作台壳不在了，在途的 agent 请求不用等到超时。
+    report({ type: "bye" });
+  });
+
+  // 可见性一变就报一声：被切走的时刻 Host 就知道，而不是等下一次 ping。
+  document.addEventListener("visibilitychange", function () {
+    report({ type: "ping" });
   });
 })();
 `.trim()
@@ -995,6 +1980,7 @@ export function renderDevicePage(options: DevicePageOptions): string {
   const events = options.eventsPath ?? DEFAULT_EVENTS_PATH
   const lan = options.lanPath ?? DEFAULT_LAN_PATH
   const lanStop = options.lanStopPath ?? DEFAULT_LAN_STOP_PATH
+  const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH
   const locale = options.locale === 'en' ? 'en' : 'zh'
   const text = TEXT[locale]
 
@@ -1003,6 +1989,7 @@ export function renderDevicePage(options: DevicePageOptions): string {
     .replace('__EVENTS__', JSON.stringify(events))
     .replace('__LAN__', JSON.stringify(lan))
     .replace('__LAN_STOP__', JSON.stringify(lanStop))
+    .replace('__AGENT_PATH__', JSON.stringify(agentPath))
     .replace('__FADE_MS__', String(FADE_MS))
     .replace('__DESIGN_W__', String(width))
     .replace('__DESIGN_H__', String(height))
@@ -1039,8 +2026,21 @@ ${STYLE}
       <div class="cw-stage" id="cw-stage">
         <iframe class="cw-frame" data-slot="a" title="game" allow="autoplay; fullscreen"></iframe>
         <iframe class="cw-frame" data-slot="b" title="game" allow="autoplay; fullscreen"></iframe>
+        <!-- agent 光标层：盖在活动帧上面，自己不接收指针事件。 -->
+        <div class="cw-agent-layer" id="cw-agent" data-on="false" aria-hidden="true">
+          <svg class="cw-agent-trail"><polyline id="cw-agent-trail" points=""></polyline></svg>
+          <div class="cw-agent-cursor" id="cw-agent-cursor" data-down="false">
+            <svg class="cw-agent-arrow" viewBox="0 0 20 24" width="20" height="24" focusable="false">
+              <path d="M2 1.5 L17.5 13 L10.5 14.2 L14.2 22 L11 23.4 L7.4 15.4 L2 20 Z" fill="#fbbf24" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"></path>
+            </svg>
+            <span class="cw-agent-tag">Agent</span>
+          </div>
+          <div class="cw-agent-ripple" id="cw-agent-ripple"></div>
+        </div>
       </div>
       <div class="cw-camera" aria-hidden="true"><span class="cw-camera-lens"></span></div>
+      <!-- 试玩期间真人点了画面，就在屏幕顶部提示这一句。 -->
+      <div class="cw-agent-lock" id="cw-agent-lock" data-show="false">${attr(text.agentLock)}</div>
     </div>
   </div>
 </div>
@@ -1056,6 +2056,11 @@ ${STYLE}
 <div class="cw-status" id="cw-status" data-state="ready">
   <span class="cw-dot" id="cw-dot" data-state="ready"></span>
   <span id="cw-status-text">${attr(text.ready)}</span>
+  <span class="cw-spacer"></span>
+  <span class="cw-agent-chip" id="cw-agent-chip" data-on="false">
+    <span>${attr(text.agentChip)}</span>
+    <button type="button" class="cw-btn" id="cw-agent-stop">${attr(text.agentStop)}</button>
+  </span>
 </div>
 <script>
 ${script}

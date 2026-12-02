@@ -14,13 +14,15 @@
  *
  * 还有一个反向陷阱：`meta.detail` 指向的文件不存在时，`dsh-plugin-detail` 的
  * `readPackageDocument()` 会抛 `DetailFailure("invalid", ...)`，**不会回落到 README**。
- * 所以这里断言两份 locale 都**不带** detail——本插件的 README 本来就是中文。
+ * 所以这里曾经断言两份 locale 都不带 detail。现在两份都带了（面板详情页是一页短说明，
+ * 而不是整份 README），A.12–A.14 改为守住另一头：每份 detail 都必须指向真实存在、在包内、
+ * 而且写进了 package.json `files` 白名单的文件——少任何一条，发布后就是 DetailFailure。
  *
  * 本脚本不启动 DSH、不联网、不写任何文件，纯静态 + 真实 resolver。
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -58,22 +60,37 @@ function textOf(value) {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
-/** 宿主 `localizedText` 的等价实现。 */
-function localizedText(field, dictionaries, fallback) {
-  const entries = []
-  for (const [locale, dictionary] of dictionaries) {
-    const text = dictionary[field]
-    if (text !== undefined) entries.push([locale, text])
+/**
+ * 这一段以前带着宿主 `localizedText` 和客户端 `resolveText` 的两份「等价实现」，C.5–C.10 测
+ * 的是这两份替身自己——替身恒对，检查恒绿，和插件里的两份字典没有关系。现在 C 组只断言
+ * 字典数据本身的性质：每一种语言都填全、中英确实不同、键一一对应、占位符一一对应。
+ */
+
+/** 一份字典里所有的叶子字符串，路径用 `.` 连起来。 */
+function flattenLeaves(value, prefix = '', into = new Map()) {
+  if (typeof value === 'string') {
+    into.set(prefix, value)
+  } else if (value !== null && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      flattenLeaves(child, prefix === '' ? key : `${prefix}.${key}`, into)
+    }
   }
-  if (entries.length === 0) return fallback
-  return { en: fallback ?? undefined, ...Object.fromEntries(entries) }
+  return into
 }
 
-/** 客户端 `resolveText` + `localeKey` + fallback 链（zh → en）。 */
-function resolveText(text, active) {
-  if (typeof text === 'string') return text
-  const chain = [active, 'en']
-  return chain.reduceRight((resolved, locale) => text[locale.toLowerCase()] ?? resolved, text.en)
+/** 文本里的 `{…}` 占位符，排序后便于比较。 */
+function placeholders(text) {
+  return (String(text).match(/\{[^{}]+\}/gu) ?? []).sort()
+}
+
+/** C.5/C.6 的判据：每一种语言的字典里这一项都是非空字符串。 */
+function everyLanguageHas(dicts, field) {
+  return dicts.length > 0 && dicts.every(([, dictionary]) => textOf(dictionary[field]) !== undefined)
+}
+
+/** C.8 的判据：两份字典的键集合完全一致。 */
+function sameKeySet(left, right) {
+  return [...left.keys()].every((key) => right.has(key)) && [...right.keys()].every((key) => left.has(key))
 }
 
 console.log('verify-locale: 插件页的显示名与描述\n')
@@ -129,11 +146,38 @@ check(
   textOf(zh?.meta?.title) !== undefined && textOf(zh?.meta?.title) !== textOf(en?.meta?.title),
   `en=${JSON.stringify(en?.meta?.title)} zh=${JSON.stringify(zh?.meta?.title)}`,
 )
+/**
+ * `meta.detail` 能不能安全发布：包内、正斜杠、不出包、`.md`、真实存在，并且写进了
+ * package.json 的 `files` 白名单。少任何一条，`dsh-plugin-detail` 读不到它就抛
+ * DetailFailure，而且不回落到 README。
+ */
+function detailIsShippable(value) {
+  if (textOf(value) === undefined || value.includes('\\') || value.startsWith('/') || !/\.md$/.test(value)) return false
+  if (value.split('/').includes('..')) return false
+  const rel = relative(ROOT, resolve(ROOT, value))
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return false
+  const file = resolve(ROOT, value)
+  if (!existsSync(file) || !statSync(file).isFile()) return false
+  return packageFiles.includes(value)
+}
+const packageFiles = readJson(resolve(ROOT, 'package.json')).files ?? []
 check(
   'A.12',
-  '两份都不带 meta.detail（detail 指向的文件缺失会抛 DetailFailure，不回落到 README）',
-  en?.meta?.detail === undefined && zh?.meta?.detail === undefined,
+  '两份都带 meta.detail（面板详情页是一页短说明，不回落到整份 README）',
+  en?.meta?.detail !== undefined && zh?.meta?.detail !== undefined,
   `en.meta.detail=${JSON.stringify(en?.meta?.detail)} zh.meta.detail=${JSON.stringify(zh?.meta?.detail)}`,
+)
+check(
+  'A.13',
+  '每份 detail 都指向存在、在包内、且写进了 npm files 白名单的 .md（否则读不到就抛 DetailFailure，不回落）',
+  detailIsShippable(en?.meta?.detail) && detailIsShippable(zh?.meta?.detail),
+  `en=${JSON.stringify(en?.meta?.detail)} zh=${JSON.stringify(zh?.meta?.detail)} files=${JSON.stringify(packageFiles)}`,
+)
+check(
+  'A.14',
+  '英文与中文的 detail 不是同一份文件',
+  en?.meta?.detail !== zh?.meta?.detail,
+  `en=${JSON.stringify(en?.meta?.detail)} zh=${JSON.stringify(zh?.meta?.detail)}`,
 )
 
 // ---------------------------------------------------------------------------
@@ -213,34 +257,37 @@ for (const id of languageIds) {
   }
 }
 
-const title = localizedText('title', dictionaries, manifest.name)
-const description = localizedText('description', dictionaries, manifest.description)
+const perLanguage = (field) => JSON.stringify(Object.fromEntries(dictionaries.map(([id, dictionary]) => [id, dictionary[field]])))
+const enLeaves = flattenLeaves(en)
+const zhLeaves = flattenLeaves(zh)
+const differing = (field) =>
+  textOf(zh?.meta?.[field]) !== undefined && textOf(zh?.meta?.[field]) !== textOf(en?.meta?.[field])
 
+check('C.5', '每一种语言的字典里 title 都是非空字符串', everyLanguageHas(dictionaries, 'title'), `实际: ${perLanguage('title')}`)
+check('C.6', '每一种语言的字典里 description 都是非空字符串', everyLanguageHas(dictionaries, 'description'), `实际: ${perLanguage('description')}`)
 check(
-  'C.5',
-  'title 合成成多语言对象 { en, zh }',
-  title !== null && typeof title === 'object' && textOf(title.en) !== undefined && textOf(title.zh) !== undefined,
-  `实际: ${JSON.stringify(title)}`,
+  'C.7',
+  '中文的 title 与 description 都不是英文原文（确实本地化了）',
+  differing('title') && differing('description'),
+  `en=${JSON.stringify(en?.meta)} zh=${JSON.stringify(zh?.meta)}`,
 )
-check(
-  'C.6',
-  'description 合成成多语言对象 { en, zh }',
-  description !== null && typeof description === 'object' && textOf(description.en) !== undefined && textOf(description.zh) !== undefined,
-  `实际: ${JSON.stringify(description)}`,
-)
-check('C.7', '中文界面 resolveText 取到中文 title', resolveText(title, 'zh') === textOf(zh?.meta?.title), `实际: ${JSON.stringify(resolveText(title, 'zh'))}`)
 check(
   'C.8',
-  '中文界面 resolveText 取到中文 description',
-  resolveText(description, 'zh') === textOf(zh?.meta?.description),
-  `实际: ${JSON.stringify(resolveText(description, 'zh'))}`,
+  'en 与 zh 两份字典的键一一对应',
+  sameKeySet(enLeaves, zhLeaves),
+  `只在 en: ${[...enLeaves.keys()].filter((key) => !zhLeaves.has(key)).join(', ') || '(无)'}；只在 zh: ${[...zhLeaves.keys()].filter((key) => !enLeaves.has(key)).join(', ') || '(无)'}`,
 )
-check('C.9', '英文界面 resolveText 取到英文 title', resolveText(title, 'en') === textOf(en?.meta?.title), `实际: ${JSON.stringify(resolveText(title, 'en'))}`)
+check(
+  'C.9',
+  '同一个键的占位符中英一致（{…} 不多不少）',
+  [...enLeaves].every(([key, value]) => JSON.stringify(placeholders(value)) === JSON.stringify(placeholders(zhLeaves.get(key) ?? ''))),
+  [...enLeaves].filter(([key, value]) => JSON.stringify(placeholders(value)) !== JSON.stringify(placeholders(zhLeaves.get(key) ?? ''))).map(([key]) => key).join(', ') || '全部一致',
+)
 check(
   'C.10',
-  '未知语言回落 en（不抛、不返回 undefined）',
-  resolveText(title, 'de') === textOf(en?.meta?.title),
-  `实际: ${JSON.stringify(resolveText(title, 'de'))}`,
+  '没有首尾空白，也没有空字符串',
+  [...enLeaves, ...zhLeaves].every(([, value]) => value === value.trim() && value !== ''),
+  [...enLeaves, ...zhLeaves].filter(([, value]) => value !== value.trim() || value === '').map(([key]) => key).join(', ') || '全部干净',
 )
 
 // ---------------------------------------------------------------------------
@@ -275,22 +322,30 @@ check(
   '若这条失败，说明 A.9 恒真',
 )
 
-// D.4：locale 只有 en 时，C.5 必须为 false（证明「必须有 zh」不是空话）
-const enOnly = localizedText('title', [['en', { title: textOf(en?.meta?.title) }]], manifest.name)
+// D.4：把 zh 的 title 清空后，C.5 的判据必须为 false（证明它不是恒真）
+const zhEmptied = dictionaries.map(([id, dictionary]) => [id, id === 'zh' ? { ...dictionary, title: undefined } : dictionary])
 check(
   'D.4',
-  '只有 en 时 title 不含 zh 键（A.7/C.5 不是恒真）',
-  typeof enOnly === 'object' && enOnly.zh === undefined,
-  `实际: ${JSON.stringify(enOnly)}`,
+  'zh 的 title 为空时 C.5 的判据确实为 false（不是恒真）',
+  everyLanguageHas(dictionaries, 'title') === true && everyLanguageHas(zhEmptied, 'title') === false,
+  `若这条失败，说明 C.5 恒真`,
 )
 
-// D.5：copy of meta.detail 缺失场景——证明 DetailFailure 判据方向正确
-const withDetail = { meta: { ...zh?.meta, detail: 'docs/does-not-exist.zh.md' } }
+// D.4b：给 zh 多塞一个键后，C.8 的判据必须为 false
+const zhExtra = flattenLeaves({ ...(zh ?? {}), extra: { onlyInZh: 'x' } })
+check(
+  'D.4b',
+  'zh 多出一个键时 C.8 的判据确实为 false（不是恒真）',
+  sameKeySet(enLeaves, zhLeaves) === true && sameKeySet(enLeaves, zhExtra) === false,
+  '若这条失败，说明 C.8 恒真',
+)
+
+// D.5：detail 指向不存在的文件时，A.13 的判据必须判否——证明它不是瞎断言
 check(
   'D.5',
-  'A.12 的判据能看见 detail（不是瞎断言）',
-  withDetail.meta.detail !== undefined && zh?.meta?.detail === undefined,
-  '若这条失败，说明 A.12 恒真',
+  'A.13 的判据能看见 detail（指向不存在的文件时判否）',
+  detailIsShippable(zh?.meta?.detail) && !detailIsShippable('docs/does-not-exist.zh.md'),
+  '若这条失败，说明 A.13 恒真或恒假',
 )
 
 // ---------------------------------------------------------------------------

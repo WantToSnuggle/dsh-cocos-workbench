@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="Cocos Workbench: a game preview, a build pipeline and a tool switch">
+  <!-- 手机壳里的游戏预览 -->
+  <rect x="40" y="50" width="150" height="200" rx="18" fill="none" stroke="#8a94a6" stroke-width="3"/>
+  <rect x="54" y="70" width="122" height="150" rx="6" fill="#1b2740"/>
+  <path d="M96 122 L146 145 L96 168 Z" fill="#3ddc84" fill-opacity="0.9"/>
+  <circle cx="115" cy="240" r="5" fill="none" stroke="#8a94a6" stroke-width="2.5"/>
+
+  <!-- 箭头：构建 → 预览 → 试玩 -->
+  <path d="M212 150 H248 M241 143 L249 150 L241 157" fill="none" stroke="#8a94a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 构建流水线 -->
+  <rect x="264" y="112" width="96" height="76" rx="12" fill="#2f6fed" fill-opacity="0.18" stroke="#2f6fed" stroke-width="3"/>
+  <rect x="284" y="132" width="56" height="8" rx="4" fill="#2f6fed"/>
+  <rect x="284" y="148" width="40" height="8" rx="4" fill="#2f6fed" fill-opacity="0.6"/>
+  <rect x="284" y="164" width="48" height="4" rx="2" fill="#8a94a6"/>
+
+  <path d="M374 150 H410 M403 143 L411 150 L403 157" fill="none" stroke="#8a94a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 工具开关与工具卡片 -->
+  <rect x="426" y="104" width="70" height="34" rx="17" fill="#3ddc84" fill-opacity="0.85"/>
+  <circle cx="478" cy="121" r="12" fill="#ffffff"/>
+  <rect x="426" y="160" width="80" height="28" rx="8" fill="none" stroke="#8a94a6" stroke-width="2.5"/>
+  <rect x="520" y="160" width="80" height="28" rx="8" fill="none" stroke="#8a94a6" stroke-width="2.5"/>
+  <rect x="436" y="171" width="44" height="6" rx="3" fill="#8a94a6"/>
+  <rect x="530" y="171" width="44" height="6" rx="3" fill="#8a94a6"/>
+</svg>

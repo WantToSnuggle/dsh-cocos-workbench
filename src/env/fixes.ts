@@ -90,7 +90,11 @@ export function unquote(value: string): string {
   const trimmed = value.trim()
   if (trimmed.length >= 2 && (trimmed[0] === "'" || trimmed[0] === '"')) {
     const last = trimmed[trimmed.length - 1]
-    if (last === trimmed[0]) return trimmed.slice(1, -1)
+    if (last === trimmed[0]) {
+      // 单引号标量里只有一条转义规则：两个单引号表示一个单引号。双引号标量里的转义序列
+      // 原样保留——路径里不会出现它们，盲目反转义只会改写用户的值。
+      return trimmed[0] === "'" ? trimmed.slice(1, -1).replaceAll("''", "'") : trimmed.slice(1, -1)
+    }
   }
   return trimmed
 }

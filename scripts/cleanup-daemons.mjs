@@ -8,12 +8,15 @@
  *
  * ## Scope
  *
- * Default scope is **this project only**: a daemon whose command line mentions
- * the project directory passed via `--project`, or — when no `--project` is given
- * — the current working directory. Killing *every* `start-mcp-server` on the
- * machine is what makes a shared box unusable: another member's DSH session, or a
- * parallel verification run, owns daemons that are not ours to reap. Pass
- * `--all` to deliberately reap the whole machine (the old behaviour).
+ * Default scope is **one project**: only daemons whose command line names that
+ * project (`-j <path>`) are reaped — matched as whole paths, never as substrings,
+ * so `HelloCocos` does not touch a daemon serving `HelloCocos2`, and an empty
+ * `--project=` matches nothing instead of the whole machine. The matching lives in
+ * `scripts/shared/daemons.mjs` and is shared with every script that counts or kills
+ * daemons. Killing *every* `start-mcp-server` on the machine is what makes a
+ * shared box unusable: another member's DSH session, or a parallel verification
+ * run, owns daemons that are not ours to reap. Pass `--all` to deliberately reap
+ * the whole machine.
  *
  * ## Windows quirks (measured, not folklore)
  *
@@ -27,96 +30,49 @@
  *
  * ## Usage
  *
- *     source scripts/env.sh && node24 scripts/cleanup-daemons.mjs
- *     source scripts/env.sh && node24 scripts/cleanup-daemons.mjs --project <dir>
- *     source scripts/env.sh && node24 scripts/cleanup-daemons.mjs --all
+ *     node scripts/cleanup-daemons.mjs
+ *     node scripts/cleanup-daemons.mjs --project <dir>
+ *     node scripts/cleanup-daemons.mjs --all
  *
- * The module also exports {@link cleanupDaemons} so `verify-daemon.mjs` can clear
+ * The module also exports `cleanupDaemons` so `verify-daemon.mjs` can clear
  * its own project's leftovers before it starts, without shelling out twice.
  *
  * @module dsh-cocos-workbench/scripts/cleanup-daemons
  */
 
-import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/**
- * List `start-mcp-server` node processes with their command lines.
- *
- * `ConvertTo-Json` is used instead of `-ExpandProperty ProcessId` because the
- * project scope needs the command line, and because a single-result JSON is an
- * object while a multi-result one is an array — both shapes are normalised here.
- *
- * @returns {{pid: number, ppid: number, command: string}[]} matching processes.
- */
-export function listDaemons() {
-  const script = "Get-CimInstance Win32_Process -Filter \"name='node.exe'\" "
-    + '| Where-Object { $_.CommandLine -like \'*start-mcp-server*\' } '
-    + '| Select-Object ProcessId,ParentProcessId,CommandLine '
-    + '| ConvertTo-Json -Compress'
-  let out
-  try {
-    out = execFileSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8' })
-  } catch {
-    return []
-  }
-  const trimmed = out.trim()
-  if (trimmed === '') return []
-  let parsed
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return []
-  }
-  const rows = Array.isArray(parsed) ? parsed : [parsed]
-  return rows
-    .filter((row) => typeof row?.CommandLine === 'string' && /\bstart-mcp-server\b/.test(row.CommandLine))
-    .map((row) => ({ pid: row.ProcessId, ppid: row.ParentProcessId, command: row.CommandLine }))
-}
+import { daemonsForProject, listDaemons } from './shared/daemons.mjs'
+import { killTree } from './shared/browser.mjs'
 
-/** Normalise a path for substring comparison: no quotes, forward slashes, lowercase. */
-function normPath(text) {
-  return String(text).replace(/"/g, '').replace(/\//g, '\\').toLowerCase()
-}
+export { daemonsForProject, listDaemons } from './shared/daemons.mjs'
 
 /**
- * Keep only daemons whose command line mentions `projectPath`.
+ * Reap daemons, scoped to one project unless `all` is set.
  *
- * @param {string} projectPath — absolute project directory.
- * @param {{pid: number, ppid: number, command: string}[]} [rows] — candidate rows.
- */
-export function daemonsForProject(projectPath, rows = listDaemons()) {
-  const needle = normPath(projectPath)
-  return rows.filter((row) => normPath(row.command).includes(needle))
-}
-
-/** Kill one process tree; returns true when taskkill reported success. */
-function killTree(pid) {
-  try {
-    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Reap daemons, scoped to a project unless `all` is set.
+ * 列不到进程时抛错（而不是当作"没有"）：调用方要么确认干净，要么知道这次没查成。
  *
- * @param {{projectPath?: string, all?: boolean}} [options] — scope.
+ * @param {{projectPath?: string, all?: boolean, rows?: object[]}} [options] - scope.
+ *   `rows` 让自检注入一份进程列表，不必真的去列进程、更不会真的去杀。
  * @returns {{killed: number[], failed: number[], remaining: number}}
+ * @throws {Error} when the process listing cannot be read.
  */
 export function cleanupDaemons(options = {}) {
-  const rows = options.all === true ? listDaemons() : daemonsForProject(options.projectPath ?? process.cwd())
+  // 空项目路径什么都不是：不清空就等于"匹配一切"，那是 --all 才做的事。
+  const projectPath = options.projectPath ?? (options.all === true ? undefined : process.cwd())
+  const scoped = (rows) => (options.all === true ? rows : daemonsForProject(projectPath ?? '', rows))
+  const rows = options.rows ?? listDaemons()
+  const targets = scoped(rows)
   const killed = []
   const failed = []
-  for (const row of rows) {
+  for (const row of targets) {
     if (killTree(row.pid)) killed.push(row.pid)
     else failed.push(row.pid)
   }
   // Re-list with the same scope so "remaining" means "still ours", not "still anyone's".
-  const after = options.all === true ? listDaemons() : daemonsForProject(options.projectPath ?? process.cwd())
+  // 注入了列表的自检不重新列进程：它测的是匹配，不是进程的现状。
+  const after = options.rows !== undefined ? targets.filter((row) => !killed.includes(row.pid)) : scoped(listDaemons())
   return { killed, failed, remaining: after.length }
 }
 
@@ -137,13 +93,24 @@ function parseArgs(argv) {
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const { projectPath, all } = parseArgs(process.argv.slice(2))
   const scope = all === true ? 'the whole machine' : (projectPath ?? process.cwd())
-  const result = cleanupDaemons({ ...(projectPath === undefined ? {} : { projectPath }), all })
-  if (result.killed.length === 0 && result.failed.length === 0) {
-    console.log(`no leftover MCP daemon for ${scope}`)
+  if (all !== true && projectPath !== undefined && projectPath.trim() === '') {
+    // `--project=`（空值）以前会匹配全机；现在它只是一个用法错误。
+    console.error('--project needs a non-empty directory; omit it to use the current directory, or pass --all to reap the whole machine.')
+    process.exitCode = 2
   } else {
-    for (const pid of result.killed) console.log(`killed ${pid}`)
-    for (const pid of result.failed) console.log(`could not kill ${pid}`)
+    try {
+      const result = cleanupDaemons({ ...(projectPath === undefined ? {} : { projectPath }), all })
+      if (result.killed.length === 0 && result.failed.length === 0) {
+        console.log(`no leftover MCP daemon for ${scope}`)
+      } else {
+        for (const pid of result.killed) console.log(`killed ${pid}`)
+        for (const pid of result.failed) console.log(`could not kill ${pid}`)
+      }
+      console.log(`remaining MCP daemons for ${scope}: ${result.remaining}`)
+      process.exitCode = result.remaining === 0 ? 0 : 1
+    } catch (error) {
+      console.error(`could not list MCP daemons: ${error instanceof Error ? error.message : String(error)}`)
+      process.exitCode = 2
+    }
   }
-  console.log(`remaining MCP daemons for ${scope}: ${result.remaining}`)
-  process.exitCode = result.remaining === 0 ? 0 : 1
 }

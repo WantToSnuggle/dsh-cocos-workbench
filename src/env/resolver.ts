@@ -147,7 +147,9 @@ export async function resolveEnvironment(
     ...(requested.signal === undefined ? {} : { signal: requested.signal }),
   }
   const key = cacheKey(options)
-  if (requested.refresh !== true && cache !== undefined && cache.key === key) {
+  // 「将要生效的值」的预探测既不是当前答案，也不能被当成当前答案写进缓存。
+  const pending = options.pendingOverride !== undefined
+  if (!pending && requested.refresh !== true && cache !== undefined && cache.key === key) {
     return { ...cache.snapshot, cache: 'cached' }
   }
 
@@ -194,6 +196,7 @@ export async function resolveEnvironment(
     resolveCli(options.cliPath, pluginRoot, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(installRoot === undefined ? {} : { installRoot }),
+      ...(options.pendingOverride === undefined ? {} : { pendingOverride: options.pendingOverride.cliPath }),
     })
   const probeEngine = (
     cliRoot: string | null,
@@ -207,6 +210,7 @@ export async function resolveEnvironment(
       ...(options.projectPath === undefined ? {} : { projectPath: options.projectPath }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(installRoot === undefined ? {} : { installRoot }),
+      ...(options.pendingOverride === undefined ? {} : { pendingOverride: options.pendingOverride.enginePath }),
     })
 
   let cliOutcome = probeCli(undefined)
@@ -380,7 +384,7 @@ export async function resolveEnvironment(
     fixes: suggestFixes(partial),
   }
 
-  cache = { key, snapshot }
+  if (!pending) cache = { key, snapshot }
   return snapshot
 }
 

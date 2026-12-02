@@ -19,12 +19,21 @@
  * half (a restriction on the agent scope) and must never cost a 20-30 s cold
  * start. Killing the engine is a separate, deliberate button.
  *
+ * 两处隔离，都是为了让这个脚本可以放心地在开发机上跑：
+ *
+ * - profile 指到一次性目录。`POST /tools` 会把工作区开关落盘到 `<profile>/cocos-switch.json`，
+ *   不隔离的话，在 DSH 的 shell 里跑（环境里带着 `DSH_PROFILE_DIR`）就会把真实工作区的
+ *   Cocos 工具写成"关"，而且不还原。
+ * - 进程按命令行里的项目路径精确匹配（`scripts/shared/daemons.mjs`），不按目录叶名。
+ *
+ * 夹具项目不存在时一条检查都跑不了，脚本以退出码 3 结束，而不是零检查绿过。
+ *
  * Run with: npm run verify:reclaim
  */
 
-import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 
@@ -32,6 +41,7 @@ import * as plugin from '../lib/index.js'
 import { getMcpService, hasMcpService } from '../lib/mcp.js'
 import { reclaimEngines } from '../lib/reclaim.js'
 import { ROUTE_PREFIX } from '../lib/workbench/routes.js'
+import { daemonsForProject } from './shared/daemons.mjs'
 import { bootHost, post } from './fake-webserver.mjs'
 
 const checks = []
@@ -45,33 +55,14 @@ function check(label, ok, detail) {
 }
 
 /**
- * Every live `cocos start-mcp-server` pid for this project, from a Windows snapshot.
+ * 本项目（按命令行里的项目路径精确匹配）的每一个 `cocos start-mcp-server` 的 pid。
  *
- * Matched on the project's **directory name**, not its full path: PowerShell's
- * `-like` does not treat `\` as an escape character, so a path filter built from
- * `replace(/\//g, '\\')` silently matches nothing (observed: the daemon was
- * `state: "ready"` while this returned zero pids). The directory name is
- * distinctive enough, and scoping to it still keeps another session's daemon from
- * making this test red — the lesson from `verify-daemon.mjs`.
+ * 以前按目录叶名用 `-like` 匹配：任何叶名同为 `HelloCocos` 的项目都算，别的目录里同名的 daemon
+ * 会让这里的计数凭空多一个；PowerShell 偶发失败时又被当成零个。现在走
+ * `scripts/shared/daemons.mjs`，和清理脚本同一套匹配，列不到进程就抛错而不是当作零个。
  */
 function daemonPids() {
-  const leaf = PROJECT.replace(/\\/g, '/').split('/').filter((part) => part.length > 0).pop()
-  const script = [
-    "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\"",
-    '| Where-Object { $_.CommandLine -like "*start-mcp-server*" }',
-    `| Where-Object { $_.CommandLine -like "*${leaf}*" }`,
-    '| ForEach-Object { $_.ProcessId }',
-  ].join(' ')
-  try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 30_000,
-      windowsHide: true,
-    })
-    return out.split(/\s+/).map((line) => Number.parseInt(line, 10)).filter((n) => Number.isInteger(n) && n > 0)
-  } catch {
-    return []
-  }
+  return daemonsForProject(PROJECT).map((row) => row.pid)
 }
 
 function mintAgent(ctx, standingKey, header) {
@@ -85,8 +76,21 @@ function mintAgent(ctx, standingKey, header) {
 async function main() {
   if (!existsSync(`${PROJECT}/package.json`)) {
     console.log(`SKIP  ${PROJECT} does not exist; set RECLAIM_PROJECT to a Cocos project`)
+    console.log('\n0 checks executed — nothing was verified (exit code 3)')
+    process.exitCode = 3
     return
   }
+
+  // profile 指到一次性目录，`POST /tools` 的落盘就不会碰到真实 profile。
+  const profileDir = mkdtempSync(join(tmpdir(), 'verify-reclaim-'))
+  const savedProfile = {
+    DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR,
+    DSH_HOME: process.env.DSH_HOME,
+    DSH_PROFILE: process.env.DSH_PROFILE,
+  }
+  process.env.DSH_PROFILE_DIR = profileDir
+  delete process.env.DSH_HOME
+  delete process.env.DSH_PROFILE
 
   check('nothing runs before the plugin is loaded', daemonPids().length === 0, `${daemonPids().length} process(es)`)
 
@@ -161,6 +165,8 @@ async function main() {
     await standing.dispose()
     await h.fiber.dispose()
     await h.webServerFiber.dispose()
+    restoreProfile(savedProfile)
+    rmSync(profileDir, { recursive: true, force: true })
   }
 
   check('unloading the plugin leaves no engine behind', daemonPids().length === 0, `${daemonPids().length} process(es)`)
@@ -171,6 +177,14 @@ async function main() {
     console.error(`\n${failed.length} FAILED:`)
     for (const entry of failed) console.error(`  - ${entry.label}${entry.detail === undefined ? '' : ` — ${entry.detail}`}`)
     process.exitCode = 1
+  }
+}
+
+/** 把三个 profile 变量恢复成脚本启动时的样子。 */
+function restoreProfile(saved) {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
   }
 }
 

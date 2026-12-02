@@ -19,7 +19,7 @@
  * @module dsh-cocos-workbench/tools/project
  */
 
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute } from 'node:path'
 
 import { environmentDefaults } from '../env/resolver.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
@@ -37,11 +37,14 @@ export function resolveProjectPath(requested: string | undefined): string | unde
   }
 
   const candidate = requested ?? session ?? environmentDefaults().projectPath
-  if (candidate === undefined || candidate.trim() === '') return undefined
-  return isAbsolute(candidate) ? candidate : resolve(candidate)
+  // 相对路径一律当作"没有项目"：它会被按进程工作目录解析，而 DSH 的工作目录取决于怎么启动，
+  // 解析出来的多半不是调用方想要的那个项目。
+  if (candidate === undefined || candidate.trim() === '' || !isAbsolute(candidate)) return undefined
+  return candidate
 }
 
 /** The message to return when {@link resolveProjectPath} found nothing. */
 export const NO_PROJECT_REASON =
-  'No Cocos project is selected. Pass `project` with an absolute path, run `cocos_create` '
-  + 'first (it makes the project the session default), or set `projectPath` in the dsh-cocos-workbench plugin config.'
+  'No Cocos project is selected, or `project` was not an absolute path. Pass `project` with an absolute '
+  + 'path, run `cocos_create` first (it makes the project the session default), or set `projectPath` in the '
+  + 'dsh-cocos-workbench plugin config.'

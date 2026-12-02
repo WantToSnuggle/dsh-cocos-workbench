@@ -137,6 +137,13 @@ export interface CliProbeOptions {
    * root of one to decide which drive to name.
    */
   installRoot?: string
+  /**
+   * 本地覆盖文件将要持有的 `cliPath`，代替读那份文件。
+   *
+   * `undefined` 照常读文件；`null`（或空串）表示覆盖文件不点名 CLI，落到后面的候选。
+   * `cocos_configure_env` 写之前用它预探测，否则磁盘上的旧值排在最前面，探到的永远是旧答案。
+   */
+  pendingOverride?: string | null
 }
 
 /** Result of the CLI probe. */
@@ -267,6 +274,16 @@ function toResolution(hit: CliLocation, attempts: Attempt[]): CliResolution {
  * becomes one candidate, a discarded or superseded one becomes a warning — and
  * nothing here can throw: an unreadable file must not stop the probe chain.
  */
+/** 覆盖文件里的一个值，变成候选。 */
+function overrideCandidate(value: string): DirectCandidate {
+  return {
+    label: 'local-override:cliPath',
+    root: normalizeCliRoot(value),
+    source: 'local-override',
+    phase: 'local-override',
+  }
+}
+
 function localOverrideCandidate(warnings: string[]): DirectCandidate | null {
   let row
   try {
@@ -279,12 +296,7 @@ function localOverrideCandidate(warnings: string[]): DirectCandidate | null {
   if (read.status !== 'usable' || read.values === undefined) return null
   const value = read.values.cliPath
   if (value === null || value.length === 0) return null
-  return {
-    label: 'local-override:cliPath',
-    root: normalizeCliRoot(value),
-    source: 'local-override',
-    phase: 'local-override',
-  }
+  return overrideCandidate(value)
 }
 
 /** The result object for one accepted location. */
@@ -325,7 +337,11 @@ export function resolveCli(
   // 「行被手改过」时这份文件自动作废。放在它们后面时，行里已有 cliPath 的安装（上次
   // 配置后重载过 DSH）再调 cocos_configure_env 换路径就不生效：文件都写对了，重探
   // 命中的仍是旧路径，工具却报「已配置」。
-  const localCandidate = localOverrideCandidate(warnings)
+  const localCandidate = options.pendingOverride === undefined
+    ? localOverrideCandidate(warnings)
+    : options.pendingOverride === null || options.pendingOverride.length === 0
+      ? null
+      : overrideCandidate(options.pendingOverride)
   if (localCandidate !== null) {
     const localHit = probeDirect([localCandidate], attempts)
     if (localHit !== null) return outcomeFor(localHit, { attempts, warnings })

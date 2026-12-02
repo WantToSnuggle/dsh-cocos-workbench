@@ -23,7 +23,7 @@ import type { IncomingMessage } from 'node:http'
 
 import { getBuildManager, requireBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
-import { PreviewRejectedError, requirePreviewManager } from '../preview/manager.js'
+import { getPreviewManager, PreviewRejectedError, requirePreviewManager } from '../preview/manager.js'
 import { resolveProjectPath } from '../tools/project.js'
 import {
   defineRoute,
@@ -34,10 +34,10 @@ import {
   toPreviewView,
   type WebServerContext,
 } from './routes.js'
+// The three codes come from the leaf module rather than `./run.js`: `RUN_CODES` below reads
+// them while this module evaluates, and `run.ts` imports `routes.ts`, which imports this file.
+import { RUN_BUILD_TIMEOUT, RUN_NO_PROJECT, RunRejectedError } from './run-codes.js'
 import {
-  RUN_BUILD_TIMEOUT,
-  RUN_NO_PROJECT,
-  RunRejectedError,
   assertLogInsideProject,
   clampTail,
   readLogTail,
@@ -429,6 +429,30 @@ function registerBuildCancel(ctx: WebServerContext): () => void {
 // ---------------------------------------------------------------------------
 
 /**
+ * `POST /playtest/stop` — the user's way out of an agent playtest session.
+ *
+ * 试玩期间面板的操作都被锁住，这一条路由是唯一的出口：结束会话，壳随之解锁真人输入。
+ */
+function registerPlaytestStop(ctx: WebServerContext): () => void {
+  return defineRoute<{ readonly stopped: boolean }>(ctx, {
+    method: 'POST',
+    path: '/playtest/stop',
+    run: async (req) => {
+      const body = await bodyObject(req)
+      const projectPath = resolveProjectPath(stringField(body, 'project'))
+      try {
+        const platform = resolveRunPlatform(stringField(body, 'platform'))
+        const server = projectPath === undefined ? undefined : getPreviewManager()?.serverFor(projectPath, platform)
+        // 没有会话时也照实回答：按钮点早了不算错。
+        return { ok: true as const, data: { stopped: server?.endAgentSession('user') ?? false } }
+      } catch (error) {
+        return toFailure(error)
+      }
+    },
+  })
+}
+
+/**
  * Register the run/build/preview routes.
  *
  * @param ctx — the scoped context carrying `webServer`.
@@ -443,6 +467,7 @@ export function registerRunRoutes(ctx: WebServerContext): () => void {
     registerBuildCancel(ctx),
     registerPreviewStart(ctx),
     registerPreviewStop(ctx),
+    registerPlaytestStop(ctx),
   ]
   return () => {
     for (const dispose of disposers) {

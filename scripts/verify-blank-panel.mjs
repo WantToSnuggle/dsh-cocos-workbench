@@ -492,6 +492,8 @@ function makeFetch(statePayload, options = {}) {
   let toolsOverride = null
   /** 最近一次 `POST /project` 之后的整份状态；没选过项目时就是最初的载荷。 */
   let current = statePayload
+  /** 还要抛掉几次 `/build/status`。 */
+  let statusFailuresLeft = options.statusFailures ?? 0
   const answered = (data) => ({
     status: 200,
     ok: true,
@@ -528,6 +530,11 @@ function makeFetch(statePayload, options = {}) {
     // 运行与构建：默认什么都答不出来（`{}`），用例按需给一个确定的答复。
     if (target.startsWith(ROUTE_PREFIX + '/run')) return answered(options.runAnswer === undefined ? {} : options.runAnswer)
     if (target.startsWith(ROUTE_PREFIX + '/build/status')) {
+      // 前 N 次像网络错误一样直接抛掉，用来证明「请求失败 ≠ 构建失败」。
+      if (statusFailuresLeft > 0) {
+        statusFailuresLeft -= 1
+        throw new Error('fetch failed: status blip')
+      }
       return answered(options.statusAnswer === undefined ? {} : options.statusAnswer)
     }
     if (target.startsWith(ROUTE_PREFIX + '/build/cancel')) {
@@ -623,7 +630,8 @@ function bootPlugin(source, statePayload, options = {}) {
       },
     },
     uiWorkspace: { async chooseDirectory() { return null } },
-    get() { return null },
+    // 宿主的可选服务：真实宿主没提供 timer 时 `ctx.get('timer')` 就是 undefined。
+    get(name) { return name === 'timer' && options.hostTimer !== undefined ? options.hostTimer : null },
   }
   exports.apply(context)
   if (captured.tabBody === null) throw new Error('the plugin registered no tab body')
@@ -795,10 +803,10 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   check('A.4 the environment card names the missing environment',
     text.includes('未检测到 Cocos 环境'), text.slice(0, 160))
   check('A.5 the environment card shows the install root', text.includes(INSTALL_ROOT))
-  check('A.6 the switch being off means no project chrome: no top bar, no tabs, no picker, no run button',
-    !hasClass(tree, 'cw-topbar') && !hasClass(tree, 'cw-tabs') && !hasClass(tree, 'cw-pick')
+  check('A.6 the switch being off means no project chrome: no project dropdown, no tabs, no picker, no run button, no phone shell',
+    !hasClass(tree, 'cw-proj') && !hasClass(tree, 'cw-tabs') && !hasClass(tree, 'cw-pick') && !hasClass(tree, 'cw-idle')
       && buttonLabelled(tree, '运行').length === 0,
-    `cw-topbar=${hasClass(tree, 'cw-topbar')} cw-tabs=${hasClass(tree, 'cw-tabs')} cw-pick=${hasClass(tree, 'cw-pick')}`)
+    `cw-proj=${hasClass(tree, 'cw-proj')} cw-tabs=${hasClass(tree, 'cw-tabs')} cw-pick=${hasClass(tree, 'cw-pick')}`)
   check('A.7 the install button says it will turn the switch on',
     installButtonText(tree) === '开启并让 agent 安装环境', 'label=' + String(installButtonText(tree)))
   check('A.8 no `selector is not a function` anywhere in the render',
@@ -877,15 +885,13 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   check('B.5 no 未检测到 wording on the healthy path', !text.includes('未检测到'))
   check('B.6 the resolved versions are shown, and the environment card is not repeated',
     text.includes('3.8.6') && text.includes('1.0.2') && !hasClass(result.tree, 'cw-envbody'))
-  check('B.7 InstallPrompt never mounted, so its hooks were never called',
-    result.inputState.draft === '')
 
   // 关闭态 + 环境完整：只有一张环境卡，没有安装按钮——没有东西可装。
   const off = await renderTab(srcSource, withTools(healthyEnvironmentState(), toolsView()))
   const offText = textOf(off.tree)
   check('B.8 switch off + healthy: the environment card is the whole body, with no install button',
     off.failure === null && hasClass(off.tree, 'cw-envbody') && installButtons(off.tree).length === 0
-      && offText.includes('3.8.6') && !hasClass(off.tree, 'cw-topbar') && !offText.includes('未选择项目'),
+      && offText.includes('3.8.6') && !hasClass(off.tree, 'cw-proj') && !offText.includes('未选择项目'),
     offText.slice(0, 160))
 }
 
@@ -1089,7 +1095,7 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   check('I.1 a /state without `tools` draws no switch and renders the environment card only',
     legacy.failure === null && switchBars(legacy.tree).length === 0
       && textOf(legacy.tree).includes('未检测到 Cocos 环境')
-      && !hasClass(legacy.tree, 'cw-topbar') && !hasClass(legacy.tree, 'cw-pick'),
+      && !hasClass(legacy.tree, 'cw-proj') && !hasClass(legacy.tree, 'cw-pick'),
     `bars=${switchBars(legacy.tree).length}`)
   const legacyStateCalls = stateCalls(legacy)
   check('I.2 /state is requested with the session id, which is how the Host resolves the workspace',
@@ -1200,25 +1206,61 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     alertText.slice(0, 200))
 
   // 交互：关掉开关时预览在跑 → 预览被收掉。关闭态不画它，留着就是一个看不见的孤儿进程。
+  // 「游戏」页默认停在第一位：没运行时那一行是运行 → 构建 → 平台 → 方向，正文只有待机手机壳。
   const running = await renderTab(srcSource, projectState(), { runAnswer: READY })
+  const idleRows = matching(running.tree, (node) => propIs(node, 'className', 'cw-actions'))
+  check('I.17e 游戏页 idle: the row reads 运行 → 构建 → 平台 → 方向 from the left, and the body is only the idle phone shell',
+    hasClass(running.tree, 'cw-idle') && !hasClass(running.tree, 'cw-frame') && idleRows.length === 1
+      && textOf(idleRows[0]).startsWith('▶ 运行构建平台') && textOf(idleRows[0]).includes('方向')
+      && buttonLabelled(running.tree, '停止').length === 0 && buttonLabelled(running.tree, '重新运行').length === 0,
+    `rows=${idleRows.length} shell=${hasClass(running.tree, 'cw-idle')} `
+    + `text=${idleRows.length > 0 ? textOf(idleRows[0]).slice(0, 60) : ''}`)
   const previewing = await clickAndSettle(buttonLabelled(running.tree, '▶ 运行')[0], running)
-  check('I.17a 运行 with a fresh build opens the preview in place',
-    hasClass(previewing, 'cw-frame') && buttonLabelled(previewing, '停止').length === 1
-      && buttonLabelled(previewing, '‹ 返回').length === 1,
-    `frame=${hasClass(previewing, 'cw-frame')}`)
-  const back = await clickAndSettle(buttonLabelled(previewing, '‹ 返回')[0], running)
-  check('I.17c ‹ 返回 shows the tabs again and offers 回到预览 (the new-tab 打开预览 ↗ stays)',
-    hasClass(back, 'cw-tabs') && buttonLabelled(back, '回到预览').length === 1
-      && buttonLabelled(back, '‹ 返回').length === 0 && textOf(back).includes('打开预览 ↗'),
-    textOf(back).slice(0, 120))
+  // 「运行」就是实时预览：iframe 固定指向手机壳，没有模式开关，也没有另开标签页的入口。
+  // `hasClass` 判断的是整棵子树，会连祖先一起算上，所以这里按节点自己的 class 找。
+  const frames = matching(previewing, (node) => node.tag === 'iframe'
+    && typeof node.props.className === 'string' && node.props.className.split(/\s+/).includes('cw-frame'))
+  const frameSrc = frames.length > 0 ? frames[0].props.src : null
+  check('I.17a 运行 with a fresh build opens the live phone shell in place, under the tab row',
+    hasClass(previewing, 'cw-frame') && frames.length === 1 && frameSrc === READY.url + '__device/'
+      && !hasClass(previewing, 'cw-idle') && hasClass(previewing, 'cw-tabs'),
+    `frame=${hasClass(previewing, 'cw-frame')} src=${frameSrc}`)
+  const readyRows = matching(previewing, (node) => propIs(node, 'className', 'cw-actions'))
+  check('I.17c running: the row is 运行中 / 重新运行 / 停止 — no 返回, no 实时, no 打开预览 (the tab row stays)',
+    readyRows.length === 1 && textOf(readyRows[0]).includes('运行中')
+      && buttonLabelled(readyRows[0], '重新运行').length === 1 && buttonLabelled(readyRows[0], '停止').length === 1
+      && buttonLabelled(previewing, '‹ 返回').length === 0 && buttonLabelled(previewing, '回到预览').length === 0
+      && buttonLabelled(previewing, '实时').length === 0 && buttonLabelled(previewing, '打开预览').length === 0,
+    readyRows.length > 0 ? textOf(readyRows[0]).slice(0, 100) : 'no .cw-actions')
   const turnedOff = await clickAndSettle(switches(previewing)[0], running)
   check('I.17b turning the switch off while the preview runs stops the preview and hides it',
     JSON.stringify(postsTo(running, '/preview/stop')) === JSON.stringify([{ method: 'POST', body: {} }])
       && switchBars(turnedOff)[0].props['data-cw-tools'] === 'off'
-      && !hasClass(turnedOff, 'cw-frame') && !hasClass(turnedOff, 'cw-topbar'),
+      && !hasClass(turnedOff, 'cw-frame') && !hasClass(turnedOff, 'cw-proj')
+      && !hasClass(turnedOff, 'cw-idle') && !hasClass(turnedOff, 'cw-tabs'),
     `${JSON.stringify(postsTo(running, '/preview/stop'))} frame=${hasClass(turnedOff, 'cw-frame')} `
     + `tools=${String(switchBars(turnedOff)[0] && switchBars(turnedOff)[0].props['data-cw-tools'])} `
-    + `topbar=${hasClass(turnedOff, 'cw-topbar')} text=${textOf(turnedOff).slice(0, 120)}`)
+    + `proj=${hasClass(turnedOff, 'cw-proj')} text=${textOf(turnedOff).slice(0, 120)}`)
+
+  // 方向：选竖屏 → 待机壳转成竖屏；再点运行，手机壳地址带上方向参数。
+  const facing = await renderTab(srcSource, projectState(), { runAnswer: READY })
+  const shellsOf = (tree) => matching(tree, (node) => propIs(node, 'className', 'cw-idle-phone'))
+  const direction = matching(facing.tree, (node) => node.tag === 'select' && propIs(node, 'aria-label', '手机壳方向'))[0]
+  const turned = direction === undefined ? null : await (async () => {
+    await direction.props.onChange({ target: { value: 'portrait' } })
+    return settle(facing.runtime)
+  })()
+  const facingRun = turned === null ? null : await clickAndSettle(buttonLabelled(turned, '▶ 运行')[0], facing)
+  const facingFrame = facingRun === null ? undefined : matching(facingRun, (node) => node.tag === 'iframe')[0]
+  const facingSrc = facingFrame === undefined ? null : facingFrame.props.src
+  check('I.17f 方向 = 竖屏 turns the idle shell portrait and the run loads the shell with ?orientation=portrait',
+    shellsOf(facing.tree).length === 1 && shellsOf(facing.tree)[0].props['data-orientation'] === 'landscape'
+      && turned !== null && shellsOf(turned).length === 1 && shellsOf(turned)[0].props['data-orientation'] === 'portrait'
+      && facingSrc === READY.url + '__device/?orientation=portrait',
+    `before=${String(shellsOf(facing.tree)[0] && shellsOf(facing.tree)[0].props['data-orientation'])} `
+    + `after=${turned === null ? 'n/a' : String(shellsOf(turned)[0] && shellsOf(turned)[0].props['data-orientation'])} src=${facingSrc}`)
+  // 收尾：停掉这一个预览，否则它的对账定时器会拖住进程。
+  if (facingRun !== null) await clickAndSettle(buttonLabelled(facingRun, '停止')[0], facing)
 
   // 交互：「重新运行」带 force，产物再新鲜也重新构建——不带的话它只是重启预览。
   const rerun = await renderTab(srcSource, projectState(), { runAnswer: READY })
@@ -1229,30 +1271,53 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     runPosts.length === 2 && Object.keys(runPosts[0].body).length === 0 && runPosts[1].body.force === true,
     JSON.stringify(runPosts))
   // 收尾：停掉预览。它活着时面板每 2 秒对一次账，不收掉这个进程就不会自己退出。
-  await clickAndSettle(buttonLabelled(again, '停止')[0], rerun)
+  // 停止后停在「游戏」页：预览没了，待机手机壳回来。
+  const againStopped = await clickAndSettle(buttonLabelled(again, '停止')[0], rerun)
+  check('I.17d 停止 returns the 游戏 page to the idle phone shell and stays on the tab',
+    hasClass(againStopped, 'cw-idle') && !hasClass(againStopped, 'cw-frame') && hasClass(againStopped, 'cw-tabs')
+      && buttonLabelled(againStopped, '▶ 运行').length === 1,
+    `shell=${hasClass(againStopped, 'cw-idle')} frame=${hasClass(againStopped, 'cw-frame')}`)
 }
 
-// --- J: a selected project, switch on — the action bar, the platform, the tabs.
+// --- J: a selected project, switch on — the merged top bar, the 游戏 row, the platform, the tabs.
 {
-  console.log('\nJ. a selected project: the action bar, the platform and the tabs')
+  console.log('\nJ. a selected project: the top bar, the 游戏 row, the platform and the tabs')
   const result = await renderTab(srcSource, projectState())
   const tree = result.tree
   const first = firstElementChild(tree, 'cw-root')
   check('J.1 the switch is still the first thing drawn, even with a project',
     first !== null && propIs(first, 'data-cw-tools', 'on'),
     first === null ? 'no .cw-root' : String(first.props.className))
-  const titleRow = matching(tree, (node) => propIs(node, 'className', 'cw-topbar'))[0]
-  check('J.2 the title row names the project and offers 切换',
-    titleRow !== undefined && textOf(titleRow).includes('MyGame')
-      && buttonLabelled(titleRow, '切换').length === 1,
-    titleRow === undefined ? 'no .cw-topbar' : textOf(titleRow))
+  // 顶栏：开关和项目在同一个 `.cw-tools` 行里；项目是一个下拉框，「切换」按钮没有了。
+  const topBar = matching(tree, (node) => typeof node.props['data-cw-tools'] === 'string')[0]
+  const projectSelect = matching(tree, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  const projectOptions = projectSelect === undefined ? [] : matching(projectSelect, (node) => node.tag === 'option')
+  check('J.2 the top bar is one row: the switch and 项目： with the project in a dropdown, and no 切换 button',
+    topBar !== undefined && hasClass(topBar, 'cw-proj') && projectSelect !== undefined
+      && projectSelect.props.value === 'E:/work/game-a/MyGame' && projectSelect.props.title === 'E:/work/game-a/MyGame'
+      && collectText(projectOptions[0] === undefined ? [] : projectOptions[0].children, []).join('') === 'MyGame'
+      && buttonLabelled(tree, '切换').length === 0 && buttonLabelled(tree, '收起').length === 0,
+    topBar === undefined ? 'no top bar' : textOf(topBar))
+  check('J.2b the dropdown ends with 选择文件夹… (the host folder picker)',
+    projectOptions.length === 2 && projectOptions[1].props.value === '__pick_folder__'
+      && collectText(projectOptions[1].children, []).join('') === '选择文件夹…',
+    projectOptions.map((node) => String(node.props.value)).join(','))
+  // agent 试玩期间的锁定遮罩只盖 `.cw-agent-chrome` 这一层：所有能点的操作都得在里面，
+  // 待机手机壳（没有可点的东西）在外面。
+  const chrome = matching(tree, (node) => propIs(node, 'className', 'cw-agent-chrome'))[0]
+  check('J.2c the project dropdown, the tab row and the 游戏 row sit inside the agent-lock chrome; the idle shell stays outside',
+    chrome !== undefined && hasClass(chrome, 'cw-proj') && hasClass(chrome, 'cw-tabs') && hasClass(chrome, 'cw-actions')
+      && !hasClass(chrome, 'cw-idle'),
+    chrome === undefined ? 'no .cw-agent-chrome' : textOf(chrome).slice(0, 80))
   const actions = matching(tree, (node) => propIs(node, 'className', 'cw-actions'))[0]
-  const selects = matching(tree, (node) => node.tag === 'select')
-  check('J.3 the action row carries the platform select, 构建 and ▶ 运行',
-    actions !== undefined && selects.length === 1 && selects[0].props.value === 'web-mobile'
+  const selects = actions === undefined ? [] : matching(actions, (node) => node.tag === 'select')
+  check('J.3 the 游戏 row reads 运行 → 构建 → 平台 → 方向 from the left',
+    actions !== undefined && textOf(actions).startsWith('▶ 运行构建平台') && selects.length === 2
+      && propIs(selects[0], 'aria-label', '构建平台') && selects[0].props.value === 'web-mobile'
+      && propIs(selects[1], 'aria-label', '手机壳方向') && selects[1].props.value === 'landscape'
       && buttonLabelled(actions, '构建').length === 1 && buttonLabelled(actions, '▶ 运行').length === 1,
     actions === undefined ? 'no .cw-actions' : textOf(actions))
-  const optionValues = selects.length === 1
+  const optionValues = selects.length === 2
     ? matching(selects[0], (node) => node.tag === 'option').map((node) => String(node.props.value))
     : []
   check('J.4 the select is built from the Host platform list',
@@ -1260,31 +1325,43 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   const tabLabels = matching(tree, (node) => propIs(node, 'className', 'cw-tabs'))
     .flatMap((row) => row.children)
     .map((node) => collectText(node.children, []).join(''))
-  check('J.5 the tabs are 参数 and 资源 — only now, because a project is selected',
-    tabLabels.join(',') === '参数,资源', tabLabels.join(','))
+  check('J.5 the tabs are 游戏, 资源 and 参数 in that order — only now, because a project is selected',
+    tabLabels.join(',') === '游戏,资源,参数', tabLabels.join(','))
+  const activeTab = matching(tree, (node) => typeof node.props.className === 'string'
+    && node.props.className.split(/\s+/).includes('cw-tab-on'))[0]
+  check('J.5b 游戏 is the tab in front: the body is the idle phone shell and nothing else',
+    hasClass(tree, 'cw-idle') && !hasClass(tree, 'cw-frame') && !textOf(tree).includes('设计分辨率')
+      && activeTab !== undefined && collectText(activeTab.children, []).join('') === '游戏',
+    `shell=${hasClass(tree, 'cw-idle')} active=${activeTab === undefined ? 'none' : collectText(activeTab.children, []).join('')}`)
   check('J.6 the environment card is gone (healthy) and the status bar is there',
     !hasClass(tree, 'cw-envbody') && hasClass(tree, 'cw-status'))
-  check('J.7 no picker while not switching',
-    !hasClass(tree, 'cw-pick-strip') && !hasClass(tree, 'cw-pick'))
-  const switched = await clickAndSettle(buttonLabelled(tree, '切换')[0], result)
-  check('J.8 切换 opens the picker strip under the title row and reads 收起',
-    hasClass(switched, 'cw-pick-strip') && buttonLabelled(switched, '收起').length === 1,
-    `strip=${hasClass(switched, 'cw-pick-strip')}`)
-  const closed = await clickAndSettle(buttonLabelled(switched, '收起')[0], result)
-  check('J.9 收起 closes the strip', !hasClass(closed, 'cw-pick-strip'))
+  check('J.7 a selected project leaves no picker behind: no strip, no candidate list — the dropdown is the way to switch',
+    !hasClass(tree, 'cw-pick-strip') && !hasClass(tree, 'cw-pick') && buttonLabelled(tree, '切换').length === 0)
+  // 下拉里选「选择文件夹…」：交给宿主的目录选择器（测试宿主没有，面板照实说明），项目不变。
+  await projectSelect.props.onChange({ target: { value: '__pick_folder__' } })
+  const afterPick = await settle(result.runtime)
+  const pickSelect = matching(afterPick, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  check('J.8 choosing 选择文件夹… hands off to the host folder picker and keeps the current project',
+    textOf(afterPick).includes('目录选择器') && postsTo(result, '/project').length === 0
+      && pickSelect !== undefined && pickSelect.props.value === 'E:/work/game-a/MyGame',
+    textOf(afterPick).slice(0, 160))
 
   // D3：平台是会话级设置，选了即生效；参数页里不再有它。
   const before = await settle(result.runtime)
-  const select = matching(before, (node) => node.tag === 'select')[0]
+  const select = matching(before, (node) => node.tag === 'select' && propIs(node, 'aria-label', '构建平台'))[0]
   await select.props.onChange({ target: { value: 'android' } })
   await settle(result.runtime)
   check('J.10 changing the platform saves it at once: POST /settings { platform }',
     JSON.stringify(postsTo(result, '/settings')) === JSON.stringify([{ method: 'POST', body: { platform: 'android' } }]),
     JSON.stringify(postsTo(result, '/settings')))
-  check('J.11 the 参数 tab has no platform select of its own (the one select is the action row)',
-    matching(before, (node) => node.tag === 'select').length === 1
-      && textOf(before).includes('设计分辨率'),
-    `selects=${matching(before, (node) => node.tag === 'select').length}`)
+  // 游戏页那一行跟着游戏页走：切到「参数」，平台和方向两个下拉框都不在了。
+  const onParams = await clickAndSettle(buttonLabelled(before, '参数')[0], result)
+  check('J.11 the 参数 page has no platform or orientation select of its own (both live on the 游戏 page)',
+    !hasClass(onParams, 'cw-idle') && textOf(onParams).includes('设计分辨率')
+      && matching(onParams, (node) => node.tag === 'select'
+        && (propIs(node, 'aria-label', '构建平台') || propIs(node, 'aria-label', '手机壳方向'))).length === 0
+      && buttonLabelled(onParams, '▶ 运行').length === 0 && hasClass(onParams, 'cw-tabs'),
+    `selects=${matching(onParams, (node) => node.tag === 'select').length}`)
 
   // 构建只构建：POST /build → 轮询 → 已构建，不起预览。
   const built = await renderTab(srcSource, projectState(), {
@@ -1313,6 +1390,13 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       && progressRow !== undefined && progressRow.children[0] !== undefined
       && propIs(progressRow.children[0], 'className', 'cw-dot cw-dot-building'),
     `rows=${matching(progress, (node) => propIs(node, 'className', 'cw-runline')).length}`)
+  // 构建是整个面板的事：人切到「参数」页去了，进度行照样要看得见。
+  const progressAway = await clickAndSettle(buttonLabelled(progress, '参数')[0], cancelling)
+  const progressBack = await clickAndSettle(buttonLabelled(progressAway, '游戏')[0], cancelling)
+  check('J.13d the build progress row stays on screen while the user is on another tab',
+    hasClass(progressAway, 'cw-runline') && buttonLabelled(progressAway, '取消').length === 1
+      && !hasClass(progressAway, 'cw-idle') && hasClass(progressBack, 'cw-runline'),
+    `away=${hasClass(progressAway, 'cw-runline')} back=${hasClass(progressBack, 'cw-runline')}`)
   const cancelledTree = await clickAndSettle(buttonLabelled(progress, '取消')[0], cancelling)
   check('J.13b 取消 posts /build/cancel with the task id and returns the bar to idle',
     JSON.stringify(postsTo(cancelling, '/build/cancel')) === JSON.stringify([
@@ -1320,10 +1404,79 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     ]) && buttonLabelled(cancelledTree, '▶ 运行').length === 1 && !textOf(cancelledTree).includes('构建中'),
     JSON.stringify(postsTo(cancelling, '/build/cancel')))
 
-  // 开关关着：即使已经选了项目，动作区和 tab 也不画。
+  // /build/status 的请求失败不等于构建失败：连续 3 次都拿不到答复才判失败，中间照样轮询。
+  // 轮询节奏是 2 秒一次，所以要等真实的定时器。
+  const statusCalls = (rendered) => rendered.fetchStub.calls
+    .filter((call) => call.startsWith(ROUTE_PREFIX + '/build/status')).length
+  const blipped = await renderTab(srcSource, projectState(), {
+    buildAnswer: { taskId: 'build-5', phase: 'running', platform: 'web-mobile' },
+    statusAnswer: { task: { taskId: 'build-5', phase: 'running' } },
+    statusFailures: 1,
+  })
+  const blippedTree = await clickAndSettle(buttonLabelled(blipped.tree, '构建')[0], blipped)
+  check('J.13e one failed /build/status request does not fail the build',
+    statusCalls(blipped) === 1 && textOf(blippedTree).includes('构建中') && buttonLabelled(blippedTree, '取消').length === 1,
+    `status calls=${statusCalls(blipped)}`)
+  await new Promise((wait) => setTimeout(wait, 3_200))
+  const polledTree = await settle(blipped.runtime)
+  check('J.13f the panel polls /build/status again after a failed request',
+    statusCalls(blipped) >= 2 && textOf(polledTree).includes('构建中') && buttonLabelled(polledTree, '取消').length === 1,
+    `status calls=${statusCalls(blipped)}`)
+  // 这一组的轮询还会一直跑，收尾时取消掉，免得打扰后面的用例。
+  await clickAndSettle(buttonLabelled(polledTree, '取消')[0], blipped)
+
+  const unreachable = await renderTab(srcSource, projectState(), {
+    buildAnswer: { taskId: 'build-6', phase: 'running', platform: 'web-mobile' },
+    statusFailures: Number.MAX_SAFE_INTEGER,
+  })
+  await clickAndSettle(buttonLabelled(unreachable.tree, '构建')[0], unreachable)
+  await new Promise((wait) => setTimeout(wait, 3_200))
+  const stillPending = await settle(unreachable.runtime)
+  check('J.13g two consecutive failed /build/status requests still leave the build pending',
+    statusCalls(unreachable) === 2 && textOf(stillPending).includes('构建中') && buttonLabelled(stillPending, '取消').length === 1,
+    `status calls=${statusCalls(unreachable)}`)
+  await new Promise((wait) => setTimeout(wait, 3_600))
+  const givenUp = await settle(unreachable.runtime)
+  check('J.13h three consecutive failed /build/status requests fail the build and stop polling',
+    statusCalls(unreachable) === 3 && !textOf(givenUp).includes('构建中') && buttonLabelled(givenUp, '取消').length === 0
+      && textOf(givenUp).includes('gave up after 3 consecutive /build/status failures'),
+    `status calls=${statusCalls(unreachable)} ${textOf(givenUp).slice(0, 160)}`)
+
+  // 定时器适配层：宿主有 timer 服务（`ctx.get('timer')`），面板的轮询就挂在它上面；没有时
+  // 回落到全局定时器。两种句柄不一样，这里分别数宿主服务和全局函数各被叫了几次。
+  const timerHost = { intervals: 0, timeouts: 0 }
+  const viaHost = await renderTab(srcSource, withTools(projectState(), toolsOn()), {
+    hostTimer: {
+      timeout(fn, ms) { timerHost.timeouts += 1; const handle = setTimeout(fn, ms); return () => clearTimeout(handle) },
+      interval(fn, ms) {
+        timerHost.intervals += 1
+        const handle = setInterval(fn, ms)
+        if (typeof handle.unref === 'function') handle.unref()
+        return () => clearInterval(handle)
+      },
+    },
+  })
+  check('J.13i with a host timer service the panel schedules its timers through it',
+    viaHost.failure === null && timerHost.intervals >= 1 && timerHost.timeouts === 0,
+    `host intervals=${timerHost.intervals} timeouts=${timerHost.timeouts}`)
+  const realSetInterval = globalThis.setInterval
+  let globalIntervals = 0
+  globalThis.setInterval = (...args) => { globalIntervals += 1; return realSetInterval(...args) }
+  let viaGlobal = null
+  try {
+    viaGlobal = await renderTab(srcSource, withTools(projectState(), toolsOn()))
+  } finally {
+    globalThis.setInterval = realSetInterval
+  }
+  check('J.13j without a host timer service the panel falls back to the global timers',
+    viaGlobal !== null && viaGlobal.failure === null && globalIntervals >= 1,
+    `global intervals=${globalIntervals}`)
+
+  // 开关关着：即使已经选了项目，项目下拉框、tab、游戏页和待机手机壳也都不画。
   const offProject = await renderTab(srcSource, withTools(projectState(), toolsView()))
-  check('J.14 the switch off hides the action bar and the tabs even with a project selected',
-    offProject.failure === null && !hasClass(offProject.tree, 'cw-topbar') && !hasClass(offProject.tree, 'cw-tabs')
+  check('J.14 the switch off hides the 游戏 row, the tabs and the project dropdown even with a project selected',
+    offProject.failure === null && !hasClass(offProject.tree, 'cw-proj') && !hasClass(offProject.tree, 'cw-tabs')
+      && !hasClass(offProject.tree, 'cw-actions') && !hasClass(offProject.tree, 'cw-idle')
       && !textOf(offProject.tree).includes('MyGame'),
     textOf(offProject.tree).slice(0, 160))
 
@@ -1352,7 +1505,8 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       && installButtonText(blockedInstall.tree) === '让 agent 安装环境',
     `label=${String(installButtonText(blockedInstall.tree))} title=${String(installButton && installButton.props.title)}`)
 
-  // 环境缺件但已经选了项目：环境卡排在动作区上面，构建 / 运行先禁用（点了也是失败）。
+  // 环境缺件但已经选了项目：环境卡排在「游戏」页那一行上面（运行按钮在那里），构建 / 运行
+  // 先禁用（点了也是失败）。
   const broken = projectState()
   broken.engine = { version: null, path: null }
   broken.cli = { version: null, path: null }
@@ -1360,7 +1514,7 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   const order = nodesOf(brokenRender.tree)
   const envAt = order.findIndex((node) => typeof node.props.className === 'string'
     && node.props.className.split(/\s+/).includes('cw-envbody'))
-  const barAt = order.findIndex((node) => propIs(node, 'className', 'cw-topbar'))
+  const barAt = order.findIndex((node) => propIs(node, 'className', 'cw-actions'))
   const runButton = buttonLabelled(brokenRender.tree, '▶ 运行')[0]
   const buildButton = buttonLabelled(brokenRender.tree, '构建')[0]
   check('J.17 environment missing with a project selected: the environment card sits above the action bar, and 构建 / ▶ 运行 are disabled',
@@ -1371,7 +1525,7 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       && String(buildButton.props.title).includes('安装环境'),
     `env@${envAt} bar@${barAt} run disabled=${String(runButton && runButton.props.disabled)}`)
 
-  // 换项目时预览在跑：旧项目的预览被收掉，面板回到空闲；否则标题换了、iframe 还是旧项目。
+  // 换项目时预览在跑：旧项目的预览被收掉，面板回到空闲；否则项目换了、iframe 还是旧项目。
   const other = Object.assign(projectState(), { project: 'E:/work/game-a/Other', projectName: 'Other' })
   const swapping = await renderTab(srcSource, projectState(), {
     runAnswer: READY,
@@ -1382,14 +1536,55 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     projectAnswer: other,
   })
   const withPreview = await clickAndSettle(buttonLabelled(swapping.tree, '▶ 运行')[0], swapping)
-  const withStrip = await clickAndSettle(buttonLabelled(withPreview, '切换')[0], swapping)
-  const row = matching(withStrip, (node) => propIs(node, 'data-project-path', 'E:/work/game-a/Other'))[0]
-  const swapped = row === undefined ? null : await clickAndSettle(row, swapping)
+  // 换项目走顶栏的下拉框：选另一个候选 → POST /project?sid=… { path }。
+  const dropdown = matching(withPreview, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  const swapped = dropdown === undefined ? null : await (async () => {
+    await dropdown.props.onChange({ target: { value: 'E:/work/game-a/Other' } })
+    return settle(swapping.runtime)
+  })()
+  const projectPosts = swapping.fetchStub.requests
+    .filter((entry) => entry.url.startsWith(ROUTE_PREFIX + '/project') && entry.init !== undefined && entry.init.method === 'POST')
+    .map((entry) => JSON.parse(entry.init.body))
   check('J.18 switching to another project while the preview runs stops the old preview',
-    swapped !== null && !hasClass(swapped, 'cw-frame') && textOf(swapped).includes('Other')
+    swapped !== null && !hasClass(swapped, 'cw-frame') && hasClass(swapped, 'cw-idle') && textOf(swapped).includes('Other')
+      && JSON.stringify(projectPosts) === JSON.stringify([{ path: 'E:/work/game-a/Other' }])
       && JSON.stringify(postsTo(swapping, '/preview/stop')) === JSON.stringify([{ method: 'POST', body: {} }]),
-    `frame=${swapped === null ? 'no row' : hasClass(swapped, 'cw-frame')} `
-    + `stop=${JSON.stringify(postsTo(swapping, '/preview/stop'))}`)
+    `frame=${swapped === null ? 'no dropdown' : hasClass(swapped, 'cw-frame')} `
+    + `project=${JSON.stringify(projectPosts)} stop=${JSON.stringify(postsTo(swapping, '/preview/stop'))}`)
+
+  // 没有会话时点运行：错误条画在「游戏」页上方（那一页的正文是手机壳，没地方放）。
+  const noSession = await renderTab(srcSource, projectState(), { sid: null })
+  const refused = await clickAndSettle(buttonLabelled(noSession.tree, '▶ 运行')[0], noSession)
+  const refusedAlerts = matching(refused, (node) => node.props.role === 'alert')
+  check('J.19 a refused run shows its error above the 游戏 page and leaves the idle shell in place',
+    hasClass(refused, 'cw-idle') && refusedAlerts.length === 1
+      && textOf(refusedAlerts[0]).includes('请先打开一个会话'),
+    `alerts=${refusedAlerts.length} shell=${hasClass(refused, 'cw-idle')}`)
+  // 已选项目后的项目错误也画在那上面；切到「参数」页后两条错误各出现一次，不重复。
+  const refusedSelect = matching(refused, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  await refusedSelect.props.onChange({ target: { value: '__pick_folder__' } })
+  const bothErrors = await settle(noSession.runtime)
+  const bothOnGame = matching(bothErrors, (node) => node.props.role === 'alert')
+  const bothOnParams = await clickAndSettle(buttonLabelled(bothErrors, '参数')[0], noSession)
+  const paramAlerts = matching(bothOnParams, (node) => node.props.role === 'alert')
+  check('J.19b each error shows once: both above the 游戏 page; on the 参数 page the run error moves into the body and the project error stays above',
+    bothOnGame.length === 2 && paramAlerts.length === 2
+      && textOf(bothOnGame).includes('请先打开一个会话') && textOf(bothOnGame).includes('目录选择器')
+      && textOf(paramAlerts).includes('请先打开一个会话') && textOf(paramAlerts).includes('目录选择器'),
+    `game=${bothOnGame.length} params=${paramAlerts.length}`)
+
+  // 构建失败：失败卡只画在「游戏」页；人在别的标签页时，标签上用红点指路。
+  const failing = await renderTab(srcSource, projectState())
+  const failedHere = await clickAndSettle(buttonLabelled(failing.tree, '▶ 运行')[0], failing)
+  const failedAway = await clickAndSettle(buttonLabelled(failedHere, '参数')[0], failing)
+  const gameTab = matching(failedAway, (node) => node.tag === 'button'
+    && collectText(node.children, []).join('').includes('游戏'))[0]
+  const failedBack = await clickAndSettle(gameTab, failing)
+  check('J.19c a failed run shows its card on the 游戏 page and a red dot on the 游戏 tab while the user is elsewhere',
+    hasClass(failedHere, 'cw-idle') && textOf(failedHere).includes('build.failed')
+      && !textOf(failedAway).includes('build.failed') && hasClass(gameTab, 'cw-dot-failed')
+      && gameTab.props.title === '构建失败，点开查看原因' && textOf(failedBack).includes('build.failed'),
+    `away=${textOf(failedAway).slice(0, 60)}`)
 }
 
 // ---------------------------------------------------------------------------

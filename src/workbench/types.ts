@@ -245,6 +245,12 @@ export interface WorkbenchState {
   /** Newest build task — the running one when a build is in flight. */
   readonly lastBuild: WorkbenchBuildView | null
   readonly preview: WorkbenchPreviewView | null
+  /**
+   * agent 试玩会话的摘要；没有预览服务器时为 null。
+   *
+   * 面板据此画角标与锁定遮罩，并在 `wantsShell` 为真时切到预览视图。
+   */
+  readonly playtest: import('../preview/server.js').AgentSessionView | null
   readonly buildOutput: WorkbenchBuildOutputView | null
   /**
    * 工具开关在本会话所属工作区的状态。
