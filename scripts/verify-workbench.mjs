@@ -77,7 +77,7 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import * as plugin from '../lib/index.js'
 import { getBuildManager } from '../lib/build/manager.js'
 import { getPreviewManager } from '../lib/preview/manager.js'
-import { hasMcpService } from '../lib/mcp.js'
+import { getMcpService, hasMcpService } from '../lib/mcp.js'
 import { ROUTE_PREFIX, getSessionState, setSessionState, statusTable } from '../lib/workbench/routes.js'
 import { WORKBENCH_PLATFORMS, WB_CODES } from '../lib/workbench/types.js'
 
@@ -347,6 +347,31 @@ try {
       && data.buildOutput.sizeBytes > 0,
     JSON.stringify(data.buildOutput)?.slice(0, 120))
 
+  // --- 项目文件夹被删掉之后 ----------------------------------------------------
+  //
+  // Host 记住的项目路径只是一段内存里的字符串。用户把项目文件夹删掉之后，只要 `/state`
+  // 还拿它当「当前项目」，面板就停在项目界面：运行/构建对着空目录跑，切项目只能切回
+  // 同一个坏值，「创建项目」入口也不会出现——这正是工作台卡死的那个 bug。所以 /state
+  // 必须先看目录还在不在，不在就答 null；目录回来后同一个路径仍然可用。
+  const ghostProject = join(pluginRoot, '.dsh-verify', 'no-such-project')
+  getMcpService().setDefaultProjectPath(ghostProject)
+  const ghostState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('a remembered project whose folder was deleted reports no project',
+    ghostState.body?.data?.project === null, String(ghostState.body?.data?.project))
+  check('the rest of the payload follows: no name, no build output, no preview',
+    ghostState.body?.data?.projectName === null
+      && ghostState.body?.data?.buildOutput === null
+      && ghostState.body?.data?.preview === null,
+    JSON.stringify({
+      name: ghostState.body?.data?.projectName,
+      output: ghostState.body?.data?.buildOutput,
+      preview: ghostState.body?.data?.preview,
+    }))
+  getMcpService().setDefaultProjectPath(PROJECT)
+  const restoredState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
+  check('when the folder is back the same remembered path is used again',
+    restoredState.body?.data?.project === PROJECT, String(restoredState.body?.data?.project))
+
   // --- the method gate --------------------------------------------------------
 
   const wrongMethod = await request(webServer.port, `${ROUTE_PREFIX}/state`, { method: 'POST', body: '{}' })
@@ -533,8 +558,8 @@ try {
     entry.noHeaderButton, entry.noHeaderButton ? 'no conversation.session.header.utilities registration' : 'a title-bar button is still registered')
   check('§10.1 the tab type registers a guide card (host wires it to openTab)',
     entry.tabType, entry.tabType ? 'guide: [...] present in sidebarRightTabs.register' : 'tab type / guide registration not found')
-  check('§10.1 the client injects slots, locale, sidebarRight and sidebarRightTabs',
-    entry.injectDeps, entry.injectDeps ? 'all four base services present' : 'missing one of the required services')
+  check('§10.1 the client injects slots, locale, sidebarRight, sidebarRightTabs, uiWorkspace and theme',
+    entry.injectDeps, entry.injectDeps ? 'base services present (theme included)' : 'missing one of the required services')
   check('§10.1 no legacy main / sidebar.panellist / commandUi entry remains',
     entry.noLegacy, entry.noLegacy ? 'no legacy registration' : 'a legacy registration is still present')
 
@@ -585,6 +610,65 @@ try {
   check('§10.10 the client bundle never consults the gate', !gateReferences,
     gateReferences ? 'the bundle reads the gate state' : 'no gate reference in lib/client.js')
 
+  // --- 主题跟随 ---------------------------------------------------------------
+  //
+  // 面板与手机壳都不许自己判断明暗：颜色只从宿主写在 body 上的语义 token 来，壳则靠
+  // postMessage 收到面板转发的 token。`prefers-color-scheme` 一律不准出现——宿主切的是
+  // 应用主题，不是操作系统主题。
+  const panelTokenNames = [
+    '--dsw-alias-label-primary', '--dsw-alias-border-l1', '--dsw-alias-border-l2',
+    '--dsw-alias-bg-base', '--dsw-alias-bg-layer-2', '--dsw-alias-interactive-bg-hover',
+    '--dsw-alias-state-warn-primary', '--dsw-alias-state-success-primary', '--dsw-alias-state-error-primary',
+    '--dsw-font-family', '--ds-font-family-code',
+  ]
+  const missingPanelTokens = panelTokenNames.filter(name => !clientBundle.includes(name))
+  check('§10.2b panel colours are host theme tokens (text, borders, surfaces, states, fonts)',
+    missingPanelTokens.length === 0,
+    missingPanelTokens.length === 0 ? `${panelTokenNames.length} token references` : `missing ${missingPanelTokens.join(', ')}`)
+  const pushesTheme = /ctx\.on\(\s*'theme\/change',\s*pushDeviceTheme\s*\)/.test(clientBundle)
+    && clientBundle.includes("const DEVICE_THEME_TYPE = 'dsh-cocos-workbench:theme'")
+    && /getComputedStyle\(document\.body\)[\s\S]{0,600}?getPropertyValue\(name\)/.test(clientBundle)
+    && /win\.postMessage\(deviceThemeMessage\(\),\s*origin\)/.test(clientBundle)
+  check('§10.2b a host theme change is read from the host and pushed to the device shell',
+    pushesTheme, pushesTheme ? 'theme/change → getComputedStyle → postMessage' : 'theme sync not found')
+  // 主题切换只允许走 postMessage：给 iframe 的 src 赋值或改它的 location 都会重载壳，
+  // 把正在跑的游戏和 agent 试玩一起重置。
+  const noDeviceReload = !/deviceFrame\.src\s*=/.test(clientBundle)
+    && !/deviceFrame\.contentWindow\.location\s*=/.test(clientBundle)
+    && !/deviceFrame\.contentWindow\.location\.(reload|replace)\(/.test(clientBundle)
+  check('§10.2b pushing the theme never reloads or re-navigates the device shell',
+    noDeviceReload, noDeviceReload ? 'only postMessage touches the frame' : 'the frame is reloaded on theme change')
+
+  const deviceSource = readFileSync(join(pluginRoot, 'src', 'preview', 'device.ts'), 'utf8')
+  check('§10.2b neither half reads prefers-color-scheme',
+    !clientBundle.includes('prefers-color-scheme') && !deviceSource.includes('prefers-color-scheme'),
+    `panel=${clientBundle.includes('prefers-color-scheme')} device=${deviceSource.includes('prefers-color-scheme')}`)
+
+  const deviceVarNames = [
+    '--cw-label-primary', '--cw-label-secondary', '--cw-bg-base', '--cw-bg-layer-2',
+    '--cw-border-l1', '--cw-border-l2', '--cw-brand-primary', '--cw-interactive-bg-hover',
+    '--cw-state-success', '--cw-state-warn', '--cw-state-error', '--cw-font-family',
+  ]
+  const missingDeviceVars = deviceVarNames.filter(name => !deviceSource.includes(name))
+  check('§10.2c the device shell chrome takes its colours from the pushed tokens',
+    missingDeviceVars.length === 0,
+    missingDeviceVars.length === 0 ? `${deviceVarNames.length} --cw-* variables` : `missing ${missingDeviceVars.join(', ')}`)
+  const deviceThemeListener = /event\.source !== window\.parent/.test(deviceSource)
+    && deviceSource.includes('var THEME_TYPE = "dsh-cocos-workbench:theme"')
+    && /root\.style\.setProperty\(THEME_VARS\[key\], value\)/.test(deviceSource)
+  check('§10.2c the device shell applies theme messages from its parent only',
+    deviceThemeListener, deviceThemeListener ? 'parent check + CSS variables only' : 'theme listener not found')
+  // 机身银边、黑屏、游戏画面、二维码白底是实物/内容色，永远不跟主题走。
+  const fixedDeviceColours = deviceSource.includes('linear-gradient(160deg, #e8ecf2 0%')
+    && /\.cw-screen \{[\s\S]{0,220}?background: #000;/.test(deviceSource)
+    && deviceSource.includes('.cw-qr { width: 168px; height: 168px; background: #fff;')
+  check('§10.2c phone bezel, black screen and QR quiet zone stay fixed colours',
+    fixedDeviceColours, fixedDeviceColours ? 'gradient + #000 + #fff untouched' : 'a fixed colour was tokenised')
+
+  const brokenToken = clientBundle.replace(/--dsw-alias-border-l1/g, '--dsw-broken-border')
+  check('negative: dropping a host token turns the panel-token assertion red',
+    panelTokenNames.some(name => !brokenToken.includes(name)))
+
   // --- 定时器适配层 -------------------------------------------------------------
   //
   // 面板里的定时器一律走 `timers`：宿主有 timer 服务（`ctx.get('timer')`）就用它的，没有就
@@ -609,7 +693,7 @@ try {
   const bareTimerReintroduced = clientBundle.replace('timers.setInterval(tick, POLL_MS)', 'setInterval(tick, POLL_MS)')
   check('negative: calling setInterval directly turns the timers-adapter assertion red',
     timerSuite(bareTimerReintroduced).noBare === false)
-  const timerInjected = clientBundle.replace("'sidebarRightTabs', 'uiWorkspace']", "'sidebarRightTabs', 'uiWorkspace', 'timer']")
+  const timerInjected = clientBundle.replace("'uiWorkspace', 'theme']", "'uiWorkspace', 'theme', 'timer']")
   check('negative: declaring timer in inject turns the timers-adapter assertion red',
     timerSuite(timerInjected).injectsTimer === true)
 

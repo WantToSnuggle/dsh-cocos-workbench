@@ -472,6 +472,28 @@ export function defineRawRoute(ctx: WebServerContext, spec: RawRouteSpec): () =>
 // Projection helpers used by /state (and reused by the run/settings routes).
 // ---------------------------------------------------------------------------
 
+/**
+ * 记住的项目路径背后还有目录吗；没有就当作「未选择项目」。
+ *
+ * `/state` 是面板判断「有没有项目」的唯一来源，而它读的是一段内存里记着的路径。
+ * 用户把项目文件夹删掉之后，这段路径仍然指向一个不存在的目录，面板于是停在项目界面：
+ * 运行和构建对着空目录跑，切项目又只能切回同一个坏值，「创建项目」入口也不会出现。
+ *
+ * 存在性只在这里判断，不改 `resolveProjectPath`：那个函数把显式传入的路径原样交给
+ * 具体操作，好让 `cocos_build` 报出 "Project directory does not exist" 这种准确错误
+ * （`verify-build.mjs` 钉住了这个行为）。工作台问的是另一个问题——「这个项目现在还能
+ * 操作吗」——路径不在了，答案就是没有项目。
+ */
+function projectOnDisk(projectPath: string | null): string | null {
+  if (projectPath === null) return null
+  try {
+    return statSync(projectPath).isDirectory() ? projectPath : null
+  } catch {
+    // 目录被删掉、改名，或所在的盘已经拔掉：三种情况对面板都是「没有项目」。
+    return null
+  }
+}
+
 /** `name` from `<project>/package.json`, or null when it cannot be read. */
 export function readProjectName(projectPath: string | null): string | null {
   if (projectPath === null) return null
@@ -599,7 +621,7 @@ async function environmentFor(): Promise<EnvironmentSnapshot | null> {
  * @param sid - 会话 id。带了才解析得出工作区；没带时 `tools` 为 `null`。
  */
 export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: string): Promise<WorkbenchState> {
-  const project = resolveProjectPath(undefined) ?? null
+  const project = projectOnDisk(resolveProjectPath(undefined) ?? null)
   const session = getSessionState()
   const snapshot = await environmentFor()
   // `describeInstallRoot`, never `resolveInstallRoot`: this runs on every poll of

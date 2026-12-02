@@ -181,22 +181,23 @@ window.__ModuleLoader__.load({
       // The workbench now lives in the conversation's right sidebar. Its width
       // is host-controlled, so the container query below adapts to a narrow pane
       // instead of relying on a viewport media query.
-      '.cw-root { display: flex; flex-direction: column; min-height: 0; height: 100%; font-size: 13px; color: inherit; container-type: inline-size; }',
+      // 正文与字体跟随宿主：颜色只取语义 token，兜底用 inherit，宿主换主题时同一个 DOM 直接变。
+      '.cw-root { display: flex; flex-direction: column; min-height: 0; height: 100%; font-size: 13px; color: var(--dsw-alias-label-primary, inherit); font-family: var(--dsw-font-family, inherit); container-type: inline-size; }',
       // agent 试玩期间的锁定遮罩。只盖面板自己的操作区（开关、动作行、tab），不盖预览 iframe：
       // 画面里的输入由壳自己拦并提示「无法操作」，壳里的「停止」按钮也因此点得到。
       // 透明底、不遮画面；颜色沿用面板的淡琥珀提示色，明暗两套主题都可读。
       '.cw-agent-chrome { position: relative; display: flex; flex-direction: column; flex: 0 0 auto; }',
       '.cw-agent-lock { position: absolute; inset: 0; z-index: 5; cursor: not-allowed; }',
-      '.cw-agent-banner { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid rgba(217,154,43,.55); background: rgba(217,154,43,.12); font-size: 12px; flex: 0 0 auto; flex-wrap: wrap; cursor: default; transition: background 160ms ease; }',
-      '.cw-agent-banner[data-flash="true"] { background: rgba(217,154,43,.3); }',
+      '.cw-agent-banner { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 12%, transparent); font-size: 12px; flex: 0 0 auto; flex-wrap: wrap; cursor: default; transition: background 160ms ease; }',
+      '.cw-agent-banner[data-flash="true"] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 30%, transparent); }',
       '.cw-agent-note { opacity: .7; }',
-      '.cw-dot-agent { background: #d99a2b; }',
+      '.cw-dot-agent { background: var(--dsw-alias-state-warn-primary, #d99a2b); }',
       // 唯一的出口要一眼看到：中性实底（cw-btn-primary）加一圈琥珀边。
-      '.cw-agent-stop { border-color: rgba(217,154,43,.8); font-weight: 600; }',
-      '.cw-tag-agent { border-color: rgba(217,154,43,.6); opacity: 1; }',
+      '.cw-agent-stop { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 80%, transparent); font-weight: 600; }',
+      '.cw-tag-agent { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 60%, transparent); opacity: 1; }',
       // 「游戏」页的那一行：没运行时是运行 / 构建 / 平台 / 方向，运行中是重新运行 / 停止。
-      '.cw-actions { display: flex; align-items: center; gap: 8px; padding: 6px 14px 10px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; }',
-      '.cw-runline { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; font-size: 12px; }',
+      '.cw-actions { display: flex; align-items: center; gap: 8px; padding: 6px 14px 10px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; flex-wrap: wrap; }',
+      '.cw-runline { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; flex-wrap: wrap; font-size: 12px; }',
       '.cw-runstate { font-size: 12px; white-space: nowrap; }',
       // 原生折叠块（「详情」「手动指定」「环境」明细）：不引入任何主题变量，跟随正文字色。
       '.cw-details { font-size: 12px; }',
@@ -205,12 +206,12 @@ window.__ModuleLoader__.load({
       '.cw-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
       '.cw-title-dim { font-weight: 400; opacity: .6; }',
       '.cw-spacer { flex: 1 1 auto; min-width: 8px; }',
-      '.cw-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid rgba(128,128,128,.35); background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }',
-      '.cw-btn:hover:not(:disabled) { background: rgba(128,128,128,.15); }',
+      '.cw-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }',
+      '.cw-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
       '.cw-btn:disabled { opacity: .45; cursor: default; }',
-      '.cw-btn-primary { border-color: transparent; background: rgba(128,128,128,.22); }',
+      '.cw-btn-primary { border-color: transparent; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.22)); }',
       '.cw-btn-sm { height: 24px; padding: 0 8px; font-size: 12px; }',
-      '.cw-tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; }',
+      '.cw-tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; }',
       '.cw-tab { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: inherit; font: inherit; cursor: pointer; opacity: .65; }',
       '.cw-tab-on { opacity: 1; border-bottom-color: currentColor; }',
       '.cw-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px; }',
@@ -221,37 +222,38 @@ window.__ModuleLoader__.load({
       '.cw-body-flush { padding: 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }',
       '.cw-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }',
       '.cw-label { display: inline-flex; align-items: center; gap: 6px; opacity: .8; min-width: 76px; }',
-      '.cw-input { height: 26px; width: 92px; padding: 0 8px; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; font: inherit; }',
-      '.cw-select { height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; font: inherit; }',
+      '.cw-input { height: 26px; width: 92px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; font: inherit; }',
+      '.cw-select { height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; font: inherit; }',
       '.cw-select:disabled { opacity: .45; cursor: default; }',
-      '.cw-fieldset { border: 1px solid rgba(128,128,128,.25); border-radius: 8px; padding: 12px; margin: 0 0 14px; }',
+      '.cw-fieldset { border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); border-radius: 8px; padding: 12px; margin: 0 0 14px; }',
       '.cw-legend { padding: 0 6px; font-size: 12px; opacity: .7; }',
       '.cw-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12px; }',
       '.cw-kv-k { opacity: .6; }',
-      '.cw-kv-v { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }',
+      '.cw-kv-v { word-break: break-all; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); }',
       // 状态条永远贴底：上面没有撑满高度的正文时（关闭态）也如此。
-      '.cw-status { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid rgba(128,128,128,.25); font-size: 12px; opacity: .85; flex: 0 0 auto; flex-wrap: wrap; margin-top: auto; }',
-      '.cw-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: rgba(128,128,128,.6); }',
-      '.cw-dot-building { background: #d99a2b; }',
-      '.cw-dot-ready { background: #3aa76d; }',
-      '.cw-dot-failed { background: #d9534f; }',
-      '.cw-err { border: 1px solid rgba(217,83,79,.55); background: rgba(217,83,79,.1); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; }',
-      '.cw-err-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .8; margin-right: 6px; }',
+      '.cw-status { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); font-size: 12px; opacity: .85; flex: 0 0 auto; flex-wrap: wrap; margin-top: auto; }',
+      '.cw-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--dsw-alias-label-caption, rgba(128,128,128,.6)); }',
+      '.cw-dot-building { background: var(--dsw-alias-state-warn-primary, #d99a2b); }',
+      '.cw-dot-ready { background: var(--dsw-alias-state-success-primary, #3aa76d); }',
+      '.cw-dot-failed { background: var(--dsw-alias-state-error-primary, #d9534f); }',
+      '.cw-err { border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 10%, transparent); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; }',
+      '.cw-err-code { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); opacity: .8; margin-right: 6px; }',
       '.cw-err-hint { margin-top: 4px; opacity: .75; }',
       '.cw-tree { font-size: 12px; }',
       '.cw-node { display: flex; align-items: center; gap: 6px; height: 24px; padding-right: 8px; border-radius: 4px; cursor: default; }',
-      '.cw-node:hover { background: rgba(128,128,128,.15); }',
+      '.cw-node:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
       '.cw-node-dir { cursor: pointer; }',
       '.cw-caret { width: 12px; flex: 0 0 auto; opacity: .6; font-size: 10px; text-align: center; }',
       '.cw-node-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
       '.cw-node-size { opacity: .55; font-variant-numeric: tabular-nums; white-space: nowrap; }',
-      '.cw-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid rgba(128,128,128,.4); opacity: .75; white-space: nowrap; }',
-      '.cw-meta { opacity: .45; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }',
+      '.cw-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); opacity: .75; white-space: nowrap; }',
+      '.cw-meta { opacity: .45; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); white-space: nowrap; }',
       '.cw-split { display: flex; min-height: 0; height: 100%; }',
       '.cw-split-tree { flex: 1 1 55%; min-width: 0; overflow: auto; }',
-      '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid rgba(128,128,128,.25); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
-      '.cw-thumb { max-width: 100%; max-height: 260px; object-fit: contain; border: 1px solid rgba(128,128,128,.3); border-radius: 6px; background: rgba(128,128,128,.08); }',
-      '.cw-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: #fff; }',
+      '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
+      '.cw-thumb { max-width: 100%; max-height: 260px; object-fit: contain; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.3)); border-radius: 6px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); }',
+      // 壳还没画出第一帧时的底色跟宿主正文底一致；壳自己的页面背景由它收到主题消息后决定。
+      '.cw-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: var(--dsw-alias-bg-base, #fff); }',
       // 待机手机壳：「游戏」页没运行时正文里唯一的东西。外形照 src/preview/device.ts 的真机壳
       // （银边、黑屏、19.5:9；横屏刘海在左，竖屏刘海在顶部居中）。机身是实物，颜色写死，
       // 不跟主题走；它四周的留白跟面板底色。尺寸按容器算（容器查询单位），侧栏多宽多高
@@ -273,7 +275,7 @@ window.__ModuleLoader__.load({
       '.cw-idle-logo-img { max-width: 60%; max-height: 60%; object-fit: contain; }',
       // 构建失败卡排在手机壳上方时自己滚动，不把壳整个挤出画面。
       '.cw-game-note { flex: 0 0 auto; max-height: 45%; overflow: auto; padding: 12px 14px 0; }',
-      '.cw-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; max-height: 220px; overflow: auto; background: rgba(128,128,128,.1); border-radius: 6px; padding: 8px; }',
+      '.cw-mono { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; max-height: 220px; overflow: auto; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.1)); border-radius: 6px; padding: 8px; }',
       '.cw-hint { opacity: .6; font-size: 12px; }',
       '.cw-empty { opacity: .55; font-size: 12px; padding: 12px 0; }',
       // Project picker. One component serves the top bar's 切换 strip and the
@@ -282,23 +284,23 @@ window.__ModuleLoader__.load({
       '.cw-pick { display: flex; flex-direction: column; gap: 8px; min-width: 0; }',
       '.cw-pick-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }',
       '.cw-picks { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
-      '.cw-pick-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(128,128,128,.25); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }',
-      '.cw-pick-row:hover:not(:disabled) { background: rgba(128,128,128,.15); }',
+      '.cw-pick-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }',
+      '.cw-pick-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
       '.cw-pick-row:disabled { opacity: .45; cursor: default; }',
       '.cw-pick-name { font-weight: 600; white-space: nowrap; }',
       '.cw-pick-ver { opacity: .6; font-size: 11px; white-space: nowrap; }',
-      '.cw-pick-path { flex: 1 1 auto; opacity: .5; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-pick-path { flex: 1 1 auto; opacity: .5; font-size: 11px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
       // Cocos AI 工具开关：面板最上面一条常驻 bar，是整个工作台的总闸。关闭态是一张
       // 淡琥珀色的卡片——默认关闭时，用户得先知道「工具去哪了」；开启态没有底色，收成
-      // 一行，不跟正文抢注意力。颜色沿用面板已有的做法：中性半透明灰 + `currentColor`
-      // 作为底，外加关闭态这一层淡琥珀提示色；明暗两套主题都可读。
-      '.cw-tools { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid rgba(128,128,128,.25); flex: 0 0 auto; flex-wrap: wrap; }',
-      '.cw-tools-off { background: rgba(217,154,43,.08); }',
-      // 「更多」展开后的那一行。做成原地展开而不是浮层：浮层要不透明底色，而面板
-      // 并不知道宿主主题的变量，半透明底色会压住下面的正文。
+      // 一行，不跟正文抢注意力。颜色全部取自宿主语义 token：边框用 border、正文用
+      // label-primary，关闭态叠一层淡琥珀提示色；明暗两套主题都可读。
+      '.cw-tools { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; flex-wrap: wrap; }',
+      '.cw-tools-off { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 8%, transparent); }',
+      // 「更多」展开后的那一行。做成原地展开而不是浮层：浮层要不透明底色，而面板只拿得到
+      // 语义 token，半透明底色会压住下面的正文。
       '.cw-tools-more { flex: 1 1 100%; }',
       // 环境缺件时的环境卡：与关闭态的开关卡片同一种提示色。
-      '.cw-env-missing { background: rgba(217,154,43,.08); }',
+      '.cw-env-missing { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 8%, transparent); }',
       // 环境卡的外框：关闭态它是唯一的正文，但不撑满——剩下的高度留给状态条下面。
       '.cw-envbody { flex: 0 0 auto; }',
       // 构建日志折在进度行下面时占满一行。
@@ -312,11 +314,11 @@ window.__ModuleLoader__.load({
       '.cw-proj { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }',
       '.cw-proj-select { max-width: 200px; min-width: 0; text-overflow: ellipsis; }',
       '.cw-tools-sub { opacity: .75; word-break: break-all; }',
-      '.cw-tools-path { opacity: .5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }',
+      '.cw-tools-path { opacity: .5; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; }',
       // 开关本体是一个带 role="switch" 的按钮；`aria-checked` 承载状态，读屏软件
       // 不必去解析文案。
-      '.cw-switch { position: relative; display: inline-flex; align-items: center; height: 20px; width: 36px; border-radius: 10px; border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit; cursor: pointer; padding: 0; flex: 0 0 auto; }',
-      '.cw-switch[aria-checked="true"] { background: rgba(58,167,109,.45); border-color: transparent; }',
+      '.cw-switch { position: relative; display: inline-flex; align-items: center; height: 20px; width: 36px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; cursor: pointer; padding: 0; flex: 0 0 auto; }',
+      '.cw-switch[aria-checked="true"] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3aa76d) 45%, transparent); border-color: transparent; }',
       '.cw-switch:disabled { opacity: .45; cursor: default; }',
       '.cw-switch-knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: currentColor; opacity: .85; transition: left .15s ease; }',
       '.cw-switch[aria-checked="true"] .cw-switch-knob { left: 18px; }',
@@ -338,7 +340,7 @@ window.__ModuleLoader__.load({
         + '.cw-status { gap: 6px; }'
         + '.cw-split { flex-direction: column; }'
         + '.cw-split-tree, .cw-split-preview { flex: 0 0 auto; width: 100%; max-height: 50%; border-left: 0; }'
-        + '.cw-split-tree { border-bottom: 1px solid rgba(128,128,128,.25); }'
+        + '.cw-split-tree { border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }'
         + '.cw-label { min-width: 0; }'
         + '.cw-input { flex: 1 1 72px; min-width: 72px; width: auto; }'
         // Project picker in a narrow pane: stack each candidate's name, version
@@ -680,6 +682,96 @@ window.__ModuleLoader__.load({
       return orientation === 'portrait' ? base + '?orientation=portrait' : base
     }
 
+    /**
+     * 嵌进来的手机壳 iframe。
+     *
+     * 主题切换时只往它 postMessage，绝不改 `src`：重载壳等于把正在跑的游戏、agent 试玩和
+     * 真机链路全部重置。壳挂载时 React 调用这个 ref，卸载时调用 ref(null)。
+     */
+    let deviceFrame = null
+
+    /** 主题消息的类型；壳按这个字符串认（见 `src/preview/device.ts` 的 THEME_TYPE）。 */
+    const DEVICE_THEME_TYPE = 'dsh-cocos-workbench:theme'
+
+    /**
+     * 推给壳的白名单语义 token。
+     *
+     * 只发壳自己的界面要用的那几个：机身、黑屏、游戏画面、二维码白底都是实物/内容色，不跟
+     * 主题走。键名必须和壳里的 THEME_VARS 一一对应。
+     */
+    const DEVICE_THEME_TOKENS = {
+      labelPrimary: '--dsw-alias-label-primary',
+      labelSecondary: '--dsw-alias-label-secondary',
+      labelTertiary: '--dsw-alias-label-tertiary',
+      bgBase: '--dsw-alias-bg-base',
+      bgLayer2: '--dsw-alias-bg-layer-2',
+      borderL1: '--dsw-alias-border-l1',
+      borderL2: '--dsw-alias-border-l2',
+      brandPrimary: '--dsw-alias-brand-primary',
+      interactiveBgHover: '--dsw-alias-interactive-bg-hover',
+      stateSuccess: '--dsw-alias-state-success-primary',
+      stateWarn: '--dsw-alias-state-warn-primary',
+      stateError: '--dsw-alias-state-error-primary',
+      fontFamily: '--dsw-font-family',
+    }
+
+    /** 宿主主题服务；注入没到位时是 null。 */
+    function themeService() {
+      try {
+        const service = hostContext !== null ? hostContext.theme : null
+        return service !== null && service !== undefined && typeof service.getTheme === 'function' ? service : null
+      } catch (error) {
+        return null
+      }
+    }
+
+    /**
+     * 给手机壳的主题消息。
+     *
+     * 只带白名单语义 token，值从 body 的 computed style 现读：内置明暗主题的基础色写在
+     * 样式表里，`getTheme().active.tokens` 可能为空。壳不认主题 id，只认 colorScheme。
+     */
+    function deviceThemeMessage() {
+      const message = { type: DEVICE_THEME_TYPE, tokens: {} }
+      try {
+        const service = themeService()
+        const theme = service === null ? null : service.getTheme()
+        if (theme !== null && theme !== undefined && theme.active !== null && theme.active !== undefined
+          && typeof theme.active.colorScheme === 'string') message.colorScheme = theme.active.colorScheme
+      } catch (error) {
+        /* 主题服务不可用：只发 token，壳保留默认 */
+      }
+      let bodyStyle = null
+      let rootStyle = null
+      try { bodyStyle = document.body !== null ? getComputedStyle(document.body) : null } catch (error) { bodyStyle = null }
+      try { rootStyle = getComputedStyle(document.documentElement) } catch (error) { rootStyle = null }
+      for (const key of Object.keys(DEVICE_THEME_TOKENS)) {
+        const name = DEVICE_THEME_TOKENS[key]
+        const value = (bodyStyle !== null ? bodyStyle.getPropertyValue(name) : '').trim()
+          || (rootStyle !== null ? rootStyle.getPropertyValue(name) : '').trim()
+        if (value !== '') message.tokens[key] = value
+      }
+      return message
+    }
+
+    /** 把当前主题推给壳。壳没挂载、或地址还没定，就什么都不做。 */
+    function pushDeviceTheme() {
+      const frame = deviceFrame
+      if (frame === null) return
+      let origin = ''
+      try { origin = new URL(String(frame.src || ''), window.location.href).origin } catch (error) { return }
+      if (origin === '' || origin === 'null') return
+      let win = null
+      try { win = frame.contentWindow } catch (error) { win = null }
+      if (win === null) return
+      try { win.postMessage(deviceThemeMessage(), origin) } catch (error) { /* 文档还没建好：load 后会再发一次 */ }
+    }
+
+    /** iframe 的 ref：记下壳，卸载时清掉。 */
+    function bindDeviceFrame(node) {
+      deviceFrame = node
+    }
+
     /** agent 起了预览或正在试玩时为真：面板据此自己切到预览。 */
     function playtestWantsPreview(data) {
       const playtest = data === null || data === undefined ? null : data.playtest
@@ -987,6 +1079,18 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (sid !== null) loadProjects(sid)
       }, [loadProjects, sid])
+
+      // -- 项目消失时重新列一次候选 ------------------------------------------
+      // Host 现在会把「记住的目录已经不在了」报成未选择项目，于是面板回到无项目卡。
+      // 但挂载时取的那份候选里还留着已经被删掉的目录：点它只会换来一条 400。从「有项目」
+      // 变成「没有项目」时重问一次，让选择器看到的是磁盘现状（只在状态翻转时发请求）。
+      const previousProject = React.useRef(undefined)
+      useEffect(() => {
+        const current = state === null ? undefined : state.project
+        const before = previousProject.current
+        previousProject.current = current
+        if (before !== undefined && before !== null && current === null && sid !== null) void loadProjects(sid)
+      }, [state, sid, loadProjects])
 
       // -- one-second clock, only while a build is running ------------------
       useEffect(() => {
@@ -1482,6 +1586,9 @@ window.__ModuleLoader__.load({
                     className: 'cw-frame',
                     src: previewUrlOf(run.url, orientation),
                     title: 'Cocos 实时预览',
+                    // 主题只经 postMessage 推给壳：记下节点，壳加载完再补发一次；不碰 src。
+                    ref: bindDeviceFrame,
+                    onLoad: pushDeviceTheme,
                     // `allow-same-origin` is load-bearing: without it the frame gets an
                     // opaque origin, the engine's canvas comes up 0x0 and `cc` never
                     // initialises (measured with headless Edge). Keep it.
@@ -3087,7 +3194,7 @@ window.__ModuleLoader__.load({
     // -----------------------------------------------------------------------
 
     /** Services this browser half needs before `apply` runs. */
-    const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'uiWorkspace']
+    const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'theme']
 
     /** Locale lookup with literals as the fallback, so first paint needs no dictionary. */
     function makeT(ctx) {
@@ -3125,6 +3232,14 @@ window.__ModuleLoader__.load({
         installStyles()
       } catch (error) {
         /* cosmetic only */
+      }
+
+      // 主题跟随：面板自己靠宿主写在 body 上的 CSS 变量即时变，手机壳是另一个文档，只能把
+      // colorScheme 和白名单 token 推过去；不重载壳，正在跑的游戏不受影响。
+      try {
+        ctx.effect(() => ctx.on('theme/change', pushDeviceTheme), 'dsh-cocos-workbench: theme sync')
+      } catch (error) {
+        console.warn('[dsh-cocos-workbench] theme sync failed:', error)
       }
 
       const t = makeT(ctx)

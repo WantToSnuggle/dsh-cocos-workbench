@@ -168,19 +168,35 @@ function attr(value: string): string {
 /**
  * The stylesheet.
  *
- * Colours are either `currentColor`, `inherit`, or a translucent grey, so the page
- * follows the browser's own light/dark setting instead of pinning one theme. The
- * screen uses `aspect-ratio` rather than a computed pixel height so the real-device
- * ratio survives any container width, while `.cw-stage` carries the game's own
- * design ratio and is fitted centrally inside the screen (letterbox).
+ * 壳自己的界面（工具栏、真机链路卡、状态条、agent 角标）只用 `--cw-*` 变量，默认值是深色；
+ * 工作台嵌入时把宿主当前的语义 token 经 postMessage 推过来（见 SCRIPT 的 applyTheme），
+ * 于是壳和面板同样跟随 DSH 主题。机身银边、黑屏、游戏画面、二维码白底是实物/内容色，
+ * 始终写死。壳用 `aspect-ratio` 而不是算出来的像素高度，真机比例在任何容器宽度下都成立；
+ * `.cw-stage` 保持游戏自己的设计比例并居中摆放（letterbox）。
  */
 const STYLE = `
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; height: 100%; }
+:root {
+  /* 默认值 = 深色：单独打开壳（手机扫码、直接访问）时没有父窗口推主题，就用这一套。 */
+  --cw-label-primary: #e8eef7;
+  --cw-label-secondary: rgba(232, 238, 247, 0.75);
+  --cw-label-tertiary: rgba(128, 128, 128, 0.7);
+  --cw-bg-base: #101318;
+  --cw-bg-layer-2: rgba(128, 128, 128, 0.15);
+  --cw-border-l1: rgba(128, 128, 128, 0.45);
+  --cw-border-l2: rgba(128, 128, 128, 0.35);
+  --cw-brand-primary: #56c4ff;
+  --cw-interactive-bg-hover: rgba(128, 128, 128, 0.28);
+  --cw-state-success: #4ade80;
+  --cw-state-warn: #fbbf24;
+  --cw-state-error: #f87171;
+  --cw-font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
 body {
-  background: #101318;
-  color: #e8eef7;
-  font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--cw-bg-base);
+  color: var(--cw-label-primary);
+  font: 13px/1.5 var(--cw-font-family);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -199,18 +215,18 @@ body {
 .cw-toolbar .cw-spacer { flex: 1 1 auto; }
 .cw-btn {
   appearance: none;
-  border: 1px solid rgba(128, 128, 128, 0.45);
-  background: rgba(128, 128, 128, 0.15);
+  border: 1px solid var(--cw-border-l1);
+  background: var(--cw-bg-layer-2);
   color: inherit;
   border-radius: 8px;
   padding: 6px 12px;
   font: inherit;
   cursor: pointer;
 }
-.cw-btn:hover { background: rgba(128, 128, 128, 0.28); }
+.cw-btn:hover { background: var(--cw-interactive-bg-hover); }
 .cw-btn[aria-pressed="true"] {
-  background: rgba(86, 196, 255, 0.22);
-  border-color: rgba(86, 196, 255, 0.6);
+  background: color-mix(in srgb, var(--cw-brand-primary) 22%, transparent);
+  border-color: color-mix(in srgb, var(--cw-brand-primary) 60%, transparent);
 }
 .cw-shell {
   flex: 1 1 auto;
@@ -331,28 +347,28 @@ body {
   width: 100%;
   max-width: 520px;
   padding: 12px;
-  border: 1px solid rgba(128, 128, 128, 0.35);
+  border: 1px solid var(--cw-border-l2);
   border-radius: 12px;
-  background: rgba(128, 128, 128, 0.08);
+  background: var(--cw-bg-layer-2);
 }
 .cw-lan[data-state="open"] { display: flex; }
-.cw-lan[data-state="failed"] { display: flex; border-color: rgba(248, 113, 113, 0.5); }
-.cw-lan-title { font-size: 12px; color: rgba(232, 238, 247, 0.75); }
-.cw-lan[data-state="failed"] .cw-lan-title { color: #fca5a5; }
+.cw-lan[data-state="failed"] { display: flex; border-color: color-mix(in srgb, var(--cw-state-error) 50%, transparent); }
+.cw-lan-title { font-size: 12px; color: var(--cw-label-secondary); }
+.cw-lan[data-state="failed"] .cw-lan-title { color: var(--cw-state-error); }
 .cw-lan-body { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: center; }
 /* A QR code must stay square and must keep a light quiet zone to scan at all. */
 .cw-qr { width: 168px; height: 168px; background: #fff; border-radius: 6px; flex: 0 0 auto; }
 .cw-qr svg { display: block; width: 100%; height: 100%; }
 .cw-lan-link {
   font-size: 12px;
-  color: #8ed0ff;
+  color: var(--cw-brand-primary);
   word-break: break-all;
   max-width: 300px;
   text-align: center;
 }
 .cw-lan-message {
   font-size: 12px;
-  color: rgba(232, 238, 247, 0.75);
+  color: var(--cw-label-secondary);
   max-width: 480px;
   text-align: center;
   word-break: break-word;
@@ -363,19 +379,19 @@ body {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: rgba(232, 238, 247, 0.75);
+  color: var(--cw-label-secondary);
   min-height: 20px;
 }
 .cw-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: rgba(128, 128, 128, 0.7);
+  background: var(--cw-label-tertiary);
 }
-.cw-dot[data-state="ready"] { background: #4ade80; }
-.cw-dot[data-state="building"] { background: #fbbf24; }
-.cw-dot[data-state="failed"] { background: #f87171; }
-.cw-status[data-state="failed"] { color: #fca5a5; }
+.cw-dot[data-state="ready"] { background: var(--cw-state-success); }
+.cw-dot[data-state="building"] { background: var(--cw-state-warn); }
+.cw-dot[data-state="failed"] { background: var(--cw-state-error); }
+.cw-status[data-state="failed"] { color: var(--cw-state-error); }
 .cw-status .cw-spacer { flex: 1 1 auto; }
 /*
  * agent 试玩。琥珀色是 agent 的颜色：光标、轨迹、屏幕内圈和状态条角标都用它，
@@ -399,7 +415,7 @@ body {
 }
 .cw-agent-trail polyline {
   fill: none;
-  stroke: #fbbf24;
+  stroke: var(--cw-state-warn);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -414,7 +430,8 @@ body {
   top: 16px;
   padding: 3px 7px;
   border-radius: 999px;
-  background: #fbbf24;
+  background: var(--cw-state-warn);
+  /* 标签压在琥珀底上，字色固定深色，明暗两套主题下都够对比。 */
   color: #101318;
   font: 600 10px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   letter-spacing: 0.06em;
@@ -428,7 +445,7 @@ body {
   height: 40px;
   margin: -20px 0 0 -20px;
   border-radius: 50%;
-  border: 2px solid #fbbf24;
+  border: 2px solid var(--cw-state-warn);
   opacity: 0;
 }
 .cw-agent-ripple[data-run="true"] { animation: cw-agent-ripple 460ms ease-out; }
@@ -437,7 +454,7 @@ body {
   to { transform: scale(1.6); opacity: 0; }
 }
 /* 试玩期间屏幕内圈亮一道琥珀色：用户一眼就知道现在是 agent 在操作。 */
-.cw-screen[data-agent="on"] { box-shadow: inset 0 0 0 2px rgba(251, 191, 36, 0.75); }
+.cw-screen[data-agent="on"] { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--cw-state-warn) 75%, transparent); }
 .cw-agent-lock {
   position: absolute;
   left: 50%;
@@ -460,9 +477,9 @@ body {
   align-items: center;
   gap: 8px;
   padding: 2px 4px 2px 10px;
-  border: 1px solid rgba(251, 191, 36, 0.55);
+  border: 1px solid color-mix(in srgb, var(--cw-state-warn) 55%, transparent);
   border-radius: 999px;
-  color: #fde68a;
+  color: var(--cw-label-primary);
 }
 .cw-agent-chip[data-on="true"] { display: inline-flex; }
 .cw-agent-chip .cw-btn { padding: 2px 10px; font-size: 12px; }
@@ -1928,6 +1945,49 @@ const SCRIPT = `
   lanClose.addEventListener("click", function () {
     if (guard()) return;
     closeLan();
+  });
+
+  // ---------------------------------------------------------------- theme
+
+  /**
+   * 主题。工作台（父窗口）把当前 colorScheme 和白名单语义 token 推过来；壳只写 CSS 变量，
+   * 不碰 frame、不重载页面——重载会把正在跑的游戏和 agent 试玩一起重置。只认父窗口发来的
+   * 消息：单独打开的页面没有父窗口，保留 :root 里的深色默认值。
+   */
+  var THEME_TYPE = "dsh-cocos-workbench:theme";
+  var THEME_VARS = {
+    labelPrimary: "--cw-label-primary",
+    labelSecondary: "--cw-label-secondary",
+    labelTertiary: "--cw-label-tertiary",
+    bgBase: "--cw-bg-base",
+    bgLayer2: "--cw-bg-layer-2",
+    borderL1: "--cw-border-l1",
+    borderL2: "--cw-border-l2",
+    brandPrimary: "--cw-brand-primary",
+    interactiveBgHover: "--cw-interactive-bg-hover",
+    stateSuccess: "--cw-state-success",
+    stateWarn: "--cw-state-warn",
+    stateError: "--cw-state-error",
+    fontFamily: "--cw-font-family"
+  };
+
+  function applyTheme(data) {
+    var tokens = data.tokens;
+    if (tokens === null || typeof tokens !== "object") return;
+    var root = document.documentElement;
+    for (var key in THEME_VARS) {
+      if (!Object.prototype.hasOwnProperty.call(THEME_VARS, key)) continue;
+      var value = tokens[key];
+      if (typeof value === "string" && value !== "") root.style.setProperty(THEME_VARS[key], value);
+    }
+    if (typeof data.colorScheme === "string" && data.colorScheme !== "") root.style.colorScheme = data.colorScheme;
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (data === null || typeof data !== "object" || data.type !== THEME_TYPE) return;
+    applyTheme(data);
   });
 
   // ---------------------------------------------------------------- boot
