@@ -33,6 +33,31 @@
 - MCP 启动命令：`codegraph serve --mcp --path "<仓库根>"`。
 - 索引产物 `.codegraph/`（约 13 MiB）应被 `.gitignore` 忽略，不要提交。
 
+## 0.1 经验文档在 `.agents/`（按症状读，不要一次全读）
+
+`.agents/` 已加入 `.gitignore`，是本机的踩坑经验库，不随仓库发布。
+**只在遇到对应症状时读对应那一篇**，索引见 `.agents/README.md`。
+
+| 你正在做什么 | 才去读这篇 |
+|---|---|
+| 改插件后界面空白、错误条也不见了 | `.agents/dsh-host/slot-error-boundary.md` |
+| 组件只在某些状态下才渲染/才报错 | `.agents/dsh-host/snapshot-selector-hook.md` |
+| 要写会话消息、填 `source.kind` | `.agents/dsh-host/session-source-kind.md` |
+| 改插件页显示名/描述、加多语言 | `.agents/dsh-host/locale-metadata.md` |
+| 要挖 DSH 宿主源码、读 `app.asar` | `.agents/dsh-host/asar-extract.md` |
+| 命令明明对却报错、执行器异常 | `.agents/toolchain/local-commands.md` |
+| 写 `scripts/verify-*.mjs` 回归用例 | `.agents/verification/verify-script-rules.md` |
+| 开 AgentTeams、给成员派活 | `.agents/workflow/agent-teams-lessons.md` |
+| 提交、推送、发 npm 版本 | `.agents/workflow/publish-pitfalls.md` |
+
+三条贯穿全部的高频教训（够用，不必读全文）：
+
+1. **「没报错」不等于「生效了」。** locale 漏配置、`publishConfig` 不生效、
+   `file:` 依赖不刷新——全是静默失效。判断生效只能比字节/比输出/sha256。
+2. **异常可能已经被别人吞了。** 面板空白、错误条消失、日志无 warn，
+   往往是上游 boundary 或 catch 吃掉了。先找吞的地方，再找抛的地方。
+3. **结论要能被负控推翻。** 没跑过负控的「通过」，等同于未验证。
+
 ---
 
 # Karpathy behavioral guidelines
