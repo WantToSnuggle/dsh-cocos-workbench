@@ -392,7 +392,23 @@ body {
 .cw-dot[data-state="building"] { background: var(--cw-state-warn); }
 .cw-dot[data-state="failed"] { background: var(--cw-state-error); }
 .cw-status[data-state="failed"] { color: var(--cw-state-error); }
-.cw-status .cw-spacer { flex: 1 1 auto; }
+/* 指标条自己撑满剩余宽度、把 agent 角标顶到最右，状态条里的 spacer 不再需要伸展。 */
+.cw-status .cw-spacer { flex: 0 0 auto; }
+/*
+ * 性能指标：内置统计是画进游戏 canvas 的（DOM 里没有节点），壳把它关掉之后在这里重报。
+ * 一行、不换行、超宽省略：手机壳的高度预算按 100dvh - 170px 算死，指标多占一行会让
+ * 竖屏溢出。完整内容放在 title 里。
+ */
+.cw-metrics {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cw-label-tertiary);
+}
 /*
  * agent 试玩。琥珀色是 agent 的颜色：光标、轨迹、屏幕内圈和状态条角标都用它，
  * 与游戏的画面和壳原有的蓝色选中态区分开。
@@ -516,6 +532,7 @@ const SCRIPT = `
   };
   var statusEl = document.getElementById("cw-status");
   var statusText = document.getElementById("cw-status-text");
+  var metricsEl = document.getElementById("cw-metrics");
   var dot = document.getElementById("cw-dot");
   var landscapeBtn = document.getElementById("cw-landscape");
   var portraitBtn = document.getElementById("cw-portrait");
@@ -600,6 +617,112 @@ const SCRIPT = `
       var seconds = Math.floor((Date.now() - buildStartedAt) / 1000);
       statusText.textContent = label + " " + seconds + "s";
     }, 500);
+  }
+
+  // ---------------------------------------------------------------- 性能指标
+
+  /*
+   * 引擎自带的统计（画在游戏左下角那一块）不是 DOM 覆盖层：Profiler 建的是
+   * 持久根节点 + MeshRenderer，由管线在 beforeDraw 里用 clip 坐标画进游戏 canvas，
+   * 所以 CSS 既遮不住也挪不走。壳的做法是运行时把它关掉，再用 director 的阶段事件
+   * 在自己的状态条里重报一遍——数字口径与内置统计一致（同一套 director 节点）。
+   */
+  var perf = {
+    frameAt: 0,
+    frameMs: 0,
+    logicAt: 0,
+    logicMs: 0,
+    physicsAt: 0,
+    physicsMs: 0,
+    renderAt: 0,
+    renderMs: 0,
+    presentAt: 0,
+    presentMs: 0
+  };
+
+  /** 换帧后旧数字作废，等新引擎的第一帧重新攒。 */
+  function resetPerf() {
+    perf.frameAt = 0;
+    perf.frameMs = 0;
+    perf.logicMs = 0;
+    perf.physicsMs = 0;
+    perf.renderMs = 0;
+    perf.presentAt = 0;
+    perf.presentMs = 0;
+  }
+
+  /**
+   * 关掉画在 canvas 里的内置统计。
+   *
+   * 时机很关键：统计节点是在 EVENT_ENGINE_INITED 上才创建进管线的，在那之前调
+   * hideStats() 只会把 _showFPS 置假，随后 generateNode 照样把节点建出来，
+   * 于是永远关不掉。所以等到它真的进了管线（pipeline.profiler 非空）再关。
+   */
+  function hideBuiltinStats(cc) {
+    try {
+      var profiler = cc.profiler;
+      if (profiler === undefined || profiler === null) return;
+      if (typeof profiler.isShowingStats === "function" && !profiler.isShowingStats()) return;
+      var root = cc.director.root;
+      var pipeline = root === undefined || root === null ? null : root.pipeline;
+      if (pipeline === undefined || pipeline === null) return;
+      if (pipeline.profiler === undefined || pipeline.profiler === null) return;
+      if (typeof profiler.hideStats === "function") profiler.hideStats();
+      else if (typeof cc.setDisplayStats === "function") cc.setDisplayStats(false);
+    } catch (error) {
+      /* 版本差异、字段不在：内置统计留着，指标照常显示 */
+    }
+  }
+
+  /** 取不到就画 —，不要拿 0 冒充。 */
+  function metricValue(value, digits, suffix) {
+    if (typeof value !== "number" || !isFinite(value)) return "—";
+    return (digits === 0 ? String(Math.round(value)) : value.toFixed(digits)) + (suffix || "");
+  }
+
+  function deviceOf(engine) {
+    try {
+      return engine.cc.director.root.device;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** 一行指标，顺序照抄内置统计：取不到的项单独画 —。 */
+  function metricsText(engine) {
+    var device = engine === null ? null : deviceOf(engine);
+    var memory = device === null ? null : device.memoryStatus;
+    var toMb = function (bytes) {
+      return typeof bytes === "number" && isFinite(bytes) ? bytes / (1024 * 1024) : undefined;
+    };
+    var pick = function (name) {
+      if (device === null) return undefined;
+      var value = device[name];
+      return typeof value === "number" ? value : undefined;
+    };
+    var fps = engine !== null && agent.fps > 0 ? agent.fps : undefined;
+    return [
+      "FPS " + metricValue(fps, 0),
+      "Draw " + metricValue(pick("numDrawCalls"), 0),
+      "Disp " + metricValue(pick("numDispatches"), 0),
+      "Frame " + metricValue(perf.frameMs, 1, "ms"),
+      "Inst " + metricValue(pick("numInstances"), 0),
+      "Tri " + metricValue(pick("numTris"), 0),
+      "Logic " + metricValue(perf.logicMs, 1, "ms"),
+      "Phys " + metricValue(perf.physicsMs, 1, "ms"),
+      "Render " + metricValue(perf.renderMs, 1, "ms"),
+      "Present " + metricValue(perf.presentMs, 1, "ms"),
+      "Tex " + metricValue(toMb(memory === null ? undefined : memory.textureSize), 1, "M"),
+      "Buf " + metricValue(toMb(memory === null ? undefined : memory.bufferSize), 1, "M")
+    ].join(" · ");
+  }
+
+  function refreshMetrics() {
+    var engine = activeEngine();
+    if (engine !== null) hideBuiltinStats(engine.cc);
+    var text = metricsText(engine);
+    if (metricsEl.textContent !== text) metricsEl.textContent = text;
+    if (metricsEl.getAttribute("title") !== text) metricsEl.setAttribute("title", text);
   }
 
   // ---------------------------------------------------------------- dual frame
@@ -914,6 +1037,7 @@ const SCRIPT = `
     // 新帧里的游戏是从头开始的：上一帧攒下的截图和待截图标记都不再作数。
     agent.shot = null;
     agent.wantShot = false;
+    resetPerf();
     waitScene();
   }
 
@@ -1692,10 +1816,48 @@ const SCRIPT = `
         /* 只读就不管 */
       }
     });
+    // 阶段耗时：与内置统计同一套口径（frame = before_update → after_draw，
+    // logic = before_update → after_update，render = before_draw → after_render，
+    // present = after_render → after_draw）。常量名照抄 Director，缺失时用字面量。
+    var stageName = function (constant, fallback) {
+      if (cc.Director !== undefined && cc.Director !== null && typeof cc.Director[constant] === "string") {
+        return cc.Director[constant];
+      }
+      return fallback;
+    };
+    try {
+      cc.director.on(stageName("EVENT_BEFORE_UPDATE", "director_before_update"), function () {
+        var now = performance.now();
+        perf.frameAt = now;
+        perf.logicAt = now;
+      });
+      cc.director.on(stageName("EVENT_AFTER_UPDATE", "director_after_update"), function () {
+        if (perf.logicAt > 0) perf.logicMs = performance.now() - perf.logicAt;
+      });
+      cc.director.on(stageName("EVENT_BEFORE_PHYSICS", "director_before_physics"), function () {
+        perf.physicsAt = performance.now();
+      });
+      cc.director.on(stageName("EVENT_AFTER_PHYSICS", "director_after_physics"), function () {
+        if (perf.physicsAt > 0) perf.physicsMs = performance.now() - perf.physicsAt;
+      });
+      cc.director.on(stageName("EVENT_BEFORE_DRAW", "director_before_draw"), function () {
+        perf.renderAt = performance.now();
+      });
+      cc.director.on(stageName("EVENT_AFTER_RENDER", "director_after_render"), function () {
+        var now = performance.now();
+        if (perf.renderAt > 0) perf.renderMs = now - perf.renderAt;
+        perf.presentAt = now;
+      });
+    } catch (error) {
+      /* 阶段事件缺失：对应项保持 — */
+    }
     // 实测这个值是 "director_after_draw"；cc.Director 上读不到时直接用字面量。
     var afterDraw = cc.Director !== undefined && cc.Director !== null ? cc.Director.EVENT_AFTER_DRAW : "director_after_draw";
     try {
       cc.director.on(afterDraw, function () {
+        var drawnAt = performance.now();
+        if (perf.frameAt > 0) perf.frameMs = drawnAt - perf.frameAt;
+        if (perf.presentAt > 0) perf.presentMs = drawnAt - perf.presentAt;
         agent.frames += 1;
         var now = Date.now();
         if (now - agent.fpsAt >= 1000) {
@@ -2002,6 +2164,10 @@ const SCRIPT = `
     new ResizeObserver(fitStage).observe(screen);
   }
   setStatus("ready", "__READY__");
+  // 500ms 一次：与内置统计的 500ms 平均窗口同量级，也顺便兜住"游戏自己又打开统计"
+  // 和换帧后新引擎的情况。
+  refreshMetrics();
+  setInterval(refreshMetrics, 500);
   loadFirst(bust());
   connect();
 
@@ -2116,6 +2282,7 @@ ${STYLE}
 <div class="cw-status" id="cw-status" data-state="ready">
   <span class="cw-dot" id="cw-dot" data-state="ready"></span>
   <span id="cw-status-text">${attr(text.ready)}</span>
+  <span class="cw-metrics" id="cw-metrics">—</span>
   <span class="cw-spacer"></span>
   <span class="cw-agent-chip" id="cw-agent-chip" data-on="false">
     <span>${attr(text.agentChip)}</span>
