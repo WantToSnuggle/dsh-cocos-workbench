@@ -190,7 +190,8 @@ window.__ModuleLoader__.load({
       '.cw-agent-lock { position: absolute; inset: 0; z-index: 5; cursor: not-allowed; }',
       '.cw-agent-banner { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 12%, transparent); font-size: 12px; flex: 0 0 auto; flex-wrap: wrap; cursor: default; transition: background 160ms ease; }',
       '.cw-agent-banner[data-flash="true"] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 30%, transparent); }',
-      '.cw-agent-note { opacity: .7; }',
+      // 说明文字走 secondary 层级：和按钮禁用态的 opacity 语义不同，这里只是「次要正文」。
+      '.cw-agent-note { color: var(--dsw-alias-label-secondary, inherit); }',
       '.cw-dot-agent { background: var(--dsw-alias-state-warn-primary, #d99a2b); }',
       // 唯一的出口要一眼看到：中性实底（cw-btn-primary）加一圈琥珀边。
       '.cw-agent-stop { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d99a2b) 80%, transparent); font-weight: 600; }',
@@ -204,16 +205,28 @@ window.__ModuleLoader__.load({
       '.cw-details > summary { cursor: pointer; opacity: .75; }',
       '.cw-details[open] > summary { margin-bottom: 6px; }',
       '.cw-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
-      '.cw-title-dim { font-weight: 400; opacity: .6; }',
+      // 文本层级只用语义 token 表达（primary / secondary / caption），不再靠 opacity 压暗：
+      // opacity 会把字色和背景一起变淡，宿主换主题时同一层级读出来的对比度并不一致。
+      '.cw-title-dim { font-weight: 400; color: var(--dsw-alias-label-secondary, inherit); }',
       '.cw-spacer { flex: 1 1 auto; min-width: 8px; }',
       '.cw-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }',
       '.cw-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
+      // 主 CTA 的悬停要留在品牌色系里：基规则的中性悬停底会把淡底刷掉，所以单独加深。
+      '.cw-btn-run:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 22%, transparent); }',
       '.cw-btn:disabled { opacity: .45; cursor: default; }',
       '.cw-btn-primary { border-color: transparent; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.22)); }',
+      // 「▶ 运行」的主 CTA：品牌色淡底 + 同色描边 + 同色文字，和标签下划线、开关轨道同源。
+      // 只给这一个按钮用，其它 cw-btn-primary（关闭、跳过等）保持中性，免得侧栏里出现一堆彩块。
+      // 兜底不用 currentColor：本规则要改 color，在 color-mix 里引用它会取到自己。
+      '.cw-btn-run { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); font-weight: 600; }',
       '.cw-btn-sm { height: 24px; padding: 0 8px; font-size: 12px; }',
       '.cw-tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; }',
+      // 标签的下边框不压容器分界线：两条线上下紧贴但各自独立，激活时是「主题色下划线」
+      // 紧挨「灰色分界线」，不会糊成一条粗线。
       '.cw-tab { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: inherit; font: inherit; cursor: pointer; opacity: .65; }',
-      '.cw-tab-on { opacity: 1; border-bottom-color: currentColor; }',
+      // 激活态：文字与下划线一起切到 brand-primary，与开态开关轨道同一个主题色；
+      // 兜底用 currentColor 保证主题没定义该 token 时仍能看见。
+      '.cw-tab-on { opacity: 1; color: var(--dsw-alias-brand-primary, currentColor); border-bottom-color: var(--dsw-alias-brand-primary, currentColor); }',
       '.cw-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px; }',
       // A flush body holds the preview iframe, so it must be a flex column of
       // its own. Without that context the child `.cw-frame` has `flex: 1 1 auto`
@@ -224,11 +237,16 @@ window.__ModuleLoader__.load({
       '.cw-label { display: inline-flex; align-items: center; gap: 6px; opacity: .8; min-width: 76px; }',
       '.cw-input { height: 26px; width: 92px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; font: inherit; }',
       '.cw-select { height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; font: inherit; }',
+      // 原生 <select> 的弹出列表由浏览器独立绘制，不继承 .cw-select 的透明底与文字色：
+      // Chromium 在 Windows 上默认铺系统白底，而文字色仍按深色主题取浅色，
+      // 结果未选中的选项成了白底浅字，几乎看不清。给 option 显式指定 DSH 的
+      // 层级底色和正文色，弹出列表才会跟着当前主题一起变。
+      '.cw-select option { background-color: var(--dsw-alias-bg-layer-2, #ffffff); color: var(--dsw-alias-label-primary, #000000); }',
       '.cw-select:disabled { opacity: .45; cursor: default; }',
       '.cw-fieldset { border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); border-radius: 8px; padding: 12px; margin: 0 0 14px; }',
-      '.cw-legend { padding: 0 6px; font-size: 12px; opacity: .7; }',
+      '.cw-legend { padding: 0 6px; font-size: 12px; color: var(--dsw-alias-label-secondary, inherit); }',
       '.cw-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12px; }',
-      '.cw-kv-k { opacity: .6; }',
+      '.cw-kv-k { color: var(--dsw-alias-label-secondary, inherit); }',
       '.cw-kv-v { word-break: break-all; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); }',
       // 状态条永远贴底：上面没有撑满高度的正文时（关闭态）也如此。
       '.cw-status { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); font-size: 12px; opacity: .85; flex: 0 0 auto; flex-wrap: wrap; margin-top: auto; }',
@@ -237,17 +255,23 @@ window.__ModuleLoader__.load({
       '.cw-dot-ready { background: var(--dsw-alias-state-success-primary, #3aa76d); }',
       '.cw-dot-failed { background: var(--dsw-alias-state-error-primary, #d9534f); }',
       '.cw-err { border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 10%, transparent); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; }',
-      '.cw-err-code { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); opacity: .8; margin-right: 6px; }',
-      '.cw-err-hint { margin-top: 4px; opacity: .75; }',
+      '.cw-err-code { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); color: var(--dsw-alias-state-error-primary, inherit); margin-right: 6px; }',
+      // 错误详情：标题行是错误态红，hint 退到 secondary；markdown 记忆区另起 .cw-md。
+      // 两条规则分工：.cw-err-hint 只管外边距（:796/:3134/:3139 那三处是纯文字，不套 .cw-md）；
+      // 叠在渲染区上时（div.cw-md.cw-err-hint）颜色必须由 .cw-md.cw-err-hint 决定——
+      // 特异性 (0,2,0) 才压得过后面的 `.cw-md`，否则同特异性下 .cw-md 靠顺序胜出，
+      // hint 会继承 label-primary，浅色主题里比 error.message 还亮，层级整个颠倒。
+      '.cw-err-hint { margin-top: 4px; }',
+      '.cw-md.cw-err-hint { color: var(--dsw-alias-label-secondary, inherit); }',
       '.cw-tree { font-size: 12px; }',
       '.cw-node { display: flex; align-items: center; gap: 6px; height: 24px; padding-right: 8px; border-radius: 4px; cursor: default; }',
       '.cw-node:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
       '.cw-node-dir { cursor: pointer; }',
       '.cw-caret { width: 12px; flex: 0 0 auto; opacity: .6; font-size: 10px; text-align: center; }',
       '.cw-node-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-      '.cw-node-size { opacity: .55; font-variant-numeric: tabular-nums; white-space: nowrap; }',
+      '.cw-node-size { color: var(--dsw-alias-label-caption, inherit); font-variant-numeric: tabular-nums; white-space: nowrap; }',
       '.cw-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); opacity: .75; white-space: nowrap; }',
-      '.cw-meta { opacity: .45; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); white-space: nowrap; }',
+      '.cw-meta { color: var(--dsw-alias-label-caption, inherit); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); white-space: nowrap; }',
       '.cw-split { display: flex; min-height: 0; height: 100%; }',
       '.cw-split-tree { flex: 1 1 55%; min-width: 0; overflow: auto; }',
       '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
@@ -276,8 +300,8 @@ window.__ModuleLoader__.load({
       // 构建失败卡排在手机壳上方时自己滚动，不把壳整个挤出画面。
       '.cw-game-note { flex: 0 0 auto; max-height: 45%; overflow: auto; padding: 12px 14px 0; }',
       '.cw-mono { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 0; max-height: 220px; overflow: auto; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.1)); border-radius: 6px; padding: 8px; }',
-      '.cw-hint { opacity: .6; font-size: 12px; }',
-      '.cw-empty { opacity: .55; font-size: 12px; padding: 12px 0; }',
+      '.cw-hint { color: var(--dsw-alias-label-secondary, inherit); font-size: 12px; }',
+      '.cw-empty { color: var(--dsw-alias-label-secondary, inherit); font-size: 12px; padding: 12px 0; }',
       // Project picker. One component serves the top bar's 切换 strip and the
       // empty state, so the rules are shared: a column of rows, each row a
       // button that names the project and dims the path inside the workspace.
@@ -288,8 +312,8 @@ window.__ModuleLoader__.load({
       '.cw-pick-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
       '.cw-pick-row:disabled { opacity: .45; cursor: default; }',
       '.cw-pick-name { font-weight: 600; white-space: nowrap; }',
-      '.cw-pick-ver { opacity: .6; font-size: 11px; white-space: nowrap; }',
-      '.cw-pick-path { flex: 1 1 auto; opacity: .5; font-size: 11px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-pick-ver { color: var(--dsw-alias-label-caption, inherit); font-size: 11px; white-space: nowrap; }',
+      '.cw-pick-path { flex: 1 1 auto; color: var(--dsw-alias-label-caption, inherit); font-size: 11px; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
       // Cocos AI 工具开关：面板最上面一条常驻 bar，是整个工作台的总闸。关闭态是一张
       // 淡琥珀色的卡片——默认关闭时，用户得先知道「工具去哪了」；开启态没有底色，收成
       // 一行，不跟正文抢注意力。颜色全部取自宿主语义 token：边框用 border、正文用
@@ -306,24 +330,64 @@ window.__ModuleLoader__.load({
       // 构建日志折在进度行下面时占满一行。
       '.cw-runline-log { flex: 1 1 100%; }',
       '.cw-tools-text { flex: 1 1 200px; min-width: 0; font-size: 12px; line-height: 1.5; }',
-      '.cw-tools-title { font-weight: 600; font-size: 13px; }',
+      // 标题必须是真正的 h3，而且这里【不能】写 color。
+      // DSH 宿主没有 markdown 标题语义 token，标题色只存在于主题插件的元素级规则里：
+      //   插件 CSS_RULES: 'body h1,body h2,…,body h6' { color: markdownHeading }
+      // 该规则特异性只有 (0,0,2)；只要给 .cw-tools-title 写上任何 color（哪怕 inherit），
+      // 类选择器 (0,1,0) 就会把它整条压掉，标题就再也不跟皮肤走了。
+      // 所以颜色全部交给插件那条元素规则，这里只锁字号字重。
+      // 未装主题插件时标题继承正文色，退化成纯字重层级——这是刻意的降级。
+      '.cw-tools-title { margin: 0; font-weight: 600; font-size: 13px; line-height: 1.4; }',
       // 开启态那一行右端还要放下「项目：」下拉框，所以文字块不再撑满；侧栏窄到放不下时
       // 项目下拉通常会换到第二行，开关跟着标题留在上面。
       '.cw-tools[data-cw-tools="on"] .cw-tools-text { flex: 0 1 auto; }',
       // 顶栏右端的项目下拉框。只列项目名，名字过长时省略，完整路径在悬浮提示里。
       '.cw-proj { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }',
       '.cw-proj-select { max-width: 200px; min-width: 0; text-overflow: ellipsis; }',
-      '.cw-tools-sub { opacity: .75; word-break: break-all; }',
-      '.cw-tools-path { opacity: .5; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; }',
+      '.cw-tools-sub { color: var(--dsw-alias-label-secondary, inherit); word-break: break-all; }',
+      '.cw-tools-path { color: var(--dsw-alias-label-caption, inherit); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; }',
       // 开关本体是一个带 role="switch" 的按钮；`aria-checked` 承载状态，读屏软件
       // 不必去解析文案。
-      '.cw-switch { position: relative; display: inline-flex; align-items: center; height: 20px; width: 36px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); background: transparent; color: inherit; cursor: pointer; padding: 0; flex: 0 0 auto; }',
-      '.cw-switch[aria-checked="true"] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3aa76d) 45%, transparent); border-color: transparent; }',
+      // 关态轨道用 border-l2 实心，开态切到 brand-primary —— 后者由主题决定（宿主原生是
+      // 黑/白，dsh-opencode-palette 之类皮肤会把它换成该主题的主色），所以开关颜色跟着
+      // 主题走，不再写死某个状态色。
+      '.cw-switch { position: relative; display: inline-flex; align-items: center; height: 20px; width: 36px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28)); background: var(--dsw-alias-border-l2, rgba(128,128,128,.28)); color: inherit; cursor: pointer; padding: 0; flex: 0 0 auto; transition: background-color .18s ease, border-color .18s ease; }',
+      '.cw-switch[aria-checked="true"] { background: var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)); border-color: var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)); }',
       '.cw-switch:disabled { opacity: .45; cursor: default; }',
-      '.cw-switch-knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: currentColor; opacity: .85; transition: left .15s ease; }',
+      // 滑块必须与轨道形成反色：不能像参考实现那样写 #fff —— 宿主原生暗色主题的
+      // brand-primary 本身就接近白色，白滑块会整个糊进轨道里。label-primary-inverted
+      // 是「压在 label-primary 上的反色」，亮色主题下取白、暗色主题下取深，正好对得上。
+      '.cw-switch-knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--dsw-alias-label-primary-inverted, #fff); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: left .18s ease; }',
       '.cw-switch[aria-checked="true"] .cw-switch-knob { left: 18px; }',
       '.cw-tools .cw-err { flex: 1 1 100%; margin-bottom: 0; }',
       '.cw-tools-note { flex: 1 1 100%; }',
+      // markdown 渲染区（`.cw-md`）：面板里唯一「有层次」的文本块。六类元素各自落到
+      // 不同语义层级而不是靠 opacity 压暗——标题与 strong 用 label-primary，em 与引用
+      // 用 label-secondary，引用左边框用 label-caption，行内代码用 markdown-inline-code
+      // 底色，链接用 link。全部带 inherit / transparent 兜底，宿主换主题时同一段文字直接变。
+      '.cw-md { font-size: 12px; line-height: 1.65; color: var(--dsw-alias-label-primary, inherit); overflow-wrap: anywhere; }',
+      '.cw-md > :first-child { margin-top: 0; }',
+      '.cw-md > :last-child { margin-bottom: 0; }',
+      '.cw-md p { margin: 0 0 8px; }',
+      // 标题保留字号阶梯：h1 最大且最粗，往后递减，四级的字重仍高于正文。
+      '.cw-md h1, .cw-md h2, .cw-md h3, .cw-md h4 { margin: 12px 0 6px; line-height: 1.35; font-weight: 600; color: var(--dsw-alias-label-primary, inherit); }',
+      '.cw-md h1 { font-size: 16px; font-weight: 700; }',
+      '.cw-md h2 { font-size: 14px; font-weight: 700; }',
+      '.cw-md h3 { font-size: 13px; }',
+      '.cw-md h4 { font-size: 12px; }',
+      '.cw-md strong { font-weight: 600; color: var(--dsw-alias-label-primary, inherit); }',
+      '.cw-md em { font-style: italic; color: var(--dsw-alias-label-secondary, inherit); }',
+      '.cw-md blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 2px solid var(--dsw-alias-label-caption, currentColor); color: var(--dsw-alias-label-secondary, inherit); }',
+      // 行内代码用宿主专门给 markdown 代码的字体 token（asar 里 defs=3 真实存在）；
+      // 它没定义时退到面板一贯的等宽 token，再退到系统等宽字体，三级别都不会掉成衬线。
+      '.cw-md code { font-family: var(--dsw-font-markdown-code-font-family, var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)); font-size: 11px; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1, transparent); background: var(--dsw-alias-markdown-inline-code, transparent); }',
+      // 代码块与构建日志同一个底色来源，但它自己是一条 markdown 元素，不跟 .cw-mono 抢样式。
+      '.cw-md pre { margin: 8px 0; padding: 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, transparent); background: var(--dsw-alias-markdown-code-block, transparent); overflow: auto; max-height: 220px; }',
+      '.cw-md pre code { padding: 0; border: 0; background: transparent; white-space: pre-wrap; word-break: break-all; }',
+      '.cw-md a { color: var(--dsw-alias-link, currentColor); text-decoration: underline; text-underline-offset: 2px; }',
+      '.cw-md ul, .cw-md ol { margin: 0 0 8px; padding-left: 20px; }',
+      '.cw-md li { margin: 2px 0; }',
+      '.cw-md hr { border: 0; border-top: 1px solid var(--dsw-alias-border-l1, transparent); margin: 10px 0; }',
       // Narrow side pane: stack the resource tree above its preview, give form
       // inputs room to shrink, and reclaim horizontal padding. `.cw-body-flush`
       // and `.cw-frame` are intentionally untouched: they form the flex chain
@@ -507,6 +571,249 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------------
+    // markdown 渲染。
+    //
+    // 面板的说明文字要分层次（标题、加粗、引用、行内代码、链接），但 client builtin 里
+    // 没有 markdown 库，也不该为几段提示再拉一个依赖进来。这里的做法是：
+    //   - 只解析面板自己会写的那一小撮语法，遇到不懂的字符原样吐出去；
+    //   - 一律用 `h()` 构造元素，绝不拼 HTML 字符串（没有 innerHTML，也就没有注入面）；
+    //   - 任何畸形输入（未闭合的 ** / 反引号 / ``` 代码块、超长单行、深层嵌套）都必须
+    //     走完而不抛异常、不死循环——渲染失败会让整块面板变白，比少画几层严重得多。
+    // -----------------------------------------------------------------------
+
+    /** markdown 源文本上界：超出部分截断，避免一段超长文本撑出上万节点。 */
+    const MARKDOWN_MAX_CHARS = 20000
+
+    /** 行内嵌套的上限；超过之后剩下的标记按字面量处理，递归不会打穿。 */
+    const MARKDOWN_MAX_DEPTH = 8
+
+    /**
+     * 链接白名单：只放行明确安全的协议。
+     *
+     * 面板拿到的 hint 有一部分来自 Host 的错误信息，`javascript:` 之类的链接一旦被当成
+     * `<a href>` 渲染就是一个可点的执行入口，所以不放行的 scheme 直接退化成纯文字。
+     */
+    function isSafeMarkdownUrl(url) {
+      const lowered = String(url).replace(/[\u0000-\u0020]/g, '').toLowerCase()
+      if (lowered === '') return false
+      const scheme = /^([a-z][a-z0-9+.-]*):/.exec(lowered)
+      if (scheme === null) return true
+      return ['http', 'https', 'mailto'].indexOf(scheme[1]) !== -1
+    }
+
+    /**
+     * 行内标记：`code`、**strong**、*em*、[text](url)，以及反斜杠转义。
+     *
+     * 逐字符扫描而不是用正则：未闭合的标记在这里天然退化成字面量（用户看到的是自己
+     * 写的星号），不会像贪婪正则那样把后半段文字整段吃掉。
+     */
+    function renderInline(source, keyPrefix, depth) {
+      const text = typeof source === 'string' ? source : ''
+      const level = typeof depth === 'number' ? depth : 0
+      const prefix = typeof keyPrefix === 'string' ? keyPrefix : 'md'
+      let seq = 0
+      const nodes = []
+      let buffer = ''
+      let index = 0
+      const nextKey = tag => prefix + ':' + tag + seq++
+      const flush = () => {
+        if (buffer !== '') {
+          nodes.push(buffer)
+          buffer = ''
+        }
+      }
+      while (index < text.length) {
+        const rest = text.slice(index)
+        // 转义只在后面还有字符时生效；末尾的单个反斜杠原样保留。
+        if (rest.charAt(0) === '\\' && rest.length > 1) {
+          buffer += rest.charAt(1)
+          index += 2
+          continue
+        }
+        // 行内代码优先：代码里的星号和方括号都是字面量。
+        if (rest.charAt(0) === '`') {
+          const end = rest.indexOf('`', 1)
+          if (end > 1) {
+            flush()
+            nodes.push(h('code', { key: nextKey('c') }, rest.slice(1, end)))
+            index += end + 1
+            continue
+          }
+        }
+        if (level < MARKDOWN_MAX_DEPTH && rest.slice(0, 2) === '**') {
+          const end = rest.indexOf('**', 2)
+          if (end > 2) {
+            flush()
+            const inner = renderInline(rest.slice(2, end), nextKey('b'), level + 1)
+            nodes.push(h('strong', { key: nextKey('sb') }, inner))
+            index += end + 2
+            continue
+          }
+        }
+        if (level < MARKDOWN_MAX_DEPTH && rest.charAt(0) === '*') {
+          const end = rest.indexOf('*', 1)
+          if (end > 1) {
+            flush()
+            const inner = renderInline(rest.slice(1, end), nextKey('i'), level + 1)
+            nodes.push(h('em', { key: nextKey('si') }, inner))
+            index += end + 1
+            continue
+          }
+        }
+        if (rest.charAt(0) === '[') {
+          const close = rest.indexOf(']')
+          if (close > 1 && rest.charAt(close + 1) === '(') {
+            const end = rest.indexOf(')', close + 2)
+            if (end > close + 2) {
+              const label = rest.slice(1, close)
+              const url = rest.slice(close + 2, end).trim()
+              if (isSafeMarkdownUrl(url)) {
+                flush()
+                const inner = renderInline(label, nextKey('a'), level + 1)
+                nodes.push(h('a', {
+                  key: nextKey('sa'),
+                  href: url,
+                  target: '_blank',
+                  rel: 'noreferrer noopener',
+                }, inner))
+                index += end + 1
+                continue
+              }
+            }
+          }
+        }
+        buffer += rest.charAt(0)
+        index += 1
+      }
+      flush()
+      return nodes
+    }
+
+    /** 这一行是否会开启一个新的块级元素（段落遇到它就要收尾）。 */
+    function isMarkdownBlockStart(line) {
+      return /^\s*```/.test(line)
+        || /^\s{0,3}#{1,4}\s+/.test(line)
+        || /^\s{0,3}>/.test(line)
+        || /^\s*(?:[-*+]|\d+\.)\s+/.test(line)
+        || /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)
+    }
+
+    /**
+     * 把一小段 markdown 渲染成 `div.cw-md` 里的 React 元素树。
+     *
+     * 支持的块级语法：`#`~`####` 标题、段落、`>` 引用、`-`/`*`/`+` 与 `1.` 列表、
+     * ``` 代码块、`---` 分隔线；行内语法见 `renderInline`。未闭合的代码块吃到文末，
+     * 未闭合的行内标记按字面量保留——两种都是「用户少打了几个字符」，不该变成一个错误。
+     *
+     * 实测的降级行为（不是理想行为，是刻意不做的取舍；写在这里免得后来者当成 bug 去修）：
+     * - 引用块内的列表不解析：`"> 引用\n> - a\n> - b"` 合并成单个 blockquote，正文是
+     *   「引用 - a - b」，不产出 ul。引用只剥一层 `>` 再当行内文本排版，不为它另开块级解析。
+     * - 嵌套引用 `>>` 退化为字面量：只剥一层标记，多出来的 `>` 原样留在文字里。
+     * - 未闭合的 ``` fence 一直吃到文末：后面的标题、正文会整段被吞进同一个 pre。
+     *   这是「少打一个 fence」的自然结果，比把它当段落拆开更好解释。
+     *
+     * 第二个参数是给根节点补的额外属性（例如外边距），这样调用处不需要再套一层同样的
+     * `.cw-md`，避免 `.cw-md > :first-child` 这类结构选择器被多套一层打断。
+     */
+    function renderMarkdown(text, extraProps) {
+      const extra = extraProps || {}
+      // `cw-md` 始终在类名里：调用处只追加自己的类（例如 cw-err-hint 的外边距），
+      // 不会因为传了 className 就把作用域样式整个顶掉。
+      const root = Object.assign({}, extra, {
+        className: extra.className === undefined ? 'cw-md' : 'cw-md ' + extra.className,
+      })
+      if (typeof text !== 'string' || text === '') return h('div', root)
+      const source = text.length > MARKDOWN_MAX_CHARS
+        ? text.slice(0, MARKDOWN_MAX_CHARS) + '\n\n（内容过长，后面的部分没有渲染）'
+        : text
+      const lines = source.replace(/\r\n?/g, '\n').split('\n')
+      const blocks = []
+      let seq = 0
+      let index = 0
+      const key = () => 'md-b' + seq++
+      while (index < lines.length) {
+        const line = lines[index]
+        const before = index
+
+        if (/^\s*$/.test(line)) {
+          index += 1
+          continue
+        }
+
+        // 代码块：吃到闭合的 ``` 或文末；内容原样保留（不解析里面的任何标记）。
+        if (/^\s*```/.test(line)) {
+          const body = []
+          index += 1
+          while (index < lines.length && !/^\s*```/.test(lines[index])) {
+            body.push(lines[index])
+            index += 1
+          }
+          if (index < lines.length) index += 1
+          blocks.push(h('pre', { key: key() }, h('code', null, body.join('\n'))))
+          continue
+        }
+
+        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+          blocks.push(h('hr', { key: key() }))
+          index += 1
+          continue
+        }
+
+        const heading = /^\s{0,3}(#{1,4})\s+(.*)$/.exec(line)
+        if (heading !== null) {
+          const level = heading[1].length
+          blocks.push(h('h' + level, { key: key() }, renderInline(heading[2].trim(), 'md-h' + seq)))
+          seq += 1
+          index += 1
+          continue
+        }
+
+        // 引用：连续的 > 行合成一段，行间换行保留成一个空格（markdown 的软换行）。
+        if (/^\s{0,3}>/.test(line)) {
+          const quoted = []
+          while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
+            quoted.push(lines[index].replace(/^\s{0,3}>\s?/, ''))
+            index += 1
+          }
+          blocks.push(h('blockquote', { key: key() }, renderInline(quoted.join(' '), 'md-q' + seq)))
+          seq += 1
+          continue
+        }
+
+        // 列表：从首行标记决定是有序还是无序；两种标记混排时按首行归类。
+        if (/^\s*(?:[-*+]|\d+\.)\s+/.test(line)) {
+          const ordered = /^\s*\d+\.\s+/.test(line)
+          const items = []
+          while (index < lines.length) {
+            const item = /^\s*(?:[-*+]|\d+\.)\s+(.*)$/.exec(lines[index])
+            if (item === null) break
+            items.push(item[1])
+            index += 1
+          }
+          const tag = ordered ? 'ol' : 'ul'
+          blocks.push(h(tag, { key: key() }, items.map((itemText, itemIndex) =>
+            h('li', { key: 'md-li' + seq + '-' + itemIndex }, renderInline(itemText, 'md-li' + seq + '-' + itemIndex))))
+          )
+          seq += 1
+          continue
+        }
+
+        // 段落：吃到空行或下一个块级开头；至少吃掉当前行，保证 index 一定前进。
+        const paragraph = []
+        while (index < lines.length) {
+          if (/^\s*$/.test(lines[index])) break
+          if (index > before && isMarkdownBlockStart(lines[index])) break
+          paragraph.push(lines[index])
+          index += 1
+        }
+        if (index === before) index += 1
+        blocks.push(h('p', { key: key() }, renderInline(paragraph.join(' '), 'md-p' + seq)))
+        seq += 1
+      }
+      return h('div', root, blocks)
+    }
+
+    // -----------------------------------------------------------------------
     // Small presentational pieces.
     // -----------------------------------------------------------------------
 
@@ -521,7 +828,11 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cw-err-code' }, error.code || 'error'),
           h('span', null, error.message || String(error)),
         ),
-        error.hint ? h('div', { className: 'cw-err-hint' }, error.hint) : null,
+        // hint 是「下一步做什么」，Host 的文案里常带 `代码`、**重点** 和链接；
+        // 交给 renderMarkdown，让下一步读起来有层次。类名由 renderMarkdown 合并成
+        // `cw-md cw-err-hint`：外边距走 .cw-err-hint，颜色层级走 .cw-md.cw-err-hint
+        // （secondary），两者分工见样式表里那条注释。
+        error.hint ? renderMarkdown(String(error.hint), { className: 'cw-err-hint' }) : null,
         props.onDismiss
           ? h('div', { className: 'cw-err-hint' },
             h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: props.onDismiss }, '关闭'))
@@ -1723,7 +2034,7 @@ window.__ModuleLoader__.load({
           // 放进悬浮提示。关闭态它是开之前要看的信息，照常显示。
           title: on && hasCwd ? tools.cwd : null,
         },
-          h('div', { className: 'cw-tools-title' }, t('toolsTitle')),
+          h('h3', { className: 'cw-tools-title' }, t('toolsTitle')),
           h('div', { className: 'cw-tools-sub' },
             blocked
               ? t('toolsNoWorkspace') + (reason === '' ? '' : ' ' + reason)
@@ -2517,18 +2828,21 @@ window.__ModuleLoader__.load({
       // Computed once and reused: the guide sentence and whether 创建项目 is
       // clickable both key off the same answer.
       const missing = missingHalves(state)
+      // 引导文案走 markdown：这里唯一要强调的是「下一步」这四个字，其余保持正文层级。
       const environmentHint = missing.length === 0
-        ? '引擎和 CLI 已经探测到了，项目还差一步：'
+        ? '引擎和 CLI 已经探测到了，**项目还差一步**：'
         // 缺什么、装在哪里，紧跟在下面的环境卡里已经说了一遍（还带着安装按钮）；
         // 这里只交代先后顺序，不重复那两句。
-        : '环境还没装好：先在下面的环境卡里让 agent 安装，装好之后项目还差一步：'
+        : '环境还没装好：先在下面的环境卡里让 agent 安装，装好之后**项目还差一步**：'
       const toolsView = state.tools
       const cwd = toolsView !== null && toolsView !== undefined && typeof toolsView.cwd === 'string'
         ? toolsView.cwd
         : null
       return h('div', { className: 'cw-body' },
         h('div', { className: 'cw-title' }, '未选择项目'),
-        h('div', { className: 'cw-hint', style: { margin: '4px 0 12px' } }, environmentHint),
+        // 这段是整页的「下一步」，也是 markdown 渲染区在正常状态下的入口。
+        // 外边距交给 renderMarkdown 的 extraProps，避免多套一层 .cw-md 打断结构选择器。
+        renderMarkdown(environmentHint, { style: { margin: '4px 0 12px' } }),
         // 「创建项目」排在「选择文件夹…」前面：新工作区里多半还没有项目，建一个新的
         // 是比翻目录更常见的下一步。环境缺件时它不可点——建项目要用到引擎。
         props.picker === undefined
@@ -2716,7 +3030,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'cw-actions' },
         h('button', {
-          className: 'cw-btn cw-btn-primary',
+          className: 'cw-btn cw-btn-primary cw-btn-run',
           type: 'button',
           disabled: busy || envMissing,
           onClick: props.onRun,
@@ -2962,6 +3276,15 @@ window.__ModuleLoader__.load({
       return h('div', null,
         h(ErrorBar, { error, onDismiss: () => setError(null) }),
         savedNote !== null ? h('div', { className: 'cw-hint', style: { marginBottom: '10px' } }, savedNote) : null,
+        // 参数页唯一的说明区，走 markdown：分辨率写进哪个文件、`debug` 影响什么，
+        // 都在这一段里分层说清，而不是散成一串同色的 .cw-hint。
+        renderMarkdown([
+          '**设计分辨率**写进 `settings/v2/packages/project.json`；改完保存后，',
+          '下一次构建与预览都按新尺寸来。',
+          '',
+          '- 宽度、高度都必须是 **320–7680** 之间的整数，只填一个不会写入。',
+          '- `debug 构建` 打开后产物不压缩，便于在浏览器里看调用栈。',
+        ].join('\n'), { style: { marginBottom: '12px' } }),
 
         h('fieldset', { className: 'cw-fieldset' },
           h('legend', { className: 'cw-legend' }, '可修改'),
