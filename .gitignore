@@ -12,3 +12,4 @@ lib/
 # CodeGraph 默认按目录名跳过 build/，但 src/build 是本仓库的源码（构建管理器与传输层），
 # 不是构建产物。这条取反是 CodeGraph 文档指定的 opt-in，把它拉回索引；对 git 是空操作。
 !src/build/
+.trae/
