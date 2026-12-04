@@ -443,6 +443,19 @@ const READ_LAN = `(() => {
   const svg = qr === null ? null : qr.querySelector('svg');
   const path = svg === null ? null : svg.querySelector('path');
   const button = document.getElementById('cw-device');
+  const metrics = document.getElementById('cw-metrics');
+  const boxOf = (node) => {
+    if (node === null) return null;
+    const r = node.getBoundingClientRect();
+    return { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) };
+  };
+  const overlaps = (a, b) => {
+    if (a === null || b === null) return false;
+    return !(a.r <= b.l || b.r <= a.l || a.b <= b.t || b.b <= a.t);
+  };
+  const metricsBox = boxOf(metrics);
+  const panelBox = boxOf(panel);
+  const statusBox = boxOf(document.getElementById('cw-status'));
   return {
     hasPanel: panel !== null,
     state: panel === null ? null : panel.getAttribute('data-state'),
@@ -456,6 +469,13 @@ const READ_LAN = `(() => {
     pathD: path === null ? 0 : (path.getAttribute('d') ?? '').length,
     hasClose: close !== null,
     pressed: button === null ? null : button.getAttribute('aria-pressed'),
+    metricCount: metrics === null ? 0 : metrics.querySelectorAll('.cw-metric').length,
+    metricsBox: metricsBox,
+    panelBox: panelBox,
+    metricsVsPanel: overlaps(metricsBox, panelBox),
+    metricsInsideStatus: metricsBox !== null && statusBox !== null
+      && metricsBox.t >= statusBox.t - 1 && metricsBox.b <= statusBox.b + 1,
+    viewportHeight: window.innerHeight,
   };
 })()`
 
@@ -1518,6 +1538,30 @@ async function main() {
       'P6. the viewBox matches the QR matrix size, not a hard-coded number',
       lanOpen.viewBox === expectedViewBox(lan.url),
       `viewBox=${lanOpen.viewBox} expected=${expectedViewBox(lan.url)} (matrix ${qrMatrix(lan.url).length} + 8)`,
+    )
+    /*
+     * 指标列平时是绝对定位、从状态条上边缘向上生长的，正好压在 LAN 面板上。
+     * 二维码是这一刻唯一要给人看的东西，所以面板一露头指标就得让位——这里量的
+     * 是两个矩形的实际相交，而不是去读某个 CSS 属性：属性对但布局错的情况太多了。
+     */
+    check(
+      'P6a. the runtime metrics do not cover the phone-link panel',
+      lanOpen.metricsVsPanel === false && lanOpen.metricsInsideStatus === true,
+      `overlap=${lanOpen.metricsVsPanel} inside=${lanOpen.metricsInsideStatus} `
+      + `metrics=[${lanOpen.metricsBox.t},${lanOpen.metricsBox.b}] panel=[${lanOpen.panelBox.t},${lanOpen.panelBox.b}]`,
+    )
+    /*
+     * 让位不等于消失：指标改成流内元素后仍要有面积、仍落在视口里。
+     * 只判「有内容」不够——把 max-width 写错成 0 时元素还在 DOM 里，但一个像素都不占。
+     */
+    check(
+      'P6b. the metrics still take space on screen while the panel is open',
+      lanOpen.metricCount > 0
+        && lanOpen.metricsBox.r > lanOpen.metricsBox.l
+        && lanOpen.metricsBox.b > lanOpen.metricsBox.t
+        && lanOpen.metricsBox.b <= lanOpen.viewportHeight,
+      `count=${lanOpen.metricCount} box=[${lanOpen.metricsBox.l},${lanOpen.metricsBox.t},`
+      + `${lanOpen.metricsBox.r},${lanOpen.metricsBox.b}] viewport=${lanOpen.viewportHeight}`,
     )
     check(
       'P7. the server was asked exactly once',

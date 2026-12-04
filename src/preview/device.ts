@@ -442,6 +442,21 @@ body {
   line-height: 15px;
 }
 /*
+ * LAN 面板可见时指标列让位。
+ *
+ * 二维码是这一刻唯一要给人看的东西，而指标列是绝对定位向上生长的，正好压在它上面。
+ * 改成流内元素后它落在状态条里、也就是 LAN 面板下方；同时转成横向换行，
+ * 否则十二行竖排会把状态条撑得很高。
+ */
+.cw-status[data-lan="true"] .cw-metrics {
+  position: static;
+  margin-bottom: 0;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  max-width: 100%;
+}
+/*
  * agent 试玩。琥珀色是 agent 的颜色：光标、轨迹、屏幕内圈和状态条角标都用它，
  * 与游戏的画面和壳原有的蓝色选中态区分开。
  */
@@ -2318,6 +2333,8 @@ const SCRIPT = `
 
   function showLan(state, title, message) {
     lanPanel.setAttribute("data-state", state);
+    // 面板一露头，指标列就得从「向上浮」切回「留在状态条里」，否则它盖住二维码。
+    statusEl.setAttribute("data-lan", state === "open" || state === "failed" ? "true" : "false");
     lanTitle.textContent = title;
     lanLink.textContent = "";
     lanLink.removeAttribute("href");
@@ -2326,6 +2343,7 @@ const SCRIPT = `
 
   function clearLan() {
     lanPanel.removeAttribute("data-state");
+    statusEl.setAttribute("data-lan", "false");
     lanTitle.textContent = "";
     lanLink.textContent = "";
     lanLink.removeAttribute("href");
@@ -2359,6 +2377,8 @@ const SCRIPT = `
           deviceBtn.removeAttribute("data-pending");
           deviceBtn.setAttribute("aria-pressed", "true");
           lanPanel.setAttribute("data-state", "open");
+          // 成功这条路径不走 showLan()，所以指标让位这一位要在这里自己置上。
+          statusEl.setAttribute("data-lan", "true");
           lanTitle.textContent = "__LAN_OPEN__";
           lanLink.textContent = body.url;
           lanLink.setAttribute("href", body.url);
@@ -2573,7 +2593,7 @@ ${STYLE}
   <div class="cw-lan-message" id="cw-lan-message"></div>
   <button type="button" class="cw-btn" id="cw-lan-close">${attr(text.lanClose)}</button>
 </div>
-<div class="cw-status" id="cw-status" data-state="ready">
+<div class="cw-status" id="cw-status" data-state="ready" data-lan="false">
   <span class="cw-dot" id="cw-dot" data-state="ready"></span>
   <span id="cw-status-text">${attr(text.ready)}</span>
   <span class="cw-metrics" id="cw-metrics">—</span>
