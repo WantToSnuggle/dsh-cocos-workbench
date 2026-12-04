@@ -1196,8 +1196,17 @@ async function main() {
 
     // 子弹数要看峰值而不是采样：子弹撞到第一块砖就没了，游戏每帧都会把死掉的滤掉，
     // 固定延时后读一次完全可能读到 0。
-    const beforeFire = await cdp.evaluate(sessionId, READ_STATE)
-    const baselineBullets = beforeFire.bullets ?? 0
+    //
+    // 基线还必须是 0：GameRoot.fire() 里有 0.32 秒冷却，而玩家上一轮操作可能已经
+    // 打出去几发还在飞。基线是 2 的时候，新子弹出生、旧子弹同时撞砖消失，总数仍是
+    // 2，peak > baseline 就漏判了（3 次里确实失败过 1 次）。先等场面清空。
+    let baselineBullets = -1
+    for (let settle = 0; settle < 40; settle++) {
+      const reading = await cdp.evaluate(sessionId, READ_STATE)
+      baselineBullets = reading.bullets ?? 0
+      if (baselineBullets === 0) break
+      await sleep(80)
+    }
     let peakBullets = baselineBullets
     await pressKey(cdp, sessionId, 'keyDown', 'KeyW', 'w', 87)
     await pressKey(cdp, sessionId, 'keyDown', 'Space', ' ', 32)

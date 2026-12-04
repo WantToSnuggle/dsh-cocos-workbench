@@ -447,12 +447,27 @@ const createButtons = (tree) => matching(tree, (node) => propIs(node, 'data-crea
 /** 开关区里的「更多」：它展开后才出现「停止引擎」。 */
 const menuTriggers = (tree) => matching(tree, (node) => node.tag === 'button' && propIs(node, 'aria-haspopup', 'true'))
 
-/** 第一个 `className` 恰为该值的元素的第一个子元素：用来断言「谁画在最上面」。 */
+/**
+ * `.cw-root` 下第一个真正承载内容的孩子：用来断言「谁画在最上面」。
+ *
+ * 根节点下面多了一层 `.cw-agent-chrome`（试玩锁定时的遮罩只盖这一层，不盖预览
+ * iframe），直接取 children[0] 会拿到那个包裹层，它本身不挂 `data-cw-tools`。
+ * 所以包裹层要被穿透一次——断言问的始终是「开关区是不是第一个内容」，
+ * 不关心包裹层是否存在。包裹层里可能有 null 占位（槽位 0 没有会话时），一并跳过。
+ */
 function firstElementChild(tree, className) {
   const parents = matching(tree, (node) => propIs(node, 'className', className))
   if (parents.length === 0) return null
-  const children = parents[0].children
-  return Array.isArray(children) && children.length > 0 ? children[0] : null
+  let node = parents[0]
+  // 最多穿透两层，防止坏树里死循环。
+  for (let depth = 0; depth < 2 && node !== null; depth++) {
+    const children = Array.isArray(node.children) ? node.children.filter((child) => child !== null && child !== undefined) : []
+    if (children.length === 0) return null
+    const head = children[0]
+    if (propIs(head, 'className', 'cw-agent-chrome')) { node = head; continue }
+    return head
+  }
+  return null
 }
 
 const switchBars = (tree) => matching(tree, (node) => typeof node.props['data-cw-tools'] === 'string')
@@ -1222,7 +1237,10 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     && typeof node.props.className === 'string' && node.props.className.split(/\s+/).includes('cw-frame'))
   const frameSrc = frames.length > 0 ? frames[0].props.src : null
   check('I.17a 运行 with a fresh build opens the live phone shell in place, under the tab row',
-    hasClass(previewing, 'cw-frame') && frames.length === 1 && frameSrc === READY.url + '__device/'
+    hasClass(previewing, 'cw-frame') && frames.length === 1
+      // 壳地址现在带 sid：同一个项目可能同时开着两个会话，两个面板各自嵌一个壳，
+      // 都连同一个预览服务器，只有带上 sid 壳才知道哪条试玩指令是自己的。
+      && frameSrc === READY.url + '__device/?sid=session-under-test'
       && !hasClass(previewing, 'cw-idle') && hasClass(previewing, 'cw-tabs'),
     `frame=${hasClass(previewing, 'cw-frame')} src=${frameSrc}`)
   const readyRows = matching(previewing, (node) => propIs(node, 'className', 'cw-actions'))
@@ -1256,7 +1274,7 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   check('I.17f 方向 = 竖屏 turns the idle shell portrait and the run loads the shell with ?orientation=portrait',
     shellsOf(facing.tree).length === 1 && shellsOf(facing.tree)[0].props['data-orientation'] === 'landscape'
       && turned !== null && shellsOf(turned).length === 1 && shellsOf(turned)[0].props['data-orientation'] === 'portrait'
-      && facingSrc === READY.url + '__device/?orientation=portrait',
+      && facingSrc === READY.url + '__device/?orientation=portrait&sid=session-under-test',
     `before=${String(shellsOf(facing.tree)[0] && shellsOf(facing.tree)[0].props['data-orientation'])} `
     + `after=${turned === null ? 'n/a' : String(shellsOf(turned)[0] && shellsOf(turned)[0].props['data-orientation'])} src=${facingSrc}`)
   // 收尾：停掉这一个预览，否则它的对账定时器会拖住进程。

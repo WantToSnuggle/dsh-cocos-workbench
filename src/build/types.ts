@@ -58,7 +58,13 @@ export interface BuildTask {
   outputDir?: string
   /** Recursive byte size of {@link outputDir}, when it could be measured. */
   sizeBytes?: number
-  /** `custom.previewUrl` from the build result, when the platform reports one. */
+  /**
+   * `custom.previewUrl` from the build result, when the platform reports one.
+   *
+   * This is the Cocos editor's own preview server, not something this plugin
+   * serves: never hand it to a model as "the preview URL". Serving the output
+   * is a separate `cocos_preview` call.
+   */
   previewUrl?: string
   /** Builder exit code (0/32/34/36/37/38/50), when one was reported. */
   exitCode?: number

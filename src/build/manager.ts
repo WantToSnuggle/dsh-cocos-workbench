@@ -387,7 +387,10 @@ export function formatNotice(task: BuildTask): string {
     const size = task.sizeBytes === undefined ? 'unknown' : `${formatBytes(task.sizeBytes)} (${task.sizeBytes} bytes)`
     lines.push(`size: ${size}`)
     lines.push(`duration: ${formatDuration(task.durationMs ?? 0)}`)
-    if (task.previewUrl !== undefined) lines.push(`preview: ${task.previewUrl}`)
+    // 构建器回的 `custom.previewUrl` 是 Cocos 编辑器自己的预览服务地址（9527 端口），
+    // 插件从不启动也不经过它：照抄给模型，模型就会去 fetch 一个必然拒绝连接的地址。
+    // 改成指向真正可用的那一步。
+    lines.push('preview: not served yet — call cocos_preview to serve this output')
   } else {
     if (task.exitCode !== undefined) lines.push(`exitCode: ${task.exitCode}`)
     if (task.errorLine !== undefined) {

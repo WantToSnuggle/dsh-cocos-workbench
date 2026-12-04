@@ -15,7 +15,7 @@
  *
  * 1. 登记：壳连上后 Host 知道它可见、游戏已就绪。
  * 2. 试玩：拖动脚本的每一步都到达画布与引擎，光标停在终点，场景摘要、日志、截图都带回来了。
- * 3. 锁定：试玩期间真人的鼠标、触摸、工具栏按钮都进不了游戏，并提示「无法操作」。
+ * 3. 锁定：试玩期间真人的鼠标、触摸、工具栏按钮都进不了游戏，提示闪一圈。
  * 4. 键盘：W/A/S/D 和真人一样推摇杆。
  * 5. 页面被切走：返回 `shell.hidden`；切回来就能继续。
  * 6. 用户在壳里按「停止」：在途的请求以 `agent.stopped` 结束，页面解锁，真人又能操作。
@@ -58,6 +58,7 @@ const PROJECT = process.env.COCOS_GAME_PROJECT
   ?? join(PLUGIN_ROOT, '..', 'projects', 'MyCocos4Game')
 const PLATFORM = process.env.COCOS_GAME_PLATFORM ?? 'web-mobile'
 const BOOT_MS = Number(process.env.COCOS_DEVICE_BOOT_MS ?? 90_000)
+const ARTIFACTS = join(PLUGIN_ROOT, '.qa-artifacts')
 
 const checks = []
 function check(label, ok, detail) {
@@ -170,12 +171,14 @@ const READ_SHELL = inShell(`() => {
     layer: d.getElementById('cw-agent').getAttribute('data-on'),
     chip: d.getElementById('cw-agent-chip').getAttribute('data-on'),
     screen: d.getElementById('cw-screen').getAttribute('data-agent'),
-    lock: d.getElementById('cw-agent-lock').getAttribute('data-show'),
-    lockText: d.getElementById('cw-agent-lock').textContent,
+    pulse: d.getElementById('cw-agent-chip').getAttribute('data-pulse'),
     orientation: d.getElementById('cw-screen').getAttribute('data-orientation'),
     cursor: num(),
     cursorDown: d.getElementById('cw-agent-cursor').getAttribute('data-down'),
     stage: (() => { const r = d.getElementById('cw-stage').getBoundingClientRect(); return { w: r.width, h: r.height } })(),
+    // 试玩提示的几何：必须水平对齐手机壳、且紧贴其下方。
+    chipBox: (() => { const r = d.getElementById('cw-agent-chip').getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, w: r.width, h: r.height } })(),
+    phoneBox: (() => { const r = d.querySelector('.cw-phone').getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, w: r.width, h: r.height } })(),
     frameSrc: d.querySelector('.cw-frame[data-active="true"]').getAttribute('src'),
     hit: (() => { const r = d.getElementById('cw-stage').getBoundingClientRect(); const el = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return el === null ? 'null' : el.className })(),
   }
@@ -382,6 +385,19 @@ try {
   check('2c. the shell report names the scene and the frame size',
     drag.value.shell?.sceneName === 'Main' && drag.value.shell?.gameReady === true && drag.value.shell?.canvasWidth === cw,
     JSON.stringify(drag.value.shell))
+  // 壳的两个来源（注册表 vs 指令回答）运行时数值必须一致：以前注册表里根本没有这些字段，
+  // run 等壳拿到的壳是空的（fps / 画布尺寸全 0），模型据此以为游戏没在渲染，转头绕开插件。
+  // 只比运行时那几项：owner / role / lastSeen / since / headless 是服务端自己的簿记字段，
+  // 不会出现在给模型的回答里，也不该出现。
+  const RUNTIME_FIELDS = ['fps', 'buildStamp', 'canvasWidth', 'canvasHeight', 'visibleWidth', 'visibleHeight', 'fill', 'orientation']
+  const registryShell = server.workbenchShell()
+  const fromAnswer = drag.value.shell
+  const drifted = RUNTIME_FIELDS.filter((key) => registryShell?.[key] !== fromAnswer?.[key])
+  check('2c+ the registry shell and the answered shell agree on the runtime numbers',
+    registryShell !== undefined && fromAnswer !== undefined && drifted.length === 0,
+    drifted.length === 0
+      ? RUNTIME_FIELDS.map((key) => `${key}=${String(fromAnswer[key])}`).join(' ')
+      : drifted.map((key) => `${key}: registry=${String(registryShell?.[key])} answer=${String(fromAnswer?.[key])}`).join('; '))
   check('2d. the session is active after the first act', server.agentSession().active === true && server.agentSession().step === 1, JSON.stringify(server.agentSession()))
 
   const afterDrag = await cdp.evaluate(sessionId, READ_INPUT)
@@ -416,6 +432,25 @@ try {
   check('2j. the session is visible: chip on, screen ring on, the game still receives hits',
     shown.chip === 'true' && shown.screen === 'on' && shown.hit.includes('cw-frame'),
     `chip=${shown.chip} screen=${shown.screen} hit=${shown.hit}`)
+  // 试玩提示只有一处，且必须水平对齐手机壳、紧贴其正下方。
+  const chipMid = (shown.chipBox.l + shown.chipBox.r) / 2
+  const phoneMid = (shown.phoneBox.l + shown.phoneBox.r) / 2
+  check('2j-1. the single playtest notice is horizontally centred on the phone shell',
+    Math.abs(chipMid - phoneMid) <= 1, `chip mid ${chipMid.toFixed(1)} vs phone mid ${phoneMid.toFixed(1)}`)
+  check('2j-2. the notice sits right below the phone shell, not floating over the screen',
+    shown.chipBox.t >= shown.phoneBox.b - 0.5 && shown.chipBox.t - shown.phoneBox.b <= 12,
+    `chip top ${shown.chipBox.t.toFixed(1)} vs phone bottom ${shown.phoneBox.b.toFixed(1)}`)
+  // 存一张 chip 显示状态的截图，供人工核对视觉效果。
+  if (typeof sessionId === 'string') {
+    try {
+      mkdirSync(ARTIFACTS, { recursive: true })
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId)
+      writeFileSync(join(ARTIFACTS, 'agent-chip-below-phone.png'), Buffer.from(shot.data, 'base64'))
+      console.log(`screenshot: ${join(ARTIFACTS, 'agent-chip-below-phone.png')}`)
+    } catch (error) {
+      check('screenshot of the playtest notice', false, String(error))
+    }
+  }
 
   const hud = (drag.value.scene ?? []).find(entry => entry.path === '/Main/Canvas/Hud')
   check('2k. the scene summary carries the HUD label text (score / lives live here)',
@@ -459,7 +494,8 @@ try {
   check('3a. a real mouse click never reaches the game while the agent plays',
     (lockedMouse.mouse ?? []).length === 0 && (lockedMouse.touch ?? []).length === 0,
     `${(lockedMouse.mouse ?? []).length} mouse, ${(lockedMouse.touch ?? []).length} touch`)
-  check('3b. the click shows 无法操作', lockShown.lock === 'true' && lockShown.lockText.includes('无法操作'), `${lockShown.lock} ${lockShown.lockText}`)
+  check('3b. the click flashes the single playtest notice instead of showing a separate bubble',
+    lockShown.pulse === 'true' && lockShown.chip === 'true', `${lockShown.pulse} ${lockShown.chip}`)
   check('3c. the cursor did not move with the human click', near(lockShown.cursor.x + 2, 0.5 * stageW, 0.8), JSON.stringify(lockShown.cursor))
 
   await cdp.evaluate(sessionId, CLEAR_INPUT)
@@ -475,7 +511,7 @@ try {
   await sleep(600)
   const afterToolbar = await cdp.evaluate(sessionId, READ_SHELL)
   check('3e. the toolbar (refresh, orientation) is locked too',
-    afterToolbar.frameSrc === srcBefore && afterToolbar.orientation === 'landscape' && afterToolbar.lock === 'true',
+    afterToolbar.frameSrc === srcBefore && afterToolbar.orientation === 'landscape' && afterToolbar.chip === 'true',
     `src ${srcBefore} -> ${afterToolbar.frameSrc}, orientation ${afterToolbar.orientation}`)
 
   // ---------------------------------------------------------------- 4. keyboard drives the stick
@@ -550,13 +586,329 @@ try {
   const stopView = await runTool(ctx, { action: 'stop', project: PROJECT })
   check('7c. stop with no session answers honestly', stopView.value.ok === true && stopView.value.status === 'stopped', stopView.text)
 
+  // 取消要如实报告：调用方已经放弃这次调用，回一句「工作台没开」会让模型去修一个
+  // 不存在的问题。这里用一个已经 abort 的 signal，走的是同一条取消分支。
+  const cancelled = new AbortController()
+  cancelled.abort()
+  let cancelledCode = 'none'
+  try {
+    await server.agentRequest(
+      { steps: [{ type: 'wait', ms: 50 }], observe: { scene: false, logs: false, screenshot: false }, space: 'normalized', settleMs: 60 },
+      { timeoutMs: 5_000, signal: cancelled.signal, background: false },
+    )
+  } catch (error) {
+    cancelledCode = error?.code ?? String(error)
+  }
+  check('7c-1. a cancelled call answers ABORTED, not a missing shell', cancelledCode === 'ABORTED', cancelledCode)
+  check('7c-2. a cancelled call never started a session', server.agentSession().active === false, JSON.stringify(server.agentSession()))
+
+
+  // ------------------------------------- 7d. two sessions, one preview server
+
+  // 串台的正控：同一个项目、同一个平台的两个会话共用一个预览服务器。以前指令是
+  // 广播给所有壳的，先报到的那个壳抢到，于是 A 会话的试玩在 B 会话的面板里跑起来。
+  // 这里开两个带不同 sid 的壳，指令只发其中一个，另一个必须一无所知。
+  const SID_A = 'verify-session-a'
+  const SID_B = 'verify-session-b'
+  await cdp.evaluate(sessionId, `(() => {
+    document.body.innerHTML = ''
+    for (const [id, sid] of [['cws-a', ${JSON.stringify(SID_A)}], ['cws-b', ${JSON.stringify(SID_B)}]]) {
+      const frame = document.createElement('iframe')
+      frame.id = id
+      frame.src = ${JSON.stringify(`${base}__device/`)} + '?sid=' + encodeURIComponent(sid)
+      frame.style.cssText = 'display:block;border:0;width:1000px;height:620px'
+      document.body.appendChild(frame)
+    }
+    return true
+  })()`)
+  const bothShells = await waitFor('both session shells to report in', () => {
+    const shells = server.agentShells()
+    const a = shells.find(shell => shell.owner === SID_A)
+    const b = shells.find(shell => shell.owner === SID_B)
+    return a !== undefined && b !== undefined && a.gameReady && b.gameReady ? { a, b } : null
+  }, 90_000)
+  check(
+    '7d-1. each shell reports the session it belongs to',
+    bothShells.a.owner === SID_A && bothShells.b.owner === SID_B,
+    `${bothShells.a.owner} / ${bothShells.b.owner}`,
+  )
+  check(
+    '7d-2. workbenchShell(owner) picks that session and never the other',
+    server.workbenchShell(SID_A)?.id === bothShells.a.id && server.workbenchShell(SID_B)?.id === bothShells.b.id,
+    `${server.workbenchShell(SID_A)?.id} / ${server.workbenchShell(SID_B)?.id}`,
+  )
+
+  const readShellOf = async id => cdp.evaluate(sessionId, `(() => {
+    const frame = document.getElementById(${JSON.stringify(id)})
+    if (frame === null || frame.contentDocument === null || frame.contentDocument.readyState !== 'complete') return { error: 'shell not ready' }
+    const d = frame.contentDocument
+    return {
+      layer: d.getElementById('cw-agent').getAttribute('data-on'),
+      chip: d.getElementById('cw-agent-chip').getAttribute('data-on'),
+      screen: d.getElementById('cw-screen').getAttribute('data-agent'),
+      orientation: d.getElementById('cw-screen').getAttribute('data-orientation'),
+    }
+  })()`)
+
+  const isolated = server.agentRequest(
+    { steps: [{ type: 'wait', ms: 200 }], observe: { scene: false, logs: false, screenshot: false }, space: 'normalized', settleMs: 60 },
+    { timeoutMs: 20_000, owner: SID_A, background: false },
+  )
+  await sleep(400)
+  const duringA = { a: await readShellOf('cws-a'), b: await readShellOf('cws-b') }
+  const resultA = await isolated
+  check(
+    '7d-3. the command reaches the session that asked and nobody else',
+    resultA.ok === true && resultA.shell.id === bothShells.a.id,
+    `answered by ${resultA.shell?.id ?? '(none)'}`,
+  )
+  check(
+    '7d-4. the other session never locked: its layer, chip and ring stayed off',
+    duringA.b.layer === 'false' && duringA.b.chip === 'false' && duringA.b.screen !== 'on',
+    JSON.stringify(duringA.b),
+  )
+  check(
+    '7d-5. the session that asked was locked while it played',
+    duringA.a.layer === 'true' && duringA.a.chip === 'true' && duringA.a.screen === 'on',
+    JSON.stringify(duringA.a),
+  )
+  const sessionA = server.agentSession(SID_A)
+  const sessionB = server.agentSession(SID_B)
+  check(
+    '7d-6. /state reports the playtest to its owner only',
+    sessionA.active === true && sessionB.active === false && sessionB.wantsShell === false,
+    `${JSON.stringify(sessionA)} vs ${JSON.stringify(sessionB)}`,
+  )
+  const unownedView = server.agentSession()
+  check('7d-7. a caller with no session still sees the global session', unownedView.active === true, JSON.stringify(unownedView))
+
+  // 串台隔离不能只隔离「下发」，还要隔离「收尾」：以前 bye / abort 不认 owner，
+  // B 关掉面板或点壳里的停止，正在试玩的 A 会连在途请求一起被打掉。
+  const postAgent = body => fetch(`${base}__device/agent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(response => response.json())
+
+  await postAgent({ type: 'abort', shellId: bothShells.b.id, owner: SID_B })
+  const afterBAbort = server.agentSession(SID_A)
+  check(
+    '7d-8. another session pressing stop leaves this playtest alone',
+    afterBAbort.active === true,
+    JSON.stringify(afterBAbort),
+  )
+
+  await postAgent({ type: 'bye', shellId: bothShells.b.id, owner: SID_B })
+  const afterBBye = server.agentSession(SID_A)
+  check(
+    '7d-9. another session closing its shell leaves this playtest alone',
+    afterBBye.active === true,
+    JSON.stringify(afterBBye),
+  )
+
+  // 正控：上面两条不是把判据整个关掉了——自己的壳断开仍然要结束会话。
+  await postAgent({ type: 'bye', shellId: bothShells.a.id, owner: SID_A })
+  const afterABye = server.agentSession(SID_A)
+  check(
+    '7d-10. the owner closing its own shell does end the playtest',
+    afterABye.active === false && afterABye.lastReason === 'shell',
+    JSON.stringify(afterABye),
+  )
+
+  // 并发：等壳的那一段是异步的，占位检查必须与占位在同一个同步片段里完成，
+  // 否则两路并发会双双通过检查、双双下发，抢引擎里同一个 0 号触点。
+  {
+    const observeOnly = { type: 'observe', observe: { scene: false, logs: false, screenshot: false } }
+    const [first, second] = await Promise.all([
+      server.agentRequest(observeOnly, { timeoutMs: 5000 }).then(() => 'ok').catch(error => error?.code ?? 'threw'),
+      server.agentRequest(observeOnly, { timeoutMs: 5000 }).then(() => 'ok').catch(error => error?.code ?? 'threw'),
+    ])
+    check(
+      '7d-11. two concurrent requests do not both get through',
+      second === 'agent.busy' && first !== 'agent.busy',
+      `${first} / ${second}`,
+    )
+  }
+
+  // 等壳期的归属：`cocos_game run` 的等待期要能让发起的那一屏切到预览，但不能
+  // 把别的会话的面板也带走。以前这里只认 #agentOwner，run 期间它还是 null，
+  // 于是谁都收不到 wantsShell——那是把串台修好之后引入的回归。
+  {
+    server.setAgentWantsShell(true, SID_A)
+    const waitingA = server.agentSession(SID_A)
+    const waitingB = server.agentSession(SID_B)
+    const globalWaiting = server.agentSession()
+    server.setAgentWantsShell(false)
+    const clearedA = server.agentSession(SID_A)
+    check(
+      '7d-12. the wait for a shell reaches only the session that asked',
+      waitingA.wantsShell === true && waitingB.wantsShell === false
+        && globalWaiting.wantsShell === true && clearedA.wantsShell === false,
+      `${JSON.stringify(waitingA)} / ${JSON.stringify(waitingB)} / ${JSON.stringify(globalWaiting)} / ${JSON.stringify(clearedA)}`,
+    )
+  }
+
+  // 方向：壳自己报当前方向，指令里带上 orientation 就直接切过去。
+  // 以前没有这条通路，agent 想验横屏只能靠游戏自己留的调试键（引用会话里按 L 键）。
+  {
+    // 这里只能读 cws-a：上面把 document.body 清空重建成两个会话壳，READ_SHELL 认的
+    // #cws 已经不在了，它会在父页面里找不到 iframe 而返回 undefined。
+    // 7d-10 用 bye 把 cws-a 摘出了注册表，得等它下一次心跳把自己报回来；不等的话
+    // 下面的请求会去找后台壳顶替，那验的就不是面板这一屏了。
+    await waitFor('cws-a to report in again after its bye', () => (
+      server.workbenchShell(SID_A) === undefined ? null : true
+    ), 30_000)
+    const before = await readShellOf('cws-a')
+    const flipped = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 120 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 60,
+        orientation: 'portrait',
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    const after = await readShellOf('cws-a')
+    check(
+      '7d-13. the shell reports the orientation it is showing',
+      before.orientation === 'landscape' && after.orientation === 'portrait',
+      `${before.orientation} -> ${after.orientation}`,
+    )
+    check(
+      '7d-14. the answer carries the orientation the shell ended up in',
+      flipped.ok === true && flipped.shell.orientation === 'portrait',
+      `${JSON.stringify(flipped.shell ?? null)}`,
+    )
+    // 切回去，别把后面的断言（按横屏布局写的）带偏。
+    await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 120 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 60,
+        orientation: 'landscape',
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    const restored = await readShellOf('cws-a')
+    check('7d-15. the shell can be switched back', restored.orientation === 'landscape', restored.orientation)
+  }
+
+  // ------------------------------------- 7d-16..18. one session, two shells
+
+  // 一个会话可能同时有两个壳在线（面板 iframe + 后台壳）。指令只该落到被选中的那个：
+  // 发给两个的话，同一条步骤会在两边各跑一遍，抢引擎里同一个 0 号触点，回答也分不清是谁的。
+  await cdp.evaluate(sessionId, `(() => {
+    const frame = document.createElement('iframe')
+    frame.id = 'cws-a2'
+    frame.src = ${JSON.stringify(`${base}__device/`)} + '?sid=' + encodeURIComponent(${JSON.stringify(SID_A)})
+    frame.style.cssText = 'display:block;border:0;width:1000px;height:620px'
+    document.body.appendChild(frame)
+    return true
+  })()`)
+  await waitFor('both shells of one session to report in', () => {
+    const shells = server.agentShells().filter(shell => shell.owner === SID_A && shell.role === 'workbench')
+    return shells.length >= 2 && shells.every(shell => shell.gameReady) ? true : null
+  }, 60_000)
+  {
+    // 先结束上一段留下的会话，否则它的锁定态会混进这一段的读数。
+    server.endAgentSession('stop', SID_A)
+    await sleep(400)
+    const twin = await server.agentRequest(
+      { steps: [{ type: 'wait', ms: 200 }], observe: { scene: false, logs: false, screenshot: false }, space: 'normalized', settleMs: 60 },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    await sleep(300)
+    const duringTwin = { a: await readShellOf('cws-a'), a2: await readShellOf('cws-a2') }
+    // 不断言是哪一个：两个壳都可见时选哪个由心跳顺序决定，不是契约。
+    const locked = [duringTwin.a, duringTwin.a2].filter(shell => shell.screen === 'on')
+    check(
+      '7d-16. only one shell of a session takes the command',
+      twin.ok === true && locked.length === 1,
+      `${JSON.stringify(duringTwin)} locked=${locked.length}`,
+    )
+
+    // A 正玩着，B 来收：收不掉。以前这里不带归属，B 一句话就把 A 的会话连在途请求一起打掉。
+    const beforeStop = server.agentSession(SID_A)
+    const stoppedByB = server.endAgentSession('stop', SID_B)
+    const afterStop = server.agentSession(SID_A)
+    check(
+      '7d-17. another session cannot stop this playtest',
+      stoppedByB === false && beforeStop.active === true && afterStop.active === true,
+      `byB=${stoppedByB} before=${beforeStop.active} after=${afterStop.active}`,
+    )
+
+    // 自己来收：收得掉。正控，防止上一条是靠「谁都收不掉」通过的。
+    const stoppedByA = server.endAgentSession('stop', SID_A)
+    const finalA = server.agentSession(SID_A)
+    check(
+      '7d-18. the owner can stop its own playtest',
+      stoppedByA === true && finalA.active === false,
+      `byA=${stoppedByA} active=${finalA.active}`,
+    )
+
+    // 还在等壳、没开始玩的那一屏，也是「别人不许收」。这条走的是 claim 的另一半：
+    // 上面几条测的是 active 归属，这里测 wantsShell 归属。清掉它等于让那一屏的
+    // run 白等一场——面板不会切预览，模型也拿不到 shell.absent 之外的信息。
+    server.setAgentWantsShell(true, SID_A)
+    const waitingBefore = server.agentSession(SID_A)
+    const stoppedWaiting = server.endAgentSession('stop', SID_B)
+    const waitingAfter = server.agentSession(SID_A)
+    check(
+      '7d-19. another session cannot cancel a wait that has not started yet',
+      stoppedWaiting === false && waitingBefore.wantsShell === true && waitingAfter.wantsShell === true,
+      `byB=${stoppedWaiting} before=${waitingBefore.wantsShell} after=${waitingAfter.wantsShell}`,
+    )
+    server.setAgentWantsShell(false)
+
+    // 收尾也要认归属：A 还在等壳时 B 的 run 结束，不能把 A 那一屏的等待一起清掉。
+    // 这一位决定面板要不要切到预览，清错了 A 的面板就再也不跟过去。
+    server.setAgentWantsShell(true, SID_A)
+    server.setAgentWantsShell(false, SID_B)
+    const stillWaiting = server.agentSession(SID_A)
+    check(
+      '7d-20. another session ending its wait leaves this one waiting',
+      stillWaiting.wantsShell === true,
+      `after B cleared: wantsShell=${stillWaiting.wantsShell}`,
+    )
+    server.setAgentWantsShell(false, SID_A)
+    check(
+      '7d-21. the owner clearing its own wait does clear it',
+      server.agentSession(SID_A).wantsShell === false,
+      `after A cleared: wantsShell=${server.agentSession(SID_A).wantsShell}`,
+    )
+  }
+
+  // 摘掉 iframe 只会触发 pagehide，而 pagehide 的 fetch 在文档销毁途中常常送不出去；
+  // 真正保证注销的是 45 秒的 lastSeen 租约。所以这里等租约到期，而不是等 bye。
+  // 先结束会话：否则壳被摘掉后它在途的会话还在，下一条断言会被这一条的状态干扰。
+  server.endAgentSession('stop')
+  await cdp.evaluate(sessionId, `(() => {
+    for (const id of ['cws-a', 'cws-b', 'cws-a2']) {
+      const frame = document.getElementById(id)
+      if (frame !== null) frame.remove()
+    }
+    return true
+  })()`)
+  await waitFor('both session shells to leave the registry', () => {
+    const left = server.agentShells()
+    // 这里不能把数组直接返回给 waitFor——数组是 truthy，会被当成「已完成」立刻返回，
+    // 等待就形同虚设。只有空才算完成。
+    if (left.length === 0) return true
+    return null
+  }, 60_000)
+
   await cdp.send('Target.closeTarget', { targetId })
   targetId = null
-  await waitFor('the shell to say goodbye', () => (server.workbenchShell() === undefined ? true : null), 15_000)
+  await waitFor('the shell to say goodbye', () => {
+    if (server.workbenchShell() === undefined) return true
+    return null
+  }, 60_000)
   const gone = await runTool(ctx, { action: 'act', project: PROJECT })
-  check('7d. with no workbench shell the answer is shell.absent', gone.value.ok === false && gone.value.code === 'shell.absent', gone.text.split('\n')[0])
-  check('7e. the absent answer points at action "run"', typeof gone.value.hint === 'string' && gone.value.hint.includes('"run"'), gone.value.hint)
-  check('7f. the shell registry is empty', server.agentShells().length === 0, String(server.agentShells().length))
+  check('7e-1. with no workbench shell the answer is shell.absent', gone.value.ok === false && gone.value.code === 'shell.absent', gone.text.split('\n')[0])
+  check('7e-2. the absent answer points at action "run"', typeof gone.value.hint === 'string' && gone.value.hint.includes('"run"'), gone.value.hint)
+  check('7e-3. the shell registry is empty', server.agentShells().length === 0, String(server.agentShells().length))
 
   // ---------------------------------------------------------------- 8. run waits for a shell, honestly
 
