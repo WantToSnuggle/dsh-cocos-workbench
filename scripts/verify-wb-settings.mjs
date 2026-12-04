@@ -63,6 +63,10 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import {
+  CLI_ROOT as CLI_ROOT_FROM_INSTALL,
+  ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
+} from './shared/install.mjs'
 import { ROUTE_PREFIX, getSessionState, setSessionState } from '../lib/workbench/routes.js'
 import {
   MAX_SIDE,
@@ -83,8 +87,9 @@ const SOURCE_PROJECT = join(workspace, 'projects', 'MyCocos4Game')
 const PROJECT = join(workspace, 'test-projects', 'WbSettings')
 /** 第二个夹具：只有 settings 目录、没有 project.json 的"空项目"。 */
 const emptyProject = join(workspace, 'test-projects', 'WbSettingsEmpty')
-const CLI_ROOT = process.env.COCOS_CLI_ROOT ?? join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? join(workspace, 'engine-src')
+// 路径统一由 shared/install.mjs 从生产代码的安装根目录解析推导，不再写死 ../cocos-cli-main。
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 
 const checks = []
 function check(label, ok, detail) {

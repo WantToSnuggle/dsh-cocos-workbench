@@ -48,6 +48,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import { ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL } from './shared/install.mjs'
 import { runProcess } from '../lib/env/process.js'
 import { findBrowser, killTree, launchBrowser } from './shared/browser.mjs'
 import { Cdp } from './shared/cdp.mjs'
@@ -56,7 +57,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = resolve(HERE, '..')
 // Overridable: the literals are the author's dev machine layout. Point the env
 // vars at your own checkouts — see README「验证」for the expected layout.
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? 'E:/A08_AIGC/game/OpenCocos/engine-src'
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 const TEST_PROJECTS = process.env.COCOS_TEST_PROJECTS ?? 'E:/A08_AIGC/game/OpenCocos/test-projects'
 /** Forward slashes on purpose: this is what a model writes in a tool call. */
 const PROJECT = process.env.ACCEPTANCE_PROJECT ?? `${TEST_PROJECTS}/Acceptance3D`

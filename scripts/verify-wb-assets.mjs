@@ -53,6 +53,10 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import {
+  CLI_ROOT as CLI_ROOT_FROM_INSTALL,
+  ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
+} from './shared/install.mjs'
 import { ROUTE_PREFIX } from '../lib/workbench/routes.js'
 import { MAX_RAW_BYTES } from '../lib/workbench/assets.js'
 
@@ -64,8 +68,9 @@ const workspace = resolve(pluginRoot, '..')
 const PROJECT = join(workspace, 'projects', 'MyCocos4Game')
 /** A throwaway project for the size test, created and removed by this script. */
 const SCRATCH = join(workspace, 'test-projects', 'WbAssetsScratch')
-const CLI_ROOT = join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = join(workspace, 'engine-src')
+// 路径统一由 shared/install.mjs 从生产代码的安装根目录解析推导，不再写死 ../cocos-cli-main。
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 
 const checks = []
 function check(label, ok, detail) {

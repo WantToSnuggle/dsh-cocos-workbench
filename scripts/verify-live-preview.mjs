@@ -89,6 +89,10 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import {
+  CLI_ROOT as CLI_ROOT_FROM_INSTALL,
+  ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
+} from './shared/install.mjs'
 import { getBuildManager } from '../lib/build/manager.js'
 import { getMcpService } from '../lib/mcp.js'
 import { PHONE_FRAME_RATIO } from '../lib/preview/device.js'
@@ -110,8 +114,9 @@ const TEST_PROJECTS = process.env.COCOS_TEST_PROJECTS ?? join(workspace, 'test-p
  */
 const PROJECT = join(TEST_PROJECTS, 'LivePreview')
 const PLATFORM = 'web-mobile'
-const CLI_ROOT = process.env.COCOS_LIVE_CLI ?? join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = process.env.COCOS_LIVE_ENGINE ?? join(workspace, 'engine-src')
+// 路径统一由 shared/install.mjs 从生产代码的安装根目录解析推导，不再写死 ../cocos-cli-main。
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 const BUILD_DIR = join(PROJECT, 'build', PLATFORM)
 const ASSETS = join(PROJECT, 'assets')
 

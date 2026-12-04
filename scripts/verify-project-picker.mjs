@@ -46,6 +46,7 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import { Cdp } from './shared/cdp.mjs'
 import { launchBrowser, killTree } from './shared/browser.mjs'
+import { CLI_ROOT as CLI_ROOT_FROM_INSTALL, ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL } from './shared/install.mjs'
 import * as plugin from '../lib/index.js'
 import { environmentDefaults } from '../lib/env/resolver.js'
 import { isCocosProjectDir, scanWorkspaceProjects } from '../lib/workbench/project-scan.js'
@@ -588,8 +589,8 @@ async function bootPicker({ sessions, workingDirectory } = {}) {
   const fiber = await ctx.plugin(plugin, {
     enabled: true,
     projectPath: REAL_PROJECT,
-    cliPath: join(workspace, 'cocos-cli-main'),
-    enginePath: join(workspace, 'engine-src'),
+    cliPath: CLI_ROOT_FROM_INSTALL,
+    enginePath: ENGINE_ROOT_FROM_INSTALL,
   })
   return {
     ctx,
@@ -898,8 +899,8 @@ makeProject(DEFAULT_PROJECT, 'DefaultGame')
   const pluginFiber = await ctx.plugin(plugin, {
     enabled: true,
     projectPath: REAL_PROJECT,
-    cliPath: join(workspace, 'cocos-cli-main'),
-    enginePath: join(workspace, 'engine-src'),
+    cliPath: CLI_ROOT_FROM_INSTALL,
+    enginePath: ENGINE_ROOT_FROM_INSTALL,
   })
   const port = ctx.get('webServer').port
 

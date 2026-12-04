@@ -79,6 +79,7 @@ import { getBuildManager } from '../lib/build/manager.js'
 import { getPreviewManager } from '../lib/preview/manager.js'
 import { getMcpService, hasMcpService } from '../lib/mcp.js'
 import { ROUTE_PREFIX, getSessionState, setSessionState, statusTable } from '../lib/workbench/routes.js'
+import { CLI_ROOT as CLI_ROOT_FROM_INSTALL, ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL } from './shared/install.mjs'
 import { WORKBENCH_PLATFORMS, WB_CODES } from '../lib/workbench/types.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -86,8 +87,12 @@ const pluginRoot = resolve(here, '..')
 const workspace = resolve(pluginRoot, '..')
 
 const PROJECT = join(workspace, 'test-projects', 'HelloCocos')
-const CLI_ROOT = process.env.COCOS_CLI_ROOT ?? join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? join(workspace, 'engine-src')
+
+// 路径由 shared/install.mjs 从生产代码的安装根目录解析推导，不再写死 ../cocos-cli-main。
+// 以前写死时，本机装在 D:\DSH-Data\cocos 下，data.engine.path / data.cli.path 两条断言
+// 永远红，被当成「环境没配好」长期忽略——真实失败就是这么被掩盖的。
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 
 const checks = []
 function check(label, ok, detail) {

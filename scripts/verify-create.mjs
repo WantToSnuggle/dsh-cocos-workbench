@@ -37,6 +37,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import { ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL } from './shared/install.mjs'
 import { getMcpService } from '../lib/mcp.js'
 import { runProcess } from '../lib/env/process.js'
 import { resolveLaunchFromEnvironment } from '../lib/env/resolver.js'
@@ -62,7 +63,7 @@ const bundledResolution = (await resolveNode(undefined, 10_000)).resolution
 const bundledNodePath = bundledResolution?.path ?? null
 
 /** The real engine checkout on this machine. */
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? 'E:/A08_AIGC/game/OpenCocos/engine-src'
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 /** A `web-mobile` build of a one-scene project measured 32.5 s here. */
 const BUILD_TIMEOUT_MS = Number(process.env.COCOS_BUILD_TIMEOUT_MS ?? 600_000)
 

@@ -47,6 +47,10 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import {
+  CLI_ROOT as CLI_ROOT_FROM_INSTALL,
+  ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
+} from './shared/install.mjs'
 import { ROUTE_PREFIX } from '../lib/workbench/routes.js'
 import { RUN_CODES } from '../lib/workbench/routes-run.js'
 import { WB_CODES, WORKBENCH_PLATFORMS } from '../lib/workbench/types.js'
@@ -61,8 +65,9 @@ const workspace = resolve(pluginRoot, '..')
 /** 拷贝的来源：真实项目，已经有场景和一次构建。 */
 const SOURCE_PROJECT = process.env.COCOS_RUN_PROJECT ?? join(workspace, 'projects', 'MyCocos4Game')
 const TEST_PROJECTS = process.env.COCOS_TEST_PROJECTS ?? join(workspace, 'test-projects')
-const CLI_ROOT = process.env.COCOS_CLI_ROOT ?? join(workspace, 'cocos-cli-main')
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? join(workspace, 'engine-src')
+// 路径统一由 shared/install.mjs 从生产代码的安装根目录解析推导，不再写死 ../cocos-cli-main。
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 const PLATFORM = process.env.COCOS_RUN_PLATFORM ?? 'web-mobile'
 
 /**

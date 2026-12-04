@@ -71,6 +71,10 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 
 import * as plugin from '../lib/index.js'
+import {
+  CLI_ROOT as CLI_ROOT_FROM_INSTALL,
+  ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
+} from './shared/install.mjs'
 import { describeFixLocation, isRunnableFix, profilePatchPath, suggestFixes } from '../lib/env/fixes.js'
 import { abiForNodeVersion, nodeCandidates, resolveNode } from '../lib/env/node.js'
 import { clearEnvironmentCache, configureEnvironmentDefaults, resolveEnvironment } from '../lib/env/resolver.js'
@@ -101,10 +105,10 @@ function check(label, ok, detail) {
  * author's dev machine; the literals below are that machine's layout.
  */
 const PROJECT = process.env.COCOS_TEST_PROJECT ?? 'E:/A08_AIGC/game/OpenCocos/test-projects/HelloCocos'
-/** The real cocos-cli checkout on this machine. */
-const CLI_ROOT = process.env.COCOS_CLI_ROOT ?? 'E:/A08_AIGC/game/OpenCocos/cocos-cli-main'
-/** The real engine checkout on this machine. */
-const ENGINE_ROOT = process.env.COCOS_ENGINE_ROOT ?? 'E:/A08_AIGC/game/OpenCocos/engine-src'
+/** 真实的 cocos-cli 检出目录，由生产代码的安装根目录解析推导。 */
+const CLI_ROOT = CLI_ROOT_FROM_INSTALL
+/** 真实的 engine 检出目录，同上。 */
+const ENGINE_ROOT = ENGINE_ROOT_FROM_INSTALL
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-cocos-workbench-doctor-'))
 
