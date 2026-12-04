@@ -38,8 +38,11 @@ const MAX_SCRIPT_MS = 20_000
 const DEFAULT_WAIT_MS = 15_000
 const DEFAULT_TIMEOUT_MS = 15_000
 
-/** 模型自己切不回工作台标签页：这个修复动作只能请用户来做。 */
-const HIDDEN_HINT = 'Ask the user to bring the workbench tab back to the front, then retry the same steps.'
+/** 面板壳看不见、后台壳也没顶上时的两种说法：关掉了接管 / 接管也没成功。 */
+const HIDDEN_HINT_OFF = 'The workbench tab is throttled and the headless fallback is off (background:false). '
+  + 'Retry without background:false to let the plugin drive a headless browser, or ask the user to bring the tab back.'
+const HIDDEN_HINT_UNAVAILABLE = 'The workbench tab is throttled and the headless fallback could not start '
+  + '(no Chromium browser found, or it failed to load the preview). Ask the user to bring the tab back.'
 
 type Blocks = ReturnType<ToolOutputDefinition['render']>
 type ImageBlock = Extract<Blocks[number], { type: 'image' }>
@@ -61,6 +64,10 @@ type GameShell = {
   canvasHeight: number
   visibleWidth: number
   visibleHeight: number
+  /** 壳现在的方向；模型据此知道自己看到的画面是横的还是竖的。 */
+  orientation: 'landscape' | 'portrait'
+  /** 画面铺满还是留边；留边时可见尺寸恒等于设计分辨率。 */
+  fill: boolean
 }
 
 /** Shape handed back to the model; see {@link GAME_OUTPUT_SCHEMA}. */
@@ -109,7 +116,7 @@ const GAME_OUTPUT_SCHEMA = {
     applied: { type: 'integer', description: 'Steps executed before the observation.' },
     shell: {
       type: 'json',
-      description: 'Runtime state of the workbench shell: sceneName, fps, visible, gameReady, canvas/visible size.',
+      description: 'Runtime state of the workbench shell: sceneName, fps, visible, gameReady, orientation, canvas/visible size.',
     },
     scene: {
       type: 'array',
@@ -261,47 +268,67 @@ function observeOf(raw: unknown): AgentObserve {
   if (raw.screenshot === true) observe.screenshot = true
   if (raw.maxSide !== undefined) {
     if (!finite(raw.maxSide)) throw new Error('`observe.maxSide` must be a number.')
-    observe.maxSide = clamp(Math.round(raw.maxSide), 160, 960, 480)
+    observe.maxSide = clamp(Math.round(raw.maxSide), 160, 1440, 1440)
   }
   return observe
 }
 
+/**
+ * 把壳的两种来源统一成对模型的那一种形状。
+ *
+ * `AgentShellInfo`（注册表，`run` 等壳时拿到）与 `AgentResult.shell`（`act` 的回答）
+ * 现在是同一套字段，所以两个分支只差在类型上，数值都照搬。
+ *
+ * 以前这里用 `'canvasWidth' in info` 判别：注册表从来没有这个字段，于是 `run` 返回的壳
+ * 恒为空壳（fps / 画布尺寸全是 null / 0），模型据此以为游戏没在渲染。
+ */
 function shellOf(info: AgentShellInfo | GameShell): GameShell {
-  if ('canvasWidth' in info) {
-    return {
-      id: info.id,
-      visible: info.visible,
-      gameReady: info.gameReady,
-      sceneName: info.sceneName,
-      fps: info.fps,
-      buildStamp: info.buildStamp,
-      canvasWidth: info.canvasWidth,
-      canvasHeight: info.canvasHeight,
-      visibleWidth: info.visibleWidth,
-      visibleHeight: info.visibleHeight,
-    }
-  }
   return {
     id: info.id,
     visible: info.visible,
     gameReady: info.gameReady,
     sceneName: info.sceneName,
-    fps: null,
-    buildStamp: null,
-    canvasWidth: 0,
-    canvasHeight: 0,
-    visibleWidth: 0,
-    visibleHeight: 0,
+    fps: info.fps,
+    buildStamp: info.buildStamp,
+    canvasWidth: info.canvasWidth,
+    canvasHeight: info.canvasHeight,
+    visibleWidth: info.visibleWidth,
+    visibleHeight: info.visibleHeight,
+    orientation: info.orientation,
+    fill: info.fill,
   }
 }
 
+/**
+ * 失败的回答。
+ *
+ * 与成功的形状保持一致：模型看到 `shell` / `logs` / `scene` 缺席时，会按成功的形状去读
+ * （`r.logs.slice(...)`），然后在错误处理里再炸一次。所以这里把「什么都没做」也显式写出来，
+ * 而不是留一堆 undefined。
+ *
+ * @param action - 产生这个回答的动作。
+ * @param code - 稳定错误码。
+ * @param reason - 一句话说明。
+ * @param extra - 调用方已知的上下文（项目、平台、壳状态）。
+ */
 function failed(
   action: string,
   code: string,
   reason: string,
   extra: Partial<GameView> = {},
 ): GameView {
-  const view: GameView = { ok: false, action, status: 'failed', code, reason, text: reason, ...extra }
+  const view: GameView = {
+    ok: false,
+    action,
+    status: 'failed',
+    code,
+    reason,
+    text: reason,
+    // 什么都没执行：显式给 0，别让模型从缺失里推断。
+    applied: 0,
+    logs: { lines: [], errors: [], truncated: false },
+    ...extra,
+  }
   return view
 }
 
@@ -313,6 +340,12 @@ function describeShell(shell: GameShell): string {
     shell.gameReady ? 'game ready' : 'game NOT ready',
   ]
   if (shell.canvasWidth > 0) parts.push(`canvas ${shell.canvasWidth}x${shell.canvasHeight}`)
+  // 可见尺寸与画布尺寸不同才值得写：留边时它就是设计分辨率，写出来反而误导。
+  if (shell.visibleWidth > 0 && (shell.visibleWidth !== shell.canvasWidth || shell.visibleHeight !== shell.canvasHeight)) {
+    parts.push(`visible ${shell.visibleWidth}x${shell.visibleHeight}`)
+  }
+  parts.push(shell.fill ? 'fill' : 'letterbox')
+  parts.push(shell.orientation)
   if (shell.buildStamp !== null) parts.push(`build ${shell.buildStamp}`)
   return parts.join(' · ')
 }
@@ -351,7 +384,11 @@ function renderView(view: GameView): string {
     lines.push(view.text ?? '')
     return lines.join('\n')
   }
-  lines.push(`${view.action} applied ${view.applied ?? 0} step(s) · ${view.shell !== undefined ? describeShell(view.shell) : 'no shell report'}`)
+  // run 不执行任何步骤：写「applied 0 step(s)」会让人以为步骤丢了。
+  const head = view.action === 'run'
+    ? `run · ${view.shell !== undefined ? describeShell(view.shell) : 'no shell report'}`
+    : `${view.action} applied ${view.applied ?? 0} step(s) · ${view.shell !== undefined ? describeShell(view.shell) : 'no shell report'}`
+  lines.push(head)
   if (view.reason !== undefined) lines.push(view.reason)
   if (view.scene !== undefined) lines.push(...describeScene(view.scene))
   if (view.probe !== undefined) lines.push(`probe: ${JSON.stringify(view.probe).slice(0, 2000)}`)
@@ -379,24 +416,42 @@ function sleep(ms: number): Promise<void> {
   })
 }
 
-/** 等工作台壳把游戏显示出来；超时或调用被取消时返回 `undefined`。 */
+/**
+ * 等工作台壳把游戏显示出来；超时或调用被取消时返回 `undefined`。
+ *
+ * @param owner - 发起这次试玩的会话。只等它自己的壳：同一个项目上另开一个会话时，
+ *   等别人的壳等于把游戏在别人面板里点起来。
+ */
 async function waitForShell(
   server: PreviewServer,
   waitMs: number,
   signal: AbortSignal | undefined,
+  owner: string,
+  background = true,
 ): Promise<AgentShellInfo | undefined> {
   const deadline = Date.now() + waitMs
-  server.setAgentWantsShell(true)
+  server.setAgentWantsShell(true, owner)
   try {
     for (;;) {
-      const shell = server.workbenchShell()
+      const remaining = deadline - Date.now()
+      const shell = await server.prepareShell(owner, background, Math.max(1000, remaining), signal)
       if (shell !== undefined && shell.visible && shell.gameReady) return shell
       if (signal?.aborted === true || Date.now() >= deadline) return undefined
       await sleep(250)
     }
   } finally {
-    server.setAgentWantsShell(false)
+    // 带上 owner：等壳是这一屏的事，结束时只清自己那一位置，别把别的会话的等待一起清掉。
+    server.setAgentWantsShell(false, owner)
   }
+}
+
+/**
+ * `shell.hidden` 该给什么建议：关掉了接管、还是接管本身起不来，是两件事。
+ *
+ * @param background - 这次调用有没有允许后台壳接管。
+ */
+function hiddenHint(background: boolean): string {
+  return background ? HIDDEN_HINT_UNAVAILABLE : HIDDEN_HINT_OFF
 }
 
 /** The plugin context, captured at registration: the attachment store is read off it per call. */
@@ -468,17 +523,26 @@ const gameTool = defineTool({
     + '- action "stop": end the playtest session and hand control back to the user.\n'
     + 'Coordinates are x/y in 0-1 of the game canvas (y down), or `space:"design"` for UI pixels (y up). '
     + '`scene[].rect` tells where a node is on screen: click its center.\n'
+    + 'Pass `orientation` ("landscape" or "portrait") to switch the shell before the steps run, so a game that '
+    + 'reflows on resize can be checked in both; `shell.orientation` reports where it ended up.\n'
+    + 'Pass `fill: true` when the game is letterboxed and you need its other layout: with the default letterbox '
+    + '`view.getVisibleSize()` stays pinned to the design resolution, so a game that picks its layout from that '
+    + 'size never leaves the one it started in. Filling resets the design resolution, so only use it on games '
+    + 'that react to resize; `shell.fill` reports the state back.\n'
     + 'Steps: move {x,y,durationMs?}; down {x,y?}; drag {x,y,durationMs?}; up {x,y?}; click {x,y,count?:1|2}; '
     + 'key {code,down?,holdMs?} (W/A/S/D also drive the virtual stick, exactly as when a person presses them); '
     + 'wait {ms}.\n'
     + 'observe: {scene?, logs?, screenshot?, maxSide?}. scene = active nodes with their rect, Label text and the '
     + 'game components\' own fields (score, lives, positions); logs = console output and uncaught errors since '
     + 'the previous call; screenshot = a JPEG of the canvas saved under <project>/temp/playtest, attached to the '
-    + 'result when the host supports image attachments. scene and logs default to true. If the game defines '
-    + 'window.__cocosAgentProbe(), its return value comes back as `probe`.\n'
+    + 'result when the host supports image attachments. The screenshot is taken at the canvas\'s own pixel size '
+    + '(maxSide defaults to 1440), so it stays readable on a high-density phone shell. scene and logs default to '
+    + 'true. If the game defines window.__cocosAgentProbe(), its return value comes back as `probe`.\n'
     + 'Failure codes: "shell.absent" (the workbench preview is not open), "shell.hidden" (its tab is in the '
-    + 'background, so the game is paused — ask the user to bring it back), "shell.reloading" (a rebuild just '
+    + 'background and the headless fallback was disabled), "shell.reloading" (a rebuild just '
     + 'swapped the game), "agent.stopped" (the user pressed stop), "preview.idle" (call action "run" first). '
+    + 'When the workbench tab is hidden or throttled the plugin starts its own headless browser on the same '
+    + 'device page and keeps playing there, so the user can switch away; pass background:false to disable that. '
     + 'A rebuild restarts the game and resets progress. The session — and the human-input lock — ends by itself '
     + 'after 60 seconds without a cocos_game call, or at once with action "stop"; call "stop" when the test is done. '
     + 'Never call this tool in parallel with itself.',
@@ -510,7 +574,7 @@ const gameTool = defineTool({
         scene: { type: 'boolean', description: 'Active nodes with rect and component fields. Default true.' },
         logs: { type: 'boolean', description: 'Console output and uncaught errors since the last call. Default true.' },
         screenshot: { type: 'boolean', description: 'JPEG of the canvas. Default false.' },
-        maxSide: { type: 'integer', description: 'Longest side of the screenshot in pixels. Default 480.' },
+        maxSide: { type: 'integer', description: 'Longest side of the screenshot in pixels, up to 1440. Default 1440: the canvas is captured at its own pixel size so text stays readable.' },
       },
       description: 'What to bring back after the steps.',
     },
@@ -520,7 +584,20 @@ const gameTool = defineTool({
       description: 'Coordinate space of step x/y: "normalized" (0-1 of the canvas, y down, default) or "design" (UI pixels, y up).',
     },
     settleMs: { type: 'integer', description: 'act only: wait this long after the steps before observing. Default 120.' },
+    orientation: {
+      type: 'string',
+      enum: ['landscape', 'portrait'],
+      description: 'act only: switch the shell to this orientation before running the steps. Use it to check both layouts of a game that reflows on resize; the shell reports the orientation it ended up in.',
+    },
+    fill: {
+      type: 'boolean',
+      description: 'act only: stretch the game across the whole screen instead of letterboxing it at its design ratio. Needed when a game decides its layout from view.getVisibleSize(): with the default letterbox that size stays pinned to the design resolution, so such a game never reaches its other layout. Resets the design resolution, so only correct for games that react to resize; the shell reports the state back as shell.fill.',
+    },
     timeoutMs: { type: 'integer', description: `act only: give up on the shell after this long. Default ${DEFAULT_TIMEOUT_MS}.` },
+    background: {
+      type: 'boolean',
+      description: 'When the workbench shell cannot run (its tab is hidden or throttled), let the plugin drive a headless browser instead. Default true; pass false to fail with shell.hidden instead.',
+    },
   },
   output: {
     schema: GAME_OUTPUT_SCHEMA,
@@ -535,6 +612,9 @@ const gameTool = defineTool({
   },
   async execute(args, exec): Promise<GameView> {
     const action = args.action ?? 'run'
+    // 会话身份：同一个项目的两个会话共用一台预览服务器，试玩指令必须认人。
+    // 没有会话上下文时退化成空串，与老壳（不带 sid）同组，保持旧行为。
+    const owner = exec.agent === undefined ? '' : String(exec.agent.id)
     const projectPath = resolveProjectPath(args.project)
     if (projectPath === undefined) {
       return { ok: false, action, status: 'failed', code: 'no-project', reason: NO_PROJECT_REASON, text: NO_PROJECT_REASON }
@@ -548,7 +628,9 @@ const gameTool = defineTool({
 
     if (action === 'stop') {
       const server = getPreviewManager()?.serverFor(projectPath, platform)
-      const ended = server?.endAgentSession('stop') ?? false
+      // 带上会话：同一个项目的两个会话共用一个服务器，这一句只该结束自己那一屏的试玩。
+      // 没有会话上下文（`''`）时按全局结束，保持旧行为。
+      const ended = server?.endAgentSession('stop', owner === '' ? undefined : owner) ?? false
       return {
         ok: true,
         action,
@@ -592,7 +674,13 @@ const gameTool = defineTool({
       if (server === undefined) {
         return failed(action, 'preview.idle', AGENT_MESSAGES.idle, { project: projectPath, platform: outcome.platform })
       }
-      const shell = await waitForShell(server, clamp(args.waitMs, 1000, 60_000, DEFAULT_WAIT_MS), exec.signal)
+      const shell = await waitForShell(
+        server,
+        clamp(args.waitMs, 1000, 60_000, DEFAULT_WAIT_MS),
+        exec.signal,
+        owner,
+        args.background !== false,
+      )
       if (shell === undefined) {
         return {
           ok: false,
@@ -641,8 +729,12 @@ const gameTool = defineTool({
           observe,
           space: args.space === 'design' ? 'design' : 'normalized',
           settleMs: clamp(args.settleMs, 0, 5000, 120),
+          ...(args.orientation === 'portrait' || args.orientation === 'landscape'
+            ? { orientation: args.orientation }
+            : {}),
+          ...(typeof args.fill === 'boolean' ? { fill: args.fill } : {}),
         },
-        { timeoutMs: clamp(args.timeoutMs, 1000, 60_000, DEFAULT_TIMEOUT_MS), signal: exec.signal },
+        { timeoutMs: clamp(args.timeoutMs, 1000, 60_000, DEFAULT_TIMEOUT_MS), signal: exec.signal, owner, background: args.background !== false },
       )
     } catch (error) {
       if (error instanceof AgentRequestError) {
@@ -650,7 +742,7 @@ const gameTool = defineTool({
         if (error.code === 'shell.absent' || error.code === 'preview.idle') {
           view.hint = 'Call cocos_game with action "run" and keep the workbench tab visible.'
         }
-        if (error.code === 'shell.hidden') view.hint = HIDDEN_HINT
+        if (error.code === 'shell.hidden') view.hint = hiddenHint(args.background !== false)
         return view
       }
       throw error
@@ -659,11 +751,11 @@ const gameTool = defineTool({
     const base = { project: projectPath, platform, applied: result.applied, shell: result.shell }
     if (!result.ok) {
       const view = failed(action, result.code ?? 'agent.failed', result.message ?? 'The workbench shell refused the command.', base)
-      if (result.code === 'shell.hidden') view.hint = HIDDEN_HINT
+      if (result.code === 'shell.hidden') view.hint = hiddenHint(args.background !== false)
       return view
     }
     if (!result.shell.visible) {
-      return failed(action, 'shell.hidden', AGENT_MESSAGES.hidden, { ...base, hint: HIDDEN_HINT })
+      return failed(action, 'shell.hidden', AGENT_MESSAGES.hidden, { ...base, hint: hiddenHint(args.background !== false) })
     }
 
     const view = compact({

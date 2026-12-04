@@ -30,6 +30,7 @@ import { extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { contentTypeFor } from './mime.js'
 import { injectTouchPolyfill } from './inject.js'
 import { DEFAULT_EVENTS_PATH, DEFAULT_GAME_BASE_PATH, renderDevicePage } from './device.js'
+import { HeadlessShell, START_TIMEOUT_MS } from './headless.js'
 import { lanAddress, makeToken, tokenGuard } from '../lan.js'
 import { qrMatrix, qrPath } from './qr.js'
 import type { BuildTask } from '../build/types.js'
@@ -131,6 +132,21 @@ export interface AgentCommand {
   space?: 'normalized' | 'design'
   /** 步骤做完后等引擎跑几帧再观测，毫秒。 */
   settleMs?: number
+  /**
+   * 执行前先把壳切到这个方向。
+   *
+   * 有些游戏按横竖屏出两套排布，而壳的方向原来只有面板上的按钮能改：agent 想验横屏，
+   * 只能靠游戏自己留的调试键。带上这一位就能直接切，切完再截图。
+   */
+  orientation?: 'landscape' | 'portrait'
+  /**
+   * 执行前把画面切成铺满 / 留边。
+   *
+   * 留边时 `view.getVisibleSize()` 恒等于设计分辨率（引擎 NO_BORDER 的语义），
+   * 靠可见尺寸判方向的游戏因此永远走不到另一套布局——这是「横屏一直改不通」的根因。
+   * 铺满会重设设计分辨率，只对响应 resize 的游戏正确，所以默认不动。
+   */
+  fill?: boolean
 }
 
 /** 一个连着事件流的壳。 */
@@ -138,11 +154,52 @@ export interface AgentShellInfo {
   readonly id: string
   /** `workbench`：嵌在工作台 iframe 里，会应答 agent 指令；`standalone`：单独打开的页面，只显示不回答。 */
   readonly role: 'workbench' | 'standalone'
+  /**
+   * 这个壳是不是后台壳（插件自己拉起的无头浏览器）。
+   *
+   * 后台壳与面板壳都报 `role: 'workbench'`，但收尾方式相反：面板重新可见时后台壳
+   * 必须让位，否则两个壳同时在线，一条指令两边各动一遍。
+   */
+  readonly headless: boolean
+  /**
+   * 这个壳属于哪个会话（`''` = 壳没报，或老版本壳）。
+   *
+   * 同一个项目可以同时开在两个会话里，它们共用一个预览服务器；没有这一位，
+   * `workbenchShell()` 只能挑第一个，试玩指令就会落到别人那一屏。
+   */
+  readonly owner: string
   readonly since: number
   readonly lastSeen: number
   readonly visible: boolean
   readonly gameReady: boolean
   readonly sceneName: string | null
+  /**
+   * 这个壳现在的方向（`landscape` / `portrait`）。
+   *
+   * 面板与后台壳是同一份游戏的两个载体，方向必须一致：面板竖屏时拉起的后台壳若按默认
+   * 横屏起来，同一份游戏在两处会摆出两套排布，截图和 `space:"design"` 的坐标都对不上。
+   */
+  readonly orientation: 'landscape' | 'portrait'
+  /**
+   * 画面是铺满还是按设计比例留边。
+   *
+   * 留边时 `view.getVisibleSize()` 恒等于设计分辨率（引擎 NO_BORDER 的语义），
+   * 靠可见尺寸判方向的游戏因此永远走不到另一套布局——模型需要这一位才能判断
+   * 自己看到的尺寸是不是真的跟容器走。
+   */
+  readonly fill: boolean
+  /**
+   * 下面这些是壳每次上报都会带的运行时数值。
+   *
+   * 以前注册表只留了身份与状态，`cocos_game run` 拿到的壳没有 fps 与画布尺寸，
+   * 模型据此以为游戏没在渲染。老壳不报这些时保留上一次的值（没有就是 null / 0）。
+   */
+  readonly fps: number | null
+  readonly buildStamp: string | null
+  readonly canvasWidth: number
+  readonly canvasHeight: number
+  readonly visibleWidth: number
+  readonly visibleHeight: number
 }
 
 /** `/state` 里给面板的会话摘要。 */
@@ -178,6 +235,10 @@ export interface AgentResult {
     readonly canvasHeight: number
     readonly visibleWidth: number
     readonly visibleHeight: number
+    /** 这个壳现在的方向；老壳不报时按横屏。 */
+    readonly orientation: 'landscape' | 'portrait'
+    /** 画面铺满还是留边；老壳不报时按留边。 */
+    readonly fill: boolean
   }
   readonly scene?: readonly unknown[]
   readonly probe?: unknown
@@ -296,6 +357,40 @@ function pathnameOf(url: string | undefined): string {
   return cut < 0 ? raw : raw.slice(0, cut)
 }
 
+/** 一条事件流属于谁：哪个会话、哪个壳。 */
+interface StreamIdentity {
+  /** 会话 id（`''` = 没报，比如从手机直接打开的独立页）。 */
+  readonly owner: string
+  /** 壳 id（`''` = 老壳没报）。同一会话可能同时有面板壳与后台壳在线，靠它分辨。 */
+  readonly shellId: string
+}
+
+/**
+ * The session and shell an event stream belongs to, read off its own request URL.
+ *
+ * The workbench panel puts `sid` in the shell's address, so both the event
+ * stream and every agent report carry it without a second handshake. A shell
+ * opened straight from a phone has no session and reports `''`.
+ *
+ * `shellId` is the second half: one session can have two shells online at once
+ * (the panel iframe and the headless one it falls back to), and a command must
+ * reach exactly one of them. Shells from before this parameter existed report
+ * `''` and keep the old "everyone on this session" delivery.
+ */
+function streamIdentity(request: IncomingMessage): StreamIdentity {
+  try {
+    const params = new URL(request.url ?? '/', 'http://127.0.0.1').searchParams
+    const owner = params.get('sid')
+    const shellId = params.get('shellId')
+    return {
+      owner: owner === null ? '' : owner.slice(0, 128),
+      shellId: shellId === null ? '' : shellId.slice(0, 64),
+    }
+  } catch {
+    return { owner: '', shellId: '' }
+  }
+}
+
 /** A usable CSS pixel count, or `undefined` when the value cannot be one. */
 function positiveSide(value: number | undefined): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
@@ -395,8 +490,17 @@ export class PreviewServer {
   #lastError: string | undefined
   #notes: string[] = []
 
-  /** Open phone-shell event streams, keyed by nothing: they are all equal. */
-  #deviceStreams = new Set<ServerResponse>()
+  /**
+   * Open phone-shell event streams.
+   *
+   * Keyed by stream, valued by the session **and** shell that opened it. Two
+   * sessions can show the same project, so they share one server and one set of
+   * streams: without the owner an agent command meant for one shell would reach
+   * every shell on the port, and the wrong game would play. The shell id is the
+   * second half of that: one session can have the panel iframe and the headless
+   * fallback online together, and a command has to land on exactly one.
+   */
+  #deviceStreams = new Map<ServerResponse, StreamIdentity>()
   /** Last build outcome the shell was told about. */
   #deviceBuiltAt: number | null = null
   #deviceError: string | null = null
@@ -436,12 +540,43 @@ export class PreviewServer {
     onAbort: (() => void) | undefined
   }>()
   #agentSeq = 0
+  /**
+   * 有一条请求正在「占位」——已通过并发检查、还在等壳，尚未进 `#agentPending`。
+   *
+   * 没有这一位的话，`agentRequest` 里 `#agentPending.size` 的检查和 `set` 之间隔着
+   * 一次 `await`，两路并发调用会同时通过检查，然后一起下发。
+   */
+  #agentReserving = false
   #agentActive = false
   #agentStep = 0
   #agentSince: number | null = null
   #agentLastReason: string | null = null
   #agentIdleTimer: NodeJS.Timeout | undefined
   #agentWantsShell = false
+  /** 谁在等壳（`run` 的等待期）。`null` = 没人认领，按全局报。 */
+  #agentWantsOwner: string | null = null
+  /**
+   * 正在试玩的那个会话。
+   *
+   * 试玩是全局唯一的（一屏只有一双鼠标），但「谁在试玩」必须记下来：控制消息只发给
+   * 它的壳，`/state` 也只对它报 active，别的会话的面板才不会跟着锁住。
+   */
+  #agentOwner: string | null = null
+  /**
+   * 正在试玩的那个壳。
+   *
+   * 一个会话可能同时有两个壳在线（面板 iframe 与后台壳）：控制消息只发给真正在
+   * 应答的那一个，否则两个壳同时锁住、同时收指令，一条步骤会跑两遍。
+   */
+  #agentShellId: string | null = null
+  /**
+   * 面板里的壳看不见时顶上的后台壳。
+   *
+   * 面板跑在 DSH 宿主的 Electron 窗口里，窗口被挡住或最小化时渲染被节流，rAF 一停
+   * 壳就自报 hidden。后台壳是同一张 `__device/` 页，只是换了个不被节流的载体，
+   * 所以指令格式、上报格式、判据全都不变。
+   */
+  #headless = new HeadlessShell()
 
   constructor(options: PreviewServerOptions) {
     this.projectPath = options.projectPath
@@ -581,6 +716,8 @@ export class PreviewServer {
     if (this.#state !== 'closed') this.#state = 'closed'
     // agent 会话先收尾：壳收到 stop 会自己解锁，在途的请求不能等到超时。
     this.#resetAgent()
+    // 后台壳是本插件拉起的进程，插件一卸就得跟着走，不能留在用户机器上。
+    this.#headless.stop()
     // Phone shells hold long-lived event streams; closing them first is what
     // lets `close()` finish instead of waiting for a socket timeout.
     this.#closeDeviceStreams()
@@ -803,7 +940,34 @@ export class PreviewServer {
     // 一份时，每个事件都会被处理两遍：一次 rebuilt 触发两次换帧，后一次把刚加载好的
     // 游戏再重载一遍。只发命名帧，两种监听里只有按类型的那一个会响应。
     const named = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-    for (const stream of this.#deviceStreams) stream.write(named)
+    for (const stream of this.#deviceStreams.keys()) stream.write(named)
+  }
+
+  /**
+   * Send an agent command to one shell.
+   *
+   * Build events are the same for everyone and stay on {@link broadcast}; a
+   * playtest command is not — it drives a mouse. Two sessions can preview the
+   * same project, so the command has to name its owner, or the shell that
+   * happens to be first receives it and the wrong game plays. Within one session
+   * there can also be two shells (the panel iframe and the headless fallback),
+   * so the shell id picks which one: sending to both would run the steps twice
+   * and fight over the same touch point.
+   *
+   * @param owner - the session the command belongs to (`''` reaches only shells
+   *   that reported no session, which is what a standalone phone shell is).
+   * @param shellId - the exact shell; `undefined` keeps the "every shell of this
+   *   session" behaviour that an older shell needs.
+   */
+  #sendAgent(command: AgentCommand, owner: string, shellId?: string): void {
+    if (this.#deviceStreams.size === 0) return
+    const named = `event: agent\ndata: ${JSON.stringify({ type: 'agent', command })}\n\n`
+    for (const [stream, identity] of this.#deviceStreams) {
+      if (identity.owner !== owner) continue
+      // 老壳不报 shellId：它连的那条流也没带，只能按会话发，保持旧行为。
+      if (shellId !== undefined && identity.shellId !== '' && identity.shellId !== shellId) continue
+      stream.write(named)
+    }
   }
 
   /** What the shell reports through `GET /__device/state`. */
@@ -1152,7 +1316,7 @@ export class PreviewServer {
     if (hello.type === 'failed') hello.errorLine = this.#deviceError ?? undefined
     response.write(`data: ${JSON.stringify(hello)}\n\n`)
 
-    this.#deviceStreams.add(response)
+    this.#deviceStreams.set(response, streamIdentity(request))
     this.#ensureDevicePing()
 
     const detach = (): void => {
@@ -1172,7 +1336,7 @@ export class PreviewServer {
         return
       }
       const frame = `event: ping\ndata: ${JSON.stringify({ type: 'ping', at: Date.now() })}\n\n`
-      for (const stream of this.#deviceStreams) stream.write(frame)
+      for (const stream of this.#deviceStreams.keys()) stream.write(frame)
     }, SSE_PING_MS)
     // An idle phone must never keep the plugin process alive on its own.
     this.#devicePing.unref?.()
@@ -1187,7 +1351,7 @@ export class PreviewServer {
   /** Close every open event stream; called on `stop()` so disposal cannot hang. */
   #closeDeviceStreams(): void {
     this.#stopDevicePing()
-    for (const stream of this.#deviceStreams) {
+    for (const stream of this.#deviceStreams.keys()) {
       try {
         stream.end()
       } catch {
@@ -1267,27 +1431,69 @@ export class PreviewServer {
     return live
   }
 
-  /** 第一个能应答 agent 指令的壳：优先可见且游戏已就绪的那个。 */
-  workbenchShell(): AgentShellInfo | undefined {
-    const shells = this.agentShells().filter((shell) => shell.role === 'workbench')
+  /**
+   * The shell that may answer agent commands for one session.
+   *
+   * Filtering by owner is what keeps two sessions on the same project apart: a
+   * command for session A must never reach the shell showing session B.
+   *
+   * @param owner - the session asking. `undefined` keeps the old
+   *   "any workbench shell" behaviour, which is what a caller without a session
+   *   context (a standalone phone page, an older shell) still gets.
+   */
+  workbenchShell(owner?: string): AgentShellInfo | undefined {
+    const workbench = this.agentShells().filter((shell) => shell.role === 'workbench')
+    const shells = owner === undefined ? workbench : workbench.filter((shell) => shell.owner === owner)
     return shells.find((shell) => shell.visible && shell.gameReady) ?? shells[0]
   }
 
-  /** `/state` 给面板的会话摘要。 */
-  agentSession(): AgentSessionView {
+  /** 这个会话的面板壳（不是后台壳）；面板重新可见时用它判断要不要让后台壳让位。 */
+  #panelShell(owner: string): AgentShellInfo | undefined {
+    const shells = this.agentShells().filter((shell) => shell.role === 'workbench' && shell.owner === owner && !shell.headless)
+    return shells.find((shell) => shell.visible && shell.gameReady) ?? shells[0]
+  }
+
+  /**
+   * `/state` 给面板的会话摘要。
+   *
+   * @param owner - 问这个问题的会话。带上它，别的会话的试玩就不会把这一屏的
+   *   面板也锁住；不带（老壳、独立手机页）仍按全局报，保持旧行为。
+   */
+  agentSession(owner?: string): AgentSessionView {
+    // 会话归属分两段：真在试玩时是 #agentOwner；只在等壳（run 的等待期）时是
+    // #agentWantsOwner。两段都要认，否则 run 等壳期间面板不切预览——那是回归。
+    const claim = this.#agentActive ? this.#agentOwner : this.#agentWantsShell ? this.#agentWantsOwner : null
+    // 没有归属（老壳、独立手机页、还没人认领）时按全局报，保持旧行为。
+    const mine = owner === undefined || claim === null || claim === owner
     return {
-      active: this.#agentActive,
-      step: this.#agentStep,
-      since: this.#agentSince,
-      lastReason: this.#agentLastReason,
-      wantsShell: this.#agentActive || this.#agentWantsShell,
-      shells: this.agentShells().length,
+      active: this.#agentActive && mine,
+      step: mine ? this.#agentStep : 0,
+      since: mine ? this.#agentSince : null,
+      lastReason: mine ? this.#agentLastReason : null,
+      wantsShell: mine && (this.#agentActive || this.#agentWantsShell),
+      // 壳的数量也只数自己那一屏的：别的会话开着几个壳与这一屏无关。
+      shells: owner === undefined
+        ? this.agentShells().length
+        : this.agentShells().filter((shell) => shell.owner === owner).length,
     }
   }
 
-  /** `cocos_game run` 等壳出现期间置位，面板据此切到预览；`false` 只清这一位。 */
-  setAgentWantsShell(wants: boolean): void {
-    this.#agentWantsShell = wants
+  /**
+   * `cocos_game run` 等壳出现期间置位，面板据此切到预览；`false` 只清这一位。
+   *
+   * @param owner - 谁在等。带上它，别的会话的面板才不会被这一屏的等待状态带走。
+   */
+  setAgentWantsShell(wants: boolean, owner?: string): void {
+    if (wants) {
+      this.#agentWantsShell = true
+      this.#agentWantsOwner = owner ?? null
+      return
+    }
+    // 清的时候同样认归属：A 还在等壳，B 的一次 run 结束不能把 A 那一屏的等待状态
+    // 一起清掉——面板据此切预览，清掉之后 A 的面板就不会再跟过去了。
+    if (owner !== undefined && this.#agentWantsOwner !== null && this.#agentWantsOwner !== owner) return
+    this.#agentWantsShell = false
+    this.#agentWantsOwner = null
   }
 
   /**
@@ -1295,31 +1501,63 @@ export class PreviewServer {
    *
    * 同一时刻只允许一条在途：两路鼠标事件交错会互相抢引擎里同一个 0 号触点。
    * `signal` 中止时立刻撤下在途请求，让工具体尽快落地。
+   *
+   * 面板里的壳看不见（宿主窗口被挡住、最小化、切到后台）时，会先拉起一个后台壳顶上：
+   * 那是同一张 `__device/` 页，只是换成不受宿主节流的无头浏览器，所以指令与上报格式
+   * 都不变。`background: false` 可以关掉这个接管，让调用方自己处理 `shell.hidden`。
    */
-  agentRequest(
+  async agentRequest(
     command: Omit<AgentCommand, 'seq'>,
-    options: { timeoutMs: number; signal?: AbortSignal },
+    options: { timeoutMs: number; signal?: AbortSignal; owner?: string; background?: boolean },
   ): Promise<AgentResult> {
     if (this.#state !== 'listening') {
-      return Promise.reject(new AgentRequestError('preview.idle', AGENT_MESSAGES.idle))
+      throw new AgentRequestError('preview.idle', AGENT_MESSAGES.idle)
     }
-    if (this.#agentPending.size > 0) {
-      return Promise.reject(new AgentRequestError('agent.busy', AGENT_MESSAGES.busy))
+    // 这条检查必须和「占位」在同一个同步片段里完成：下面要 await 等壳，中间隔着
+    // 一次挂起，两路并发调用会双双通过检查、双双下发，抢引擎里同一个 0 号触点。
+    if (this.#agentReserving || this.#agentPending.size > 0) {
+      throw new AgentRequestError('agent.busy', AGENT_MESSAGES.busy)
     }
-    const shell = this.workbenchShell()
-    if (shell === undefined || this.#deviceStreams.size === 0) {
-      return Promise.reject(new AgentRequestError('shell.absent', AGENT_MESSAGES.absent))
+    this.#agentReserving = true
+    // 整条调用的预算从进函数就开始算：等壳（可能要拉一个无头浏览器）与等回答共用
+    // 这一份，否则 `act` 的 timeoutMs 会变成「等壳 + 执行」两倍。
+    const deadline = Date.now() + options.timeoutMs
+    const owner = options.owner
+    let shell: AgentShellInfo | undefined
+    try {
+      shell = await this.#ensureShell(
+        owner,
+        options.background !== false,
+        Math.max(1000, deadline - Date.now()),
+        options.signal,
+      )
+    } finally {
+      this.#agentReserving = false
     }
-    if (!shell.visible) return Promise.reject(new AgentRequestError('shell.hidden', AGENT_MESSAGES.hidden))
+    if (shell === undefined) {
+      // 被取消时报「取消」，不要报成「没有壳」：调用方已经放弃这次调用了，
+      // 回一句 shell.absent 会让模型以为工作台没开，去修一个不存在的问题。
+      if (options.signal?.aborted === true) {
+        throw new AgentRequestError('ABORTED', 'The cocos_game call was cancelled.')
+      }
+      throw new AgentRequestError('shell.absent', AGENT_MESSAGES.absent)
+    }
+    if (options.signal?.aborted === true) {
+      throw new AgentRequestError('ABORTED', 'The cocos_game call was cancelled.')
+    }
+    if (!shell.visible) throw new AgentRequestError('shell.hidden', AGENT_MESSAGES.hidden)
 
-    this.#armAgentSession()
+    // 用壳自己报的 owner，而不是调用方传的那个：壳才是真正会动的那个，指令必须发到
+    // 它连的那条流上，否则 `''`（独立手机页）与带会话的流会互相等不到回答。
+    // shellId 同样重要：同一会话的面板壳与后台壳可能同时在线，只按会话发会让两边都跑。
+    this.#armAgentSession(shell.owner, shell.id)
     const seq = ++this.#agentSeq
     const payload: AgentCommand = { ...command, seq }
     return new Promise<AgentResult>((resolveRequest, rejectRequest) => {
       const timer = setTimeout(() => {
         this.#agentPending.delete(seq)
         rejectRequest(new AgentRequestError('shell.timeout', AGENT_MESSAGES.timeout))
-      }, options.timeoutMs)
+      }, Math.max(1000, deadline - Date.now()))
       timer.unref?.()
       const signal = options.signal
       const onAbort = (): void => {
@@ -1331,37 +1569,150 @@ export class PreviewServer {
       }
       this.#agentPending.set(seq, { resolve: resolveRequest, reject: rejectRequest, timer, signal, onAbort })
       signal?.addEventListener('abort', onAbort, { once: true })
-      this.broadcast({ type: 'agent', command: payload })
+      this.#sendAgent(payload, shell.owner, shell.id)
     })
+  }
+
+  /**
+   * 找一个现在能应答的壳，必要时把后台壳拉起来。
+   *
+   * 顺序是「面板优先」：面板里的壳看得见就用它，看得见的东西用户也能盯着；看不见或
+   * 根本不在，才让后台壳顶上。没有 owner 时不做接管——那时连这是谁的会话都不知道，
+   * 拉起一个无头浏览器只会是个没人认领的进程。
+   *
+   * @param budgetMs - 最多花多久等后台壳报到，由调用方的超时预算决定。
+   * @param signal - 调用方被取消时立刻放弃等待，不再为一个没人要的结果拖满预算。
+   * @returns 能用的壳；`undefined` 表示确实没有（没浏览器、起不来、超时、被取消）。
+   */
+  async #ensureShell(
+    owner: string | undefined,
+    allowBackground: boolean,
+    budgetMs?: number,
+    signal?: AbortSignal,
+  ): Promise<AgentShellInfo | undefined> {
+    // 只认面板壳：后台壳也是 role='workbench'，把它当成「面板看得见」会让它在下一句
+    // 把自己收掉（见下面的 stop），于是每次调用都在重开浏览器。
+    const panel = owner === undefined ? this.workbenchShell() : this.#panelShell(owner)
+    if (panel !== undefined && panel.visible) {
+      // 面板又看得见了：后台壳已经没用，收掉。不收的话同一会话会有两个壳同时在线，
+      // 一条指令发下去两边都动，用户看着的那一屏与后台那一份各走一遍。
+      if (this.#headless.running && this.#headless.owner === owner) this.#headless.stop()
+      return panel
+    }
+
+    if (!allowBackground || owner === undefined || owner === '') return panel
+    if (signal?.aborted === true) return panel
+
+    // 后台壳进程还在，但它已经不报到了（游戏崩了、TTL 过期、页面卡死）：先收掉再重开。
+    // 不收的话 start() 会因为「已经有一个在跑」而直接返回，这条会话就永远卡在 shell.absent。
+    // 只在它已经跑够久（早该报到了）时才收，否则会把刚 spawn、还在冷启动的那个杀掉。
+    if (this.#headless.owner === owner
+      && this.workbenchShell(owner) === undefined
+      && this.#headless.ageMs > START_TIMEOUT_MS) {
+      this.#headless.stop()
+    }
+
+    // 后台壳报到之后自己会出现在 `#agentShells` 里，所以这里只需要问一句。
+    await this.#headless.start(
+      this.url,
+      owner,
+      () => {
+        const shell = this.workbenchShell(owner)
+        return shell !== undefined && shell.visible && shell.gameReady
+      },
+      budgetMs,
+      signal,
+      // 面板的方向就是后台壳的方向：面板竖屏时后台壳按横屏起来，同一份游戏会摆出
+      // 两套排布，截图和 design 坐标都对不上。
+      panel?.orientation ?? 'landscape',
+    )
+    // 等壳期间面板可能又变可见了：那时该用它，别把指令继续发给后台那份。
+    const settled = owner === undefined ? undefined : this.#panelShell(owner)
+    if (settled !== undefined && settled.visible && settled.gameReady) return settled
+    return this.workbenchShell(owner)
+  }
+
+  /** 后台壳是不是正跑着（面板据此说明「现在跑在后台」）。 */
+  get backgroundShellOwner(): string | undefined {
+    return this.#headless.owner
+  }
+
+  /**
+   * 让一个壳准备好接指令，必要时拉起后台壳。
+   *
+   * 给 `cocos_game run` 用：它原来只轮询面板里的壳，面板不可见时只能等到超时；
+   * 现在会顺手把后台壳拉起来，用户切走也能继续。
+   *
+   * @param budgetMs - 等后台壳报到的上限，通常传调用方剩下的等待预算。
+   * @param signal - 调用方取消时放弃等待。
+   */
+  async prepareShell(
+    owner: string,
+    allowBackground: boolean,
+    budgetMs?: number,
+    signal?: AbortSignal,
+  ): Promise<AgentShellInfo | undefined> {
+    return this.#ensureShell(owner, allowBackground, budgetMs, signal)
   }
 
   /**
    * 结束 agent 会话：壳收到 `stop` 后解锁真人输入。
    *
+   * @param owner - 谁在要求结束。带上它，只有那一屏的会话会结束：同一个项目的两个会话
+   *   共用一个服务器，`cocos_game stop` 或面板上的「停止」不该把别人的试玩一起收掉。
+   *   不带（老壳、独立手机页）仍按全局结束，保持旧行为。
    * @returns 是否真的结束了一个进行中的会话。
    */
-  endAgentSession(reason: 'stop' | 'user' | 'idle' | 'shell'): boolean {
+  endAgentSession(reason: 'stop' | 'user' | 'idle' | 'shell', owner?: string): boolean {
+    // 谁在玩、谁在等，就是这一句「结束」的归属。别人来收一律不理会：连 wantsShell
+    // 都不能清，那是别人那一屏的等待。没人在玩也没人在等时 claim 是 null，此时谁都
+    // 可以走完流程——清的是本来就空的状态，没有误伤的对象。
+    const claim = this.#agentActive ? this.#agentOwner : this.#agentWantsShell ? this.#agentWantsOwner : null
+    if (owner !== undefined && claim !== null && claim !== owner) return false
     this.#agentWantsShell = false
+    this.#agentWantsOwner = null
     if (this.#agentIdleTimer !== undefined) {
       clearTimeout(this.#agentIdleTimer)
       this.#agentIdleTimer = undefined
     }
+    // 后台壳先收：`run` 等壳时拉起它之后并没有 arm（那时还没有指令要下发），
+    // 所以「会话没 active」不代表没有后台浏览器在跑。只收自己那一屏的。
+    this.#releaseHeadless(owner)
     if (!this.#agentActive) return false
+    const activeOwner = this.#agentOwner ?? ''
+    const shellId = this.#agentShellId ?? undefined
     this.#agentActive = false
+    this.#agentOwner = null
+    this.#agentShellId = null
     this.#agentLastReason = reason
     const message = reason === 'user' ? AGENT_MESSAGES.user : AGENT_MESSAGES.stopped
     this.#rejectAgentPending(new AgentRequestError('agent.stopped', message))
-    this.broadcast({ type: 'agent', command: { seq: 0, control: 'stop' } })
+    this.#sendAgent({ seq: 0, control: 'stop' }, activeOwner, shellId)
     return true
   }
 
+  /**
+   * 收掉后台壳，只收属于这一屏的那个。
+   *
+   * @param owner - 要求收尾的会话；`undefined` 表示不问归属，谁都收（服务器关停时用）。
+   */
+  #releaseHeadless(owner: string | undefined): void {
+    if (!this.#headless.running) return
+    if (owner !== undefined && this.#headless.owner !== owner) return
+    this.#headless.stop()
+  }
+
   /** 新会话的第一条指令先让壳进入锁定态；之后每条指令都续一次空闲计时。 */
-  #armAgentSession(): void {
+  #armAgentSession(owner: string, shellId: string): void {
+    // 归属每次都同步：试玩中途可能从面板壳换成后台壳（用户切走再切回来），
+    // 只记第一次的那个，收尾时的 stop 就会发给一个已经不玩的壳。
+    this.#agentOwner = owner
+    this.#agentShellId = shellId
     if (!this.#agentActive) {
       this.#agentActive = true
       this.#agentSince = Date.now()
       this.#agentLastReason = null
-      this.broadcast({ type: 'agent', command: { seq: 0, control: 'start' } })
+      this.#sendAgent({ seq: 0, control: 'start' }, owner, shellId)
     }
     if (this.#agentIdleTimer !== undefined) clearTimeout(this.#agentIdleTimer)
     this.#agentIdleTimer = setTimeout(() => {
@@ -1383,15 +1734,20 @@ export class PreviewServer {
   /** 服务器要关了：会话、在途请求、壳登记一样不留。 */
   #resetAgent(): void {
     this.#agentWantsShell = false
+    this.#agentWantsOwner = null
     if (this.#agentIdleTimer !== undefined) {
       clearTimeout(this.#agentIdleTimer)
       this.#agentIdleTimer = undefined
     }
     if (this.#agentActive) {
+      const owner = this.#agentOwner ?? ''
+      const shellId = this.#agentShellId ?? undefined
       this.#agentActive = false
+      this.#agentOwner = null
+      this.#agentShellId = null
       this.#agentLastReason = 'shell'
       // 流还开着就先告诉壳解锁；已经断了的话，壳会在流断开时自己解锁。
-      this.broadcast({ type: 'agent', command: { seq: 0, control: 'stop' } })
+      this.#sendAgent({ seq: 0, control: 'stop' }, owner, shellId)
     }
     this.#rejectAgentPending(new AgentRequestError('preview.idle', AGENT_MESSAGES.idle))
     this.#agentShells.clear()
@@ -1427,18 +1783,25 @@ export class PreviewServer {
     const id = typeof report.shellId === 'string' ? report.shellId.slice(0, 64) : ''
     if (id === '') return false
     const type = report.type
+    const owner = typeof report.owner === 'string' ? report.owner.slice(0, 128) : ''
 
     if (type === 'bye') {
+      const gone = this.#agentShells.get(id)
       this.#agentShells.delete(id)
-      if (this.#agentActive) {
+      // 只收自己那一屏的会话：别的会话的壳断开（关面板、切项目）不能把正在进行的
+      // 试玩结束掉，否则 A 正玩着，B 关个标签页就把 A 的会话连同在途请求一起打掉。
+      // 没登记过的壳（从没 hello 过）也保守按它自报的 owner 判断。
+      const byeOwner = gone === undefined ? owner : gone.owner
+      if (this.#agentActive && (this.#agentOwner === null || this.#agentOwner === byeOwner)) {
         this.#rejectAgentPending(new AgentRequestError('shell.absent', AGENT_MESSAGES.absent))
-        this.endAgentSession('shell')
+        this.endAgentSession('shell', byeOwner)
       }
       return true
     }
-    // 壳里「停止」按钮：与面板上的停止是同一个动作。
+    // 壳里「停止」按钮：与面板上的停止是同一个动作，但同样只对自己那一屏生效。
     if (type === 'abort') {
-      this.endAgentSession('user')
+      const abortOwner = this.#agentShells.get(id)?.owner ?? owner
+      if (this.#agentOwner === null || this.#agentOwner === abortOwner) this.endAgentSession('user', abortOwner)
       return true
     }
     if (type !== 'hello' && type !== 'ping' && type !== 'ready' && type !== 'result') return false
@@ -1448,27 +1811,47 @@ export class PreviewServer {
     this.#agentShells.set(id, {
       id,
       role: report.role === 'workbench' ? 'workbench' : 'standalone',
+      owner,
+      headless: report.headless === true,
       since: previous === undefined ? Date.now() : previous.since,
       lastSeen: Date.now(),
       visible: report.visible === true,
       gameReady: report.gameReady === true,
       sceneName: sceneName ?? previous?.sceneName ?? null,
+      // 老壳不报这一位：沿用上一次的，没有就按默认横屏。
+      orientation: report.orientation === 'portrait' ? 'portrait' : 'landscape',
+      fill: report.fill === true,
+      // 运行时数值：run 与 act 返回的壳必须是同一套字段，否则模型会以为游戏没在渲染。
+      // 老壳不报时沿用上一次，没有就是 null / 0。
+      fps: typeof report.fps === 'number' && Number.isFinite(report.fps)
+        ? Math.round(report.fps)
+        : previous?.fps ?? null,
+      buildStamp: typeof report.buildStamp === 'string' ? report.buildStamp : previous?.buildStamp ?? null,
+      canvasWidth: finiteNumber(report.canvasWidth) || previous?.canvasWidth || 0,
+      canvasHeight: finiteNumber(report.canvasHeight) || previous?.canvasHeight || 0,
+      visibleWidth: finiteNumber(report.visibleWidth) || previous?.visibleWidth || 0,
+      visibleHeight: finiteNumber(report.visibleHeight) || previous?.visibleHeight || 0,
     })
 
-    if (type === 'hello' && this.#agentActive) {
-      // 流重连，或第二个工作台窗口：把当前的锁定态补发给它。
-      this.broadcast({ type: 'agent', command: { seq: 0, control: 'start' } })
+    if (type === 'hello' && this.#agentActive && this.#agentOwner === owner && this.#agentShellId === id) {
+      // 流重连：把当前的锁定态补发回去。
+      // 同一会话的另一个壳（面板与后台壳同时在线）不能收到：那会让两个壳同时锁住。
+      this.#sendAgent({ seq: 0, control: 'start' }, owner, id)
     }
 
     if (type === 'result') {
       const pending = this.#agentPending.get(Number(report.seq))
       // 迟到的回答（已超时或已取消）没有人在等：丢弃。
       if (pending === undefined) return true
+      // 只有收到指令的那个壳能应答。同一个会话的另一个壳（面板与后台壳同时在线）
+      // 也可能在跑旧步骤，它的回答不能算作这一次的结果，否则坐标与截图都对不上。
+      if (this.#agentOwner !== null && owner !== this.#agentOwner) return true
+      if (this.#agentShellId !== null && this.#agentShellId !== id) return true
       this.#agentPending.delete(Number(report.seq))
       clearTimeout(pending.timer)
       if (pending.onAbort !== undefined) pending.signal?.removeEventListener('abort', pending.onAbort)
       this.#agentStep += 1
-      this.#armAgentSession()
+      this.#armAgentSession(owner, id)
       pending.resolve(agentResultOf(report))
     }
     return true
@@ -1540,6 +1923,8 @@ function agentResultOf(report: Record<string, unknown>): AgentResult {
       canvasHeight: finiteNumber(shellRaw.canvasHeight),
       visibleWidth: finiteNumber(shellRaw.visibleWidth),
       visibleHeight: finiteNumber(shellRaw.visibleHeight),
+      orientation: shellRaw.orientation === 'portrait' ? 'portrait' : 'landscape',
+      fill: shellRaw.fill === true,
     },
     ...(Array.isArray(report.scene) ? { scene: report.scene.slice(0, 80) } : {}),
     ...('probe' in report ? { probe: report.probe } : {}),

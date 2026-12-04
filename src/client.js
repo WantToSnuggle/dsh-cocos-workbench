@@ -986,11 +986,16 @@ window.__ModuleLoader__.load({
      *
      * @param orientation - 游戏页「方向」下拉框的当前值。竖屏时带上 `?orientation=portrait`，
      *   手机壳就按竖屏起来；横屏是它的默认值，不带参数。
+     * @param sid - 当前会话 id。同一个项目可能同时开着两个会话，两个面板各自嵌一个壳，
+     *   都连同一个预览服务器；带上 sid，壳才知道哪条试玩指令是自己的。
      */
-    function previewUrlOf(url, orientation) {
+    function previewUrlOf(url, orientation, sid) {
       if (typeof url !== 'string' || url === '') return url
       const base = url.endsWith('/') ? url + '__device/' : url + '/__device/'
-      return orientation === 'portrait' ? base + '?orientation=portrait' : base
+      const query = []
+      if (orientation === 'portrait') query.push('orientation=portrait')
+      if (typeof sid === 'string' && sid !== '') query.push('sid=' + encodeURIComponent(sid))
+      return query.length === 0 ? base : base + '?' + query.join('&')
     }
 
     /**
@@ -1244,12 +1249,13 @@ window.__ModuleLoader__.load({
       const stopPlaytest = useCallback(async () => {
         setRunError(null)
         try {
-          await api('/playtest/stop', { method: 'POST', body: {} })
+          // 带 sid：只停自己这一屏的会话，别把同项目另一个会话的试玩一起收掉。
+          await api('/playtest/stop' + (sid === null ? '' : '?sid=' + encodeURIComponent(sid)), { method: 'POST', body: {} })
         } catch (error) {
           setRunError(error)
         }
         loadState()
-      }, [loadState])
+      }, [loadState, sid])
 
       // -- 锁定态的收尾 ---------------------------------------------------------
       // 锁住时鼠标点在操作区上只看到 not-allowed，所以点一下让横幅闪一下，说明原因就在那儿。
@@ -1895,7 +1901,7 @@ window.__ModuleLoader__.load({
               showPreview
                 ? h('iframe', {
                     className: 'cw-frame',
-                    src: previewUrlOf(run.url, orientation),
+                    src: previewUrlOf(run.url, orientation, sid),
                     title: 'Cocos 实时预览',
                     // 主题只经 postMessage 推给壳：记下节点，壳加载完再补发一次；不碰 src。
                     ref: bindDeviceFrame,

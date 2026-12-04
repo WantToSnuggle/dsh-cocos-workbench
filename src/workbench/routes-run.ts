@@ -25,6 +25,7 @@ import { getBuildManager, requireBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
 import { getPreviewManager, PreviewRejectedError, requirePreviewManager } from '../preview/manager.js'
 import { resolveProjectPath } from '../tools/project.js'
+import { sidFromQuery } from './routes-project.js'
 import {
   defineRoute,
   err,
@@ -432,6 +433,9 @@ function registerBuildCancel(ctx: WebServerContext): () => void {
  * `POST /playtest/stop` — the user's way out of an agent playtest session.
  *
  * 试玩期间面板的操作都被锁住，这一条路由是唯一的出口：结束会话，壳随之解锁真人输入。
+ *
+ * 带 `sid` 时只结束那一屏的会话：同一个项目的两个会话共用一个预览服务器，面板上的
+ * 「停止」不该把别人正在跑的试玩一起收掉。不带时按全局结束，保持旧行为。
  */
 function registerPlaytestStop(ctx: WebServerContext): () => void {
   return defineRoute<{ readonly stopped: boolean }>(ctx, {
@@ -440,11 +444,13 @@ function registerPlaytestStop(ctx: WebServerContext): () => void {
     run: async (req) => {
       const body = await bodyObject(req)
       const projectPath = resolveProjectPath(stringField(body, 'project'))
+      // 会话 id 走查询参数，与 `/state` 同一套解析：面板本来就在用它。
+      const sid = sidFromQuery(req)
       try {
         const platform = resolveRunPlatform(stringField(body, 'platform'))
         const server = projectPath === undefined ? undefined : getPreviewManager()?.serverFor(projectPath, platform)
         // 没有会话时也照实回答：按钮点早了不算错。
-        return { ok: true as const, data: { stopped: server?.endAgentSession('user') ?? false } }
+        return { ok: true as const, data: { stopped: server?.endAgentSession('user', sid) ?? false } }
       } catch (error) {
         return toFailure(error)
       }

@@ -116,6 +116,8 @@ const TEXT = {
     portrait: '竖屏',
     refresh: '刷新',
     device: '真机',
+    fill: '铺满',
+    fillHint: '画面铺满屏幕（会重设游戏设计分辨率，只适合响应 resize 的游戏）',
     ready: '就绪',
     building: '构建中',
     failed: '构建失败',
@@ -125,7 +127,6 @@ const TEXT = {
     lanOpen: '手机扫码打开（同一 Wi-Fi）',
     lanClose: '关闭真机链路',
     lanFailed: '真机链路开不起来',
-    agentLock: 'Agent 试玩中，无法操作',
     agentChip: 'Agent 试玩中',
     agentStop: '停止 Agent 试玩',
   },
@@ -135,6 +136,8 @@ const TEXT = {
     portrait: 'Portrait',
     refresh: 'Refresh',
     device: 'Device',
+    fill: 'Fill',
+    fillHint: 'Stretch the game across the whole screen (resets the design resolution; only games that react to resize)',
     ready: 'Ready',
     building: 'Building',
     failed: 'Build failed',
@@ -144,7 +147,6 @@ const TEXT = {
     lanOpen: 'Scan on a phone on the same Wi-Fi',
     lanClose: 'Close the phone link',
     lanFailed: 'Could not open the phone link',
-    agentLock: 'Agent is playing, cannot operate',
     agentChip: 'Agent is playing',
     agentStop: 'Stop Agent playtest',
   },
@@ -230,11 +232,21 @@ body {
 }
 .cw-shell {
   flex: 1 1 auto;
+  /* 竖排：手机壳在上、试玩提示紧贴其下，两者整体在视口里居中。 */
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 8px;
   min-height: 0;
   width: 100%;
+  /* 壳区自己当容器：下面的 cqw/cqh 才有参照物。尺寸来自父级（flex + width:100%），
+     不依赖后代，所以 container-type: size 不会形成循环。 */
+  container-type: size;
+  /* 扣掉机身 5px 上下内边距、试玩提示的高度与间距，剩下的才是屏幕能用的空间。
+     提示条用 visibility 隐藏而不是 display，始终占位，所以这里恒定预留，壳不会跳。 */
+  --cw-avail-w: calc(100cqw - 10px);
+  --cw-avail-h: calc(100cqh - 44px);
 }
 .cw-phone {
   position: relative;
@@ -255,9 +267,11 @@ body {
   /* 与外壳同心：44 - padding 5 = 39。 */
   border-radius: 39px;
   background: #000;
-  /* 真机比例由 --cw-ratio 决定；宽度受高度约束，避免右侧栏/移动端窄视口塌陷。 */
-  width: min(78vw, calc((100vh - 170px) * var(--cw-ratio, 2.1667)));
-  width: min(78vw, calc((100dvh - 170px) * var(--cw-ratio, 2.1667)));
+  /* 真机比例由 --cw-ratio 决定。尺寸只受壳区约束：宽不能超壳区可用宽，高不能超可用高
+     （乘回比例换成宽再取小），两个方向取小值，壳在任何侧栏尺寸下都长到装得下为止。
+     原来是 min(78vw, (100vh - 170px) * ratio)，两个魔数都不看壳区实际剩多少，
+     560×900 的侧栏里壳区高 799px 只用掉 212px。 */
+  width: min(var(--cw-avail-w, 78vw), calc(var(--cw-avail-h, calc(100vh - 170px)) * var(--cw-ratio, 2.1667)));
   aspect-ratio: var(--cw-ratio, 2.1667);
 }
 .cw-stage {
@@ -381,6 +395,9 @@ body {
   font-size: 12px;
   color: var(--cw-label-secondary);
   min-height: 20px;
+  /* 指标列相对状态条定位；宽度写死，否则指标脱离流后整条会收缩成居中的一小块。 */
+  position: relative;
+  width: 100%;
 }
 .cw-dot {
   width: 8px;
@@ -392,22 +409,37 @@ body {
 .cw-dot[data-state="building"] { background: var(--cw-state-warn); }
 .cw-dot[data-state="failed"] { background: var(--cw-state-error); }
 .cw-status[data-state="failed"] { color: var(--cw-state-error); }
-/* 指标条自己撑满剩余宽度、把 agent 角标顶到最右，状态条里的 spacer 不再需要伸展。 */
-.cw-status .cw-spacer { flex: 0 0 auto; }
 /*
  * 性能指标：内置统计是画进游戏 canvas 的（DOM 里没有节点），壳把它关掉之后在这里重报。
- * 一行、不换行、超宽省略：手机壳的高度预算按 100dvh - 170px 算死，指标多占一行会让
- * 竖屏溢出。完整内容放在 title 里。
+ * 一行一个指标，自下而上堆叠，视觉顺序仍是 FPS 在最上 —— 所以列的方向是从底往上长，
+ * 而列表按原顺序书写。整列贴状态条左下角，向左展开而不挤占状态文字。
+ * 完整内容放在 title 里。
  */
 .cw-metrics {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  margin-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  max-width: min(240px, 60vw);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--cw-label-tertiary);
+  pointer-events: none;
+}
+.cw-metric {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+  /* 一行底：深色主题下指标压在游戏画面/空白上，垫一层背景才读得清。 */
+  background: color-mix(in srgb, var(--cw-bg-base) 78%, transparent);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 15px;
 }
 /*
  * agent 试玩。琥珀色是 agent 的颜色：光标、轨迹、屏幕内圈和状态条角标都用它，
@@ -471,25 +503,16 @@ body {
 }
 /* 试玩期间屏幕内圈亮一道琥珀色：用户一眼就知道现在是 agent 在操作。 */
 .cw-screen[data-agent="on"] { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--cw-state-warn) 75%, transparent); }
-.cw-agent-lock {
-  position: absolute;
-  left: 50%;
-  top: 12px;
-  transform: translateX(-50%);
-  z-index: 5;
-  pointer-events: none;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: rgba(16, 19, 24, 0.86);
-  color: #fde68a;
-  font-size: 12px;
-  white-space: nowrap;
-  opacity: 0;
-  transition: opacity 160ms ease;
-}
-.cw-agent-lock[data-show="true"] { opacity: 1; }
+/*
+ * 试玩提示只有这一处：贴在手机壳正下方、水平居中，试玩全程常驻。
+ * 真人试图操作时闪一圈琥珀色，代替原先盖在屏幕上方的临时气泡。
+ *
+ * 用 visibility 而不是 display 来隐藏：位置始终占着，提示出现和消失都不会
+ * 挤动上方的手机壳（否则试玩一开始画布会往上跳一截）。
+ */
 .cw-agent-chip {
-  display: none;
+  display: inline-flex;
+  visibility: hidden;
   align-items: center;
   gap: 8px;
   padding: 2px 4px 2px 10px;
@@ -497,7 +520,12 @@ body {
   border-radius: 999px;
   color: var(--cw-label-primary);
 }
-.cw-agent-chip[data-on="true"] { display: inline-flex; }
+.cw-agent-chip[data-on="true"] { visibility: visible; }
+.cw-agent-chip[data-pulse="true"] { animation: cw-agent-pulse 900ms ease-out; }
+@keyframes cw-agent-pulse {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--cw-state-warn) 70%, transparent); }
+  to { box-shadow: 0 0 0 10px color-mix(in srgb, var(--cw-state-warn) 0%, transparent); }
+}
 .cw-agent-chip .cw-btn { padding: 2px 10px; font-size: 12px; }
 `.trim()
 
@@ -536,6 +564,7 @@ const SCRIPT = `
   var dot = document.getElementById("cw-dot");
   var landscapeBtn = document.getElementById("cw-landscape");
   var portraitBtn = document.getElementById("cw-portrait");
+  var fillBtn = document.getElementById("cw-fill");
   var refreshBtn = document.getElementById("cw-refresh");
   var deviceBtn = document.getElementById("cw-device");
   var lanPanel = document.getElementById("cw-lan");
@@ -548,7 +577,6 @@ const SCRIPT = `
   var agentCursor = document.getElementById("cw-agent-cursor");
   var agentTrail = document.getElementById("cw-agent-trail");
   var agentRipple = document.getElementById("cw-agent-ripple");
-  var agentLock = document.getElementById("cw-agent-lock");
   var agentChip = document.getElementById("cw-agent-chip");
   var agentStop = document.getElementById("cw-agent-stop");
 
@@ -556,15 +584,45 @@ const SCRIPT = `
   var orientation = "landscape";
   var buildStartedAt = 0;
   var ticker = null;
+  /**
+   * 铺满开关。默认关闭：壳体按真机比例、游戏画面按设计比例居中留边，这是对任何游戏都安全的行为。
+   *
+   * 打开后画面不再按设计比例缩放，而是铺满整个屏幕，代价是必须重设游戏的设计分辨率——
+   * 见 fitStage 里的说明。
+   */
+  var fillMode = false;
+  /** 设计分辨率是否已经被铺满模式改过；关掉铺满时要靠它决定是否恢复。 */
+  var designOverridden = false;
 
   // ---------------------------------------------------------------- orientation / letterbox
 
-  /** Fit the game stage inside the real-device screen without stretching. */
+  /**
+   * 把游戏画面放进真机屏幕。
+   *
+   * 默认（fillMode 关）按设计比例等比缩放并居中，任何游戏都不会变形；
+   * 设计比例和壳体比例不同时，两侧或上下留边。
+   *
+   * fillMode 打开时画面铺满屏幕，但 Cocos 的 NO_BORDER 策略下
+   * view.getVisibleSize() 恒等于设计分辨率（引擎 ui/view.ts 的 NoBorder.apply 里
+   * ratio 以设计宽度为单位，_buildResult 反算回来正好是 designW），所以光把 canvas 拉宽
+   * 没用：游戏读到的可见尺寸还是 720x1280，靠它判方向的游戏（比如按 W > H*1.08 切布局的）
+   * 永远看不到横屏。这里因此把设计分辨率改成「设计高 × 容器宽高比」：
+   * 两个方向缩放系数相同不会拉伸，宽高比等于容器所以不留边，可见尺寸也终于跟着容器走。
+   *
+   * 副作用是只对响应 resize 的游戏正确；不监听 resize 的游戏元素仍按原设计坐标摆放，
+   * 会被裁掉一部分。所以这个开关默认关闭，由用户按项目自己决定。
+   */
   function fitStage() {
     if (stage === null) return;
     var sw = screen.clientWidth;
     var sh = screen.clientHeight;
     if (sw <= 0 || sh <= 0) return;
+    if (fillMode) {
+      stage.style.width = sw.toFixed(2) + "px";
+      stage.style.height = sh.toFixed(2) + "px";
+      fitDesignToStage(sw, sh);
+      return;
+    }
     var gameRatio = CONFIG.design.w / CONFIG.design.h;
     var w = sw;
     var h = w / gameRatio;
@@ -574,6 +632,89 @@ const SCRIPT = `
     }
     stage.style.width = w.toFixed(2) + "px";
     stage.style.height = h.toFixed(2) + "px";
+  }
+
+  /** 活动帧里那个游戏的引擎，拿不到就返回 null。 */
+  function engineOf(frame) {
+    if (frame === null) return null;
+    try {
+      var cc = frame.contentWindow && frame.contentWindow.cc;
+      return cc && cc.view ? cc : null;
+    } catch (error) {
+      // 跨域或文档还没就绪，都当作暂时拿不到。
+      return null;
+    }
+  }
+
+  /**
+   * 让游戏按当前容器尺寸重新适配。
+   *
+   * 只在 fillMode 打开时调用。设计高保持不变（等于项目的设计分辨率高度），宽度按容器宽高比算，
+   * 所以像素密度和原设计一致，不会因为拉伸而变模糊或变形。
+   *
+   * EXACT_FIT(0) 而不是原来的 NO_BORDER(1)：设计分辨率已经和容器同比例，两个策略结果一样，
+   * 但 EXACT_FIT 不会做居中裁切，边角更干净。
+   *
+   * 已知局限：游戏如果按设计宽高算布局占比（比如 panelW = W * 0.36），加宽后的 W 会让它
+   * 算出的面板偏大、棋盘偏小。那是游戏自己的排布公式在极端宽高比下的表现，壳这一层只能
+   * 决定设计分辨率的口径，替游戏改布局越界了。试过另外两种口径（保持设计宽、保持像素总数），
+   * 棋盘只会更小，所以这里保留保持设计高这一种。
+   */
+  function fitDesignToStage(width, height) {
+    var frame = frames[active];
+    var cc = engineOf(frame);
+    if (cc === null || height <= 0) return;
+    var design = cc.view.getDesignResolutionSize();
+    // 用项目原始设计高，不用当前值：反复开关铺满时当前值可能已经被改过。
+    var designH = CONFIG.design.h;
+    var designW = Math.round(designH * (width / height));
+    // 已经在目标值上就不要重复设：每次 setDesignResolutionSize 都会让游戏重排一次。
+    if (Math.abs(design.width - designW) < 2 && Math.abs(design.height - designH) < 2) return;
+    try {
+      cc.view.setDesignResolutionSize(designW, designH, 0);
+      designOverridden = true;
+      // setDesignResolutionSize 只发 design-resolution-changed；游戏监听的是 canvas-resize，
+      // 不补这一发，它不会重排。
+      cc.view.emit("canvas-resize");
+    } catch (error) {
+      // 引擎版本差异，失败就保持原样。
+    }
+  }
+
+  /**
+   * 把设计分辨率恢复成项目原本的值。
+   *
+   * 关掉铺满时必须恢复：改过之后游戏的世界坐标是按加宽的画布算的，直接退回留边模式会让
+   * 画面挤在中间一小块里。原值取自 CONFIG.design（服务器读的项目设计分辨率），
+   * 策略也用回项目自己的 NO_BORDER(1)。
+   */
+  function restoreDesign() {
+    if (!designOverridden) return;
+    var cc = engineOf(frames[active]);
+    if (cc === null) { designOverridden = false; return; }
+    try {
+      cc.view.setDesignResolutionSize(CONFIG.design.w, CONFIG.design.h, 1);
+      cc.view.emit("canvas-resize");
+      designOverridden = false;
+    } catch (error) {
+      designOverridden = false;
+    }
+  }
+
+  /**
+   * 切换铺满模式，并把状态同步到按钮与壳体属性上。
+   *
+   * @param next - 目标状态；与当前状态相同时是空操作（重复下发不会让游戏重排）。
+   * @returns 状态确实变了就是真。
+   */
+  function applyFill(next) {
+    if (fillMode === next) return false;
+    fillMode = next;
+    fillBtn.setAttribute("aria-pressed", next ? "true" : "false");
+    screen.setAttribute("data-fill", next ? "true" : "false");
+    if (!next) restoreDesign();
+    fitStage();
+    return true;
   }
 
   function applyOrientation(next) {
@@ -593,6 +734,11 @@ const SCRIPT = `
   portraitBtn.addEventListener("click", function () {
     if (guard()) return;
     applyOrientation("portrait");
+  });
+
+  fillBtn.addEventListener("click", function () {
+    if (guard()) return;
+    applyFill(!fillMode);
   });
 
   // ---------------------------------------------------------------- status bar
@@ -688,8 +834,8 @@ const SCRIPT = `
     }
   }
 
-  /** 一行指标，顺序照抄内置统计：取不到的项单独画 —。 */
-  function metricsText(engine) {
+  /** 一组指标，顺序照抄内置统计：取不到的项单独画 —。 */
+  function metricLines(engine) {
     var device = engine === null ? null : deviceOf(engine);
     var memory = device === null ? null : device.memoryStatus;
     var toMb = function (bytes) {
@@ -714,15 +860,28 @@ const SCRIPT = `
       "Present " + metricValue(perf.presentMs, 1, "ms"),
       "Tex " + metricValue(toMb(memory === null ? undefined : memory.textureSize), 1, "M"),
       "Buf " + metricValue(toMb(memory === null ? undefined : memory.bufferSize), 1, "M")
-    ].join(" · ");
+    ];
   }
 
   function refreshMetrics() {
     var engine = activeEngine();
     if (engine !== null) hideBuiltinStats(engine.cc);
-    var text = metricsText(engine);
-    if (metricsEl.textContent !== text) metricsEl.textContent = text;
-    if (metricsEl.getAttribute("title") !== text) metricsEl.setAttribute("title", text);
+    var lines = metricLines(engine);
+    // 行数固定，只改文本：每 500ms 重建节点会让整列闪一下。
+    if (metricsEl.childElementCount !== lines.length) {
+      metricsEl.textContent = "";
+      for (var i = 0; i < lines.length; i += 1) {
+        var row = document.createElement("span");
+        row.className = "cw-metric";
+        metricsEl.appendChild(row);
+      }
+    }
+    for (var j = 0; j < lines.length; j += 1) {
+      var cell = metricsEl.children[j];
+      if (cell.textContent !== lines[j]) cell.textContent = lines[j];
+    }
+    var joined = lines.join(" · ");
+    if (metricsEl.getAttribute("title") !== joined) metricsEl.setAttribute("title", joined);
   }
 
   // ---------------------------------------------------------------- dual frame
@@ -1037,6 +1196,8 @@ const SCRIPT = `
     // 新帧里的游戏是从头开始的：上一帧攒下的截图和待截图标记都不再作数。
     agent.shot = null;
     agent.wantShot = false;
+    // 新引擎用的是项目自己的设计分辨率，上一帧的铺满改动不算数。
+    designOverridden = false;
     resetPerf();
     waitScene();
   }
@@ -1064,7 +1225,22 @@ const SCRIPT = `
    */
   var agent = {
     id: "shell-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+    /**
+     * 这个壳属于哪个会话（地址栏 ?sid= 带来的）。空串 = 没有会话归属，比如独立手机页。
+     *
+     * 一个预览服务器可能同时被两个会话用着（同项目、同平台），指令和锁定态
+     * 都靠这一位分清是谁的，否则 A 会话的试玩会落到 B 会话的壳上。
+     */
+    owner: (function () {
+      try {
+        var raw = new URLSearchParams(window.location.search).get("sid");
+        return raw === null ? "" : raw.slice(0, 128);
+      } catch (error) {
+        return "";
+      }
+    })(),
     embedded: false,
+    headless: false,
     active: false,
     busy: false,
     // 光标位置，活动画布的归一化坐标。
@@ -1087,6 +1263,16 @@ const SCRIPT = `
     logsTruncated: false
   };
   try { agent.embedded = window.parent !== window; } catch (error) { agent.embedded = false; }
+  // 后台壳（插件自己拉起的无头浏览器）不在 iframe 里，但它是正经的试玩载体：
+  // 地址上带 headless=1 就自认工作台壳，否则它只能看不能操作。
+  // 这一位还要单独上报：服务器得知道「这是后台壳」，才能在面板重新可见时把它收掉，
+  // 否则两个壳会同时在线，一条指令两边各动一遍。
+  if (!agent.embedded) {
+    try {
+      agent.headless = new URLSearchParams(window.location.search).get("headless") === "1";
+      agent.embedded = agent.headless;
+    } catch (error) { /* 保持 standalone */ }
+  }
 
   function agentError(code, message) {
     var error = new Error(message);
@@ -1139,19 +1325,36 @@ const SCRIPT = `
     return {
       visible: document.visibilityState !== "hidden" && Date.now() - agent.lastFrameAt < 1500,
       gameReady: sceneNameOf() !== null,
-      sceneName: sceneNameOf()
+      sceneName: sceneNameOf(),
+      // 现在是什么方向。后台壳起来时要照抄面板这一位，否则面板竖屏、后台壳横屏，
+      // 同一份游戏在两处摆出两套排布，截图与坐标都对不上。
+      orientation: orientation,
+      // 画面铺满还是留边。模型据此判断自己拿到的可见尺寸是不是设计分辨率本身：
+      // 留边时可见尺寸恒等于设计分辨率，靠它判方向的游戏永远走不到另一套布局。
+      fill: fillMode
     };
   }
 
-  /** 每份上报都带的身份：谁在报、是哪种壳、现在什么状态。 */
-  function report(payload) {
+  /**
+   * 每份上报都带的身份：谁在报、属于哪个会话、是哪种壳、现在什么状态。
+   *
+   * survive 只在「页面即将消失」时给 true（bye）：keepalive 的请求体上限是 64KB，
+   * 而带截图的回执轻易超过它，浏览器会直接拒发（Failed to fetch），服务端于是等到超时。
+   * 实测 64000 字节即失败，50000 字节正常。
+   */
+  function report(payload, survive) {
     var body = JSON.stringify(Object.assign(
-      { shellId: agent.id, role: agent.embedded ? "workbench" : "standalone" },
+      { shellId: agent.id, role: agent.embedded ? "workbench" : "standalone", owner: agent.owner, headless: agent.headless },
       shellStatus(),
+      // 心跳也带运行时数值：注册表里的壳要能回答「现在多少帧、画布多大」，
+      // 否则 run 等壳拿到的壳是空的，而 act 拿到的有值，两边对不上。
+      runtimeOf(),
       payload
     ));
+    var options = { method: "POST", headers: { "content-type": "application/json" }, body: body };
+    if (survive === true) options.keepalive = true;
     try {
-      fetch(CONFIG.agent, { method: "POST", headers: { "content-type": "application/json" }, body: body, keepalive: true })
+      fetch(CONFIG.agent, options)
         .catch(function () { /* 服务器不在了就没有谁在等这份上报 */ });
     } catch (error) {
       /* 同上 */
@@ -1189,13 +1392,22 @@ const SCRIPT = `
     agentTrail.setAttribute("points", "");
   }
 
+  /**
+   * 真人试图操作被拦下时，让下方那唯一的试玩提示闪一圈琥珀色。
+   *
+   * 原先这里是在屏幕顶部浮一个气泡，现在提示统一到手机壳下方，所以改成脉冲：
+   * 去掉属性再重新加，动画才会重播。
+   */
   function noticeLock() {
     if (agent.lockTimer !== null) clearTimeout(agent.lockTimer);
-    agentLock.setAttribute("data-show", "true");
+    agentChip.setAttribute("data-pulse", "false");
+    // 强制一次重排，否则连续两次点击时同名动画不会重新开始。
+    void agentChip.offsetWidth;
+    agentChip.setAttribute("data-pulse", "true");
     agent.lockTimer = setTimeout(function () {
       agent.lockTimer = null;
-      agentLock.setAttribute("data-show", "false");
-    }, 1600);
+      agentChip.setAttribute("data-pulse", "false");
+    }, 900);
   }
 
   /** 壳自己那些按钮的守门：试玩期间点了只提示，不执行。 */
@@ -1227,7 +1439,11 @@ const SCRIPT = `
     }
     // 会话结束：agent 按着的一切也放开，不给真人留下一个卡住的触点。
     releaseAgentInput();
-    agentLock.setAttribute("data-show", "false");
+    if (agent.lockTimer !== null) {
+      clearTimeout(agent.lockTimer);
+      agent.lockTimer = null;
+    }
+    agentChip.setAttribute("data-pulse", "false");
   }
 
   // -- 真人输入的拦截 ---------------------------------------------------------
@@ -1455,6 +1671,9 @@ const SCRIPT = `
    * 在引擎画完一帧的回调里截一张。
    *
    * 只能在那里截：引擎没有开 preserveDrawingBuffer，出了这个回调画布读出来就是黑的。
+   *
+   * 只缩不放：源比目标小时放大只是插值，不会多出像素，反而让 JPEG 更大更糊。
+   * 所以要更清楚的截图，得让画布本身更大——后台壳那边靠窗口尺寸与 DPR 解决。
    */
   function capture(canvas) {
     try {
@@ -1462,8 +1681,14 @@ const SCRIPT = `
       var off = document.createElement("canvas");
       off.width = Math.max(1, Math.round(canvas.width * scale));
       off.height = Math.max(1, Math.round(canvas.height * scale));
-      off.getContext("2d").drawImage(canvas, 0, 0, off.width, off.height);
-      var url = off.toDataURL("image/jpeg", 0.72);
+      var context = off.getContext("2d");
+      // 缩小的时候用高质量重采样，默认的低质量插值会把细小的字和格子糊成一团。
+      if (scale < 1) {
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = "high";
+      }
+      context.drawImage(canvas, 0, 0, off.width, off.height);
+      var url = off.toDataURL("image/jpeg", 0.92);
       return url.indexOf("data:image/jpeg;base64,") === 0 ? { dataUrl: url, width: off.width, height: off.height } : null;
     } catch (error) {
       return null;
@@ -1654,25 +1879,44 @@ const SCRIPT = `
     return rows;
   }
 
+  /**
+   * 当前画面来自哪一次构建。
+   *
+   * 只给版本戳本身：以前正则匹配不上时回退成整条 src，于是同一个字段一会儿是
+   * "1796350433519"、一会儿是 "/__device/game/?v=..."，模型没法判断「换没换」。
+   * 读不到就明确给 null。
+   */
   function buildStamp() {
     var src = frameFor(active).getAttribute("src") || "";
     var match = /[?&]v=(\d+)/.exec(src);
-    return match === null ? (src === "" ? null : src) : match[1];
+    return match === null ? null : match[1];
+  }
+
+  /**
+   * 壳的运行时数值：帧率、构建戳、画布与可见尺寸。
+   *
+   * 单列出来是因为它有两个消费者：观测结果里的 shell 字段，以及心跳上报——注册表里的
+   * 壳也得带着这些值，否则 run 等壳拿到的壳永远是空壳（fps / 尺寸全 0），模型据此
+   * 以为游戏没在渲染，转头就去绕开插件。
+   */
+  function runtimeOf() {
+    var engine = activeEngine();
+    var canvas = activeCanvas();
+    var size = engine !== null && engine.cc.view !== undefined ? engine.cc.view.getVisibleSize() : null;
+    return {
+      fps: Math.round(agent.fps),
+      buildStamp: buildStamp(),
+      canvasWidth: canvas === null ? 0 : canvas.clientWidth,
+      canvasHeight: canvas === null ? 0 : canvas.clientHeight,
+      visibleWidth: size === null ? CONFIG.design.w : size.width,
+      visibleHeight: size === null ? CONFIG.design.h : size.height
+    };
   }
 
   function observeGame(observe) {
     var engine = activeEngine();
-    var canvas = activeCanvas();
-    var size = engine !== null && engine.cc.view !== undefined ? engine.cc.view.getVisibleSize() : null;
     var out = {
-      shell: Object.assign({ id: agent.id }, shellStatus(), {
-        fps: Math.round(agent.fps),
-        buildStamp: buildStamp(),
-        canvasWidth: canvas === null ? 0 : canvas.clientWidth,
-        canvasHeight: canvas === null ? 0 : canvas.clientHeight,
-        visibleWidth: size === null ? CONFIG.design.w : size.width,
-        visibleHeight: size === null ? CONFIG.design.h : size.height
-      })
+      shell: Object.assign({ id: agent.id }, shellStatus(), runtimeOf())
     };
     if (observe.scene === true) out.scene = sceneSummary();
     if (observe.logs === true) out.logs = takeLogs();
@@ -1690,6 +1934,37 @@ const SCRIPT = `
 
   /** 执行一条指令的步骤，再观测。任何一步出错都停在那里，把已执行的数据带回去。 */
   function runAgentSteps(command) {
+    var switched = false;
+    // 先切方向：下面量画布、算坐标都以切换后的布局为准，切晚了截图与坐标都会对不上。
+    // 同一个方向再设一次是空操作，不会让画面重排。
+    if (command.orientation === "portrait" || command.orientation === "landscape") {
+      if (command.orientation !== orientation) {
+        applyOrientation(command.orientation);
+        switched = true;
+      }
+    }
+    // 铺满也是布局开关：不铺满时画面按设计比例留边，靠可见尺寸判方向的游戏永远走不到
+    // 横屏分支（可见尺寸恒等于设计分辨率）。所以铺满必须在量坐标之前切好。
+    if (typeof command.fill === "boolean") {
+      if (applyFill(command.fill)) switched = true;
+    }
+    // 切过布局就等两帧再量：改壳体比例会让 iframe 重新布局，引擎收到 resize 后要下一帧
+    // 才按新尺寸重排。立刻量到的是旧布局，design 坐标会整体偏掉。
+    return (switched ? afterLayout() : Promise.resolve()).then(function () { return runAgentStepsIn(command); });
+  }
+
+  /** 等布局稳定：两帧 rAF 之后再继续，引擎的 resize 处理才有机会跑完。 */
+  function afterLayout() {
+    return new Promise(function (done) {
+      if (typeof window.requestAnimationFrame !== "function") { setTimeout(done, 32); return; }
+      window.requestAnimationFrame(function () {
+        window.requestAnimationFrame(function () { setTimeout(done, 16); });
+      });
+    });
+  }
+
+  /** {@link runAgentSteps} 的主体：方向已经切好、布局已经稳定。 */
+  function runAgentStepsIn(command) {
     var canvas = activeCanvas();
     if (!shellStatus().visible) {
       return Promise.reject(agentError("shell.hidden", "The workbench preview is hidden, so the game is paused."));
@@ -1701,7 +1976,9 @@ const SCRIPT = `
     var uiBox = space === "design" ? uiBoxOf() : null;
     var steps = Array.isArray(command.steps) ? command.steps.slice(0, 64) : [];
     var observe = command.observe !== null && typeof command.observe === "object" ? command.observe : {};
-    var shotSide = clamp(observe.maxSide, 160, 960, 480);
+    // 截图默认给到画布原尺寸（1440 以内）：以前默认 480，后台壳那点画布一缩就只剩
+    // 一百多像素，字和格子都糊成一团。上限同时是解码与带宽的护栏。
+    var shotSide = clamp(observe.maxSide, 160, 1440, 1440);
     agent.shotSide = shotSide;
     agent.shot = null;
     // 先挂上标记：settle 的这几百毫秒里引擎画过的那一帧就是截图。
@@ -1880,7 +2157,13 @@ const SCRIPT = `
   function waitScene() {
     var tries = 0;
     var poll = function () {
-      if (sceneNameOf() !== null) { report({ type: "ready" }); return; }
+      if (sceneNameOf() !== null) {
+        // 游戏刚起来时引擎还没按容器适配过，铺满模式要在这里补一次，
+        // 否则第一帧仍是按原设计比例画的。
+        if (fillMode) fitStage();
+        report({ type: "ready" });
+        return;
+      }
       tries += 1;
       if (tries < 160) setTimeout(poll, 250);
     };
@@ -1924,9 +2207,15 @@ const SCRIPT = `
   }
 
   function connect() {
+    // 带上 sid 与 shellId 连流：服务器靠这两个把指令和锁定态发给对的会话、对的壳。
+    // 一个会话可能同时有两个壳在线（面板 iframe 与后台壳），只带 sid 会让两边都收到。
+    var query = [];
+    if (agent.owner !== "") query.push("sid=" + encodeURIComponent(agent.owner));
+    query.push("shellId=" + encodeURIComponent(agent.id));
+    var events = CONFIG.events + (CONFIG.events.indexOf("?") === -1 ? "?" : "&") + query.join("&");
     var source = null;
     try {
-      source = new EventSource(CONFIG.events);
+      source = new EventSource(events);
     } catch (error) {
       source = null;
     }
@@ -2174,7 +2463,8 @@ const SCRIPT = `
   window.addEventListener("pagehide", function () {
     stopTicker();
     // 走的时候说一声：Host 马上就知道工作台壳不在了，在途的 agent 请求不用等到超时。
-    report({ type: "bye" });
+    // 这条必须用 keepalive：页面已经在销毁途中，普通 fetch 会被直接掐掉。
+    report({ type: "bye" }, true);
   });
 
   // 可见性一变就报一声：被切走的时刻 Host 就知道，而不是等下一次 ping。
@@ -2242,13 +2532,14 @@ ${STYLE}
 <div class="cw-toolbar">
   <button type="button" class="cw-btn" id="cw-landscape" aria-pressed="true">${attr(text.landscape)}</button>
   <button type="button" class="cw-btn" id="cw-portrait" aria-pressed="false">${attr(text.portrait)}</button>
+  <button type="button" class="cw-btn" id="cw-fill" aria-pressed="false" title="${attr(text.fillHint)}">${attr(text.fill)}</button>
   <span class="cw-spacer"></span>
   <button type="button" class="cw-btn" id="cw-refresh">${attr(text.refresh)}</button>
   <button type="button" class="cw-btn" id="cw-device">${attr(text.device)}</button>
 </div>
 <div class="cw-shell" id="cw-shell">
   <div class="cw-phone">
-    <div class="cw-screen" id="cw-screen" data-orientation="landscape" style="--cw-ratio:${PHONE_FRAME_RATIO.landscape.toFixed(4)}; --cw-game-ratio:${(width / height).toFixed(4)}">
+    <div class="cw-screen" id="cw-screen" data-orientation="landscape" data-fill="false" style="--cw-ratio:${PHONE_FRAME_RATIO.landscape.toFixed(4)}; --cw-game-ratio:${(width / height).toFixed(4)}">
       <div class="cw-stage" id="cw-stage">
         <iframe class="cw-frame" data-slot="a" title="game" allow="autoplay; fullscreen"></iframe>
         <iframe class="cw-frame" data-slot="b" title="game" allow="autoplay; fullscreen"></iframe>
@@ -2265,9 +2556,12 @@ ${STYLE}
         </div>
       </div>
       <div class="cw-camera" aria-hidden="true"><span class="cw-camera-lens"></span></div>
-      <!-- 试玩期间真人点了画面，就在屏幕顶部提示这一句。 -->
-      <div class="cw-agent-lock" id="cw-agent-lock" data-show="false">${attr(text.agentLock)}</div>
     </div>
+  </div>
+  <!-- 试玩提示：紧贴手机壳正下方、水平居中，是试玩期间唯一的文字提示。 -->
+  <div class="cw-agent-chip" id="cw-agent-chip" data-on="false">
+    <span>${attr(text.agentChip)}</span>
+    <button type="button" class="cw-btn" id="cw-agent-stop">${attr(text.agentStop)}</button>
   </div>
 </div>
 <div class="cw-lan" id="cw-lan">
@@ -2283,11 +2577,6 @@ ${STYLE}
   <span class="cw-dot" id="cw-dot" data-state="ready"></span>
   <span id="cw-status-text">${attr(text.ready)}</span>
   <span class="cw-metrics" id="cw-metrics">—</span>
-  <span class="cw-spacer"></span>
-  <span class="cw-agent-chip" id="cw-agent-chip" data-on="false">
-    <span>${attr(text.agentChip)}</span>
-    <button type="button" class="cw-btn" id="cw-agent-stop">${attr(text.agentStop)}</button>
-  </span>
 </div>
 <script>
 ${script}

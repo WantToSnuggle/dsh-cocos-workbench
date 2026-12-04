@@ -636,10 +636,11 @@ export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: stri
   const preview: PreviewStatus | null = project === null || previewManager === undefined
     ? null
     : previewManager.get(project, session.platform) ?? null
-  // agent 会话跟着这个项目、这个平台的预览服务器走。
+  // agent 会话跟着这个项目、这个平台的预览服务器走，并按会话隔离：
+  // 同一个项目的两个会话共用一个 server，只按项目查会把别人的试玩锁到这一屏。
   const playtest: AgentSessionView | null = project === null || previewManager === undefined
     ? null
-    : previewManager.serverFor(project, session.platform)?.agentSession() ?? null
+    : previewManager.serverFor(project, session.platform)?.agentSession(sid) ?? null
 
   const lastBuild = latestBuildFor(project)
 
