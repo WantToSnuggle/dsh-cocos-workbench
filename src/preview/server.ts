@@ -68,12 +68,30 @@ const FALLBACK_DESIGN = { width: 960, height: 640 }
 
 /** One message pushed to the phone shell over its event stream. */
 export interface DeviceEvent {
-  type: 'building' | 'rebuilt' | 'failed' | 'ping' | 'agent'
+  type: 'building' | 'rebuilt' | 'failed' | 'ping' | 'agent' | 'activity'
   at?: number
   sizeBytes?: number
   errorLine?: string
   /** `type: 'agent'` 时的指令本体。 */
   command?: AgentCommand
+  /** `type: 'activity'` 时：这个壳所属的工作区现在有没有会话在跑。 */
+  running?: boolean
+}
+
+/**
+ * 「这个壳所属的工作区现在有没有会话在跑」的来源。
+ *
+ * 由插件层注入，预览服务器自己不 import `activity.ts`：那会把宿主事件
+ * （`agent/status`）拖进一个本该能单独起服务的模块，也让 `verify-*` 没法只
+ * 起一个预览服务器就把这条链路测完。
+ */
+export interface ActivitySource {
+  /** 会话 id（壳连流时带的 `sid`）属于哪个工作区；解析不出就是 `undefined`。 */
+  workspaceOf(sessionId: string): string | undefined
+  /** 这个工作区现在有没有会话在跑。 */
+  isRunning(key: string): boolean
+  /** 订阅工作区活动翻转；返回退订函数。 */
+  subscribe(listener: (key: string) => void): () => void
 }
 
 /** agent 上报体的大小上限：一张 480 宽的 JPEG 截图 base64 之后只有几十 KB。 */
@@ -455,6 +473,13 @@ export interface PreviewServerOptions {
    * The callback must not block: it either starts a build or reports why not.
    */
   requestBuild?: () => Promise<DeviceRebuildResult>
+  /**
+   * 「这个壳所属的工作区现在有没有会话在跑」的来源。
+   *
+   * 不传就是不支持（独立预览页、老调用点），壳上的描边永远不转——退回到加这个
+   * 功能之前的样子，不会报错。
+   */
+  activity?: ActivitySource
 }
 
 /** Outcome of asking for a rebuild from `POST /__device/rebuild`. */
@@ -489,6 +514,10 @@ export class PreviewServer {
   #lastPath: string | undefined
   #lastError: string | undefined
   #notes: string[] = []
+  /** 工作区活动来源；`undefined` 表示这一屏不支持活动指示。 */
+  #activity: ActivitySource | undefined
+  /** 活动状态的退订函数，随 `stop()` 一起拆掉。 */
+  #activityOff: (() => void) | undefined
 
   /**
    * Open phone-shell event streams.
@@ -591,6 +620,7 @@ export class PreviewServer {
     this.#designWidth = positiveSide(options.designWidth) ?? design.width
     this.#designHeight = positiveSide(options.designHeight) ?? design.height
     this.#requestBuild = options.requestBuild
+    this.#activity = options.activity
   }
 
   /** Current port (0 until listening). */
@@ -687,7 +717,63 @@ export class PreviewServer {
     if (this.#requestedPort === undefined && this.#port !== DEFAULT_PREVIEW_PORT) {
       this.#notes.push(`port ${DEFAULT_PREVIEW_PORT} was busy; bound ${this.#port} instead`)
     }
+    this.#subscribeActivity()
     return this.status()
+  }
+
+  /**
+   * 订阅工作区活动，翻转时通知所有壳。
+   *
+   * 每个壳只关心自己那个工作区，所以这里广播一个「哪个工作区变了」的信号，
+   * 由 `#pushActivity` 按每个流的 `sid` 算出它该看到的值。
+   */
+  #subscribeActivity(): void {
+    const activity = this.#activity
+    if (activity === undefined || this.#activityOff !== undefined) return
+    try {
+      this.#activityOff = activity.subscribe((key) => this.#pushActivity(key))
+    } catch (error) {
+      this.#lastError = `activity subscription failed: ${String(error)}`
+    }
+  }
+
+  /**
+   * 把某个工作区的当前活动状态发给关心它的壳。
+   *
+   * @param key - 变化的工作区；`undefined` 表示「发给所有壳」（刚连上时用）。
+   */
+  #pushActivity(key: string | undefined): void {
+    const activity = this.#activity
+    if (activity === undefined || this.#deviceStreams.size === 0) return
+    for (const [stream, identity] of this.#deviceStreams) {
+      this.#writeActivity(stream, identity, key)
+    }
+  }
+
+  /** 给一条刚连上的流补发它那个工作区的当前状态。 */
+  #pushActivityTo(stream: ServerResponse, identity: StreamIdentity): void {
+    this.#writeActivity(stream, identity, undefined)
+  }
+
+  /**
+   * 写一条 activity 事件。
+   *
+   * @param key - 只发这个工作区；`undefined` 表示不筛，直接发这一条流自己的工作区。
+   */
+  #writeActivity(stream: ServerResponse, identity: StreamIdentity, key: string | undefined): void {
+    const activity = this.#activity
+    if (activity === undefined) return
+    // 没有会话归属的壳（独立手机页）不属于任何工作区，也就没有活动可言。
+    if (identity.owner === '') return
+    const owner = activity.workspaceOf(identity.owner)
+    if (owner === undefined) return
+    if (key !== undefined && owner !== key) return
+    const event: DeviceEvent = { type: 'activity', running: activity.isRunning(owner), at: Date.now() }
+    try {
+      stream.write(`event: activity\ndata: ${JSON.stringify(event)}\n\n`)
+    } catch {
+      // 流已经断了，`close` 事件会把它摘掉。
+    }
   }
 
   #listen(server: Server, port: number, host: string = this.#host): Promise<void> {
@@ -716,6 +802,15 @@ export class PreviewServer {
     if (this.#state !== 'closed') this.#state = 'closed'
     // agent 会话先收尾：壳收到 stop 会自己解锁，在途的请求不能等到超时。
     this.#resetAgent()
+    // 活动订阅跟着服务器走：留着它会在已经关掉的流上继续写。
+    if (this.#activityOff !== undefined) {
+      try {
+        this.#activityOff()
+      } catch {
+        // 已经拆掉的订阅不需要收尾。
+      }
+      this.#activityOff = undefined
+    }
     // 后台壳是本插件拉起的进程，插件一卸就得跟着走，不能留在用户机器上。
     this.#headless.stop()
     // Phone shells hold long-lived event streams; closing them first is what
@@ -1215,6 +1310,9 @@ export class PreviewServer {
         gameBasePath: `${DEVICE_PREFIX}${DEFAULT_GAME_BASE_PATH}`,
         eventsPath: `${DEVICE_PREFIX}/events`,
         agentPath: `${DEVICE_PREFIX}/agent`,
+        // 手机壳是给手机产物套的。web-desktop 的产物是浏览器窗口里的游戏，
+        // 套一只手机等于告诉用户「这是手机布局」，而它并不是。
+        chrome: this.platform.toLowerCase() === 'web-desktop' ? 'desktop' : 'phone',
       })
       const payload = Buffer.from(html, 'utf8')
       response.writeHead(200, {
@@ -1318,6 +1416,8 @@ export class PreviewServer {
 
     this.#deviceStreams.set(response, streamIdentity(request))
     this.#ensureDevicePing()
+    // 连上就先告诉它这个工作区现在是什么状态，不用等下一次翻转。
+    this.#pushActivityTo(response, streamIdentity(request))
 
     const detach = (): void => {
       this.#deviceStreams.delete(response)

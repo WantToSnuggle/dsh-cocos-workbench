@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { setBuildLogger, resetBuildLogger } from './build/logger.js'
+import { disposeActivity, installActivity } from './activity.js'
 import { disposeBuildManager, installBuildManager } from './build/manager.js'
 import { configureEnvironmentDefaults } from './env/resolver.js'
 import { installGate } from './gating/gate.js'
@@ -175,6 +176,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     warn: (message) => logger.warn(message),
   })
   ctx.effect(() => () => gate.dispose(), 'dsh-cocos-workbench.gate')
+
+  // 工作区活动状态：手机壳的渐变描边靠它决定转不转。装得早，是因为壳连上来时
+  // 可能已经有会话在跑，晚装就漏掉那一段。它和 gate 读同一个 `cwd`、走同一个
+  // `workspaceKey()`，两边的「工作区」才是同一个东西。
+  const activity = installActivity(ctx, { warn: (message) => logger.warn(message) })
+  ctx.effect(() => () => disposeActivity(), 'dsh-cocos-workbench.activity')
 
   // The Env Resolver is the single source of truth for "which Node / CLI /
   // engine". Install the config overrides before anything else can probe, so the

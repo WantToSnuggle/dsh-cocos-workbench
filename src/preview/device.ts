@@ -62,6 +62,15 @@ export const PHONE_FRAME_RATIO = {
   portrait: 9 / 19.5,   // 0.4615384615…，toFixed(4) = 0.4615
 } as const
 
+/**
+ * Screen ratio of the desktop frame, for `chrome: 'desktop'`.
+ *
+ * 16:9 is the shape a `web-desktop` build is normally looked at in, and it is
+ * the one shape a browser window does not have to letterbox. There is no
+ * portrait counterpart: a desktop build has no orientation to switch.
+ */
+export const DESKTOP_FRAME_RATIO = 16 / 9
+
 /** Where the game is served from when the caller does not say. */
 export const DEFAULT_GAME_BASE_PATH = '/game/'
 
@@ -104,6 +113,16 @@ export interface DevicePageOptions {
   readonly lanStopPath?: string
   /** Agent report endpoint. Defaults to {@link DEFAULT_AGENT_PATH}. */
   readonly agentPath?: string
+  /**
+   * What the frame around the game should look like.
+   *
+   * `'phone'` (the default) is a 19.5:9 handset: silver rim, rounded screen,
+   * camera notch, and a landscape/portrait switch. `'desktop'` drops the body
+   * entirely and uses a 16:9 screen, because a `web-desktop` build is meant to
+   * be looked at in a browser window — drawing a phone around it would suggest
+   * a device the build is not for.
+   */
+  readonly chrome?: 'phone' | 'desktop'
   /** UI language. Defaults to `zh`. */
   readonly locale?: 'zh' | 'en'
 }
@@ -243,23 +262,144 @@ body {
   /* 壳区自己当容器：下面的 cqw/cqh 才有参照物。尺寸来自父级（flex + width:100%），
      不依赖后代，所以 container-type: size 不会形成循环。 */
   container-type: size;
-  /* 扣掉机身 5px 上下内边距、试玩提示的高度与间距，剩下的才是屏幕能用的空间。
+  /* 扣掉机身 6px 上下内边距、试玩提示的高度与间距，剩下的才是屏幕能用的空间。
      提示条用 visibility 隐藏而不是 display，始终占位，所以这里恒定预留，壳不会跳。 */
-  --cw-avail-w: calc(100cqw - 10px);
-  --cw-avail-h: calc(100cqh - 44px);
+  --cw-avail-w: calc(100cqw - 28px);
+  --cw-avail-h: calc(100cqh - 60px);
 }
 .cw-phone {
   position: relative;
   border-radius: 44px;
-  padding: 5px;
-  /* 窄银边金属边框：外圈亮银、内圈暗，模拟参考图的机身边框。 */
-  background: linear-gradient(160deg, #e8ecf2 0%, #b9c2cf 18%, #6f7a8a 48%, #aab4c2 76%, #e4e9f0 100%);
+  /* 机身厚度：屏幕之外露出的那圈黑边。边框另画在 ::before 上，不占这里的位置。 */
+  padding: 14px;
+  /* 黑色机身，带一点从左上到右下的明暗，避免纯黑显得像一块补丁。 */
+  background:
+    radial-gradient(120% 100% at 18% 0%, #23262d 0%, #14161a 42%, #0a0b0e 100%);
   box-shadow:
     0 18px 48px rgba(0, 0, 0, 0.55),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.35),
-    inset 0 0 2px 1px rgba(0, 0, 0, 0.25);
+    inset 0 0 0 1px rgba(255, 255, 255, 0.05),
+    inset 0 0 3px 1px rgba(0, 0, 0, 0.9);
   max-width: 100%;
   max-height: 100%;
+}
+/*
+ * 机身边缘那道渐变线。
+ *
+ * 用伪元素单独画而不是给 .cw-phone 加 border：border 只能一种颜色，画不出渐变；
+ * 用 background 的多层渐变又会被屏幕盖住中间那部分，剩下的边框宽度也没法单独控。
+ *
+ * mask 挖掉中间：两层 mask 合成，padding-box 可见、content-box 透明，剩下的正好是
+ * 外圈那一圈，宽度由 inset 决定。这是画「渐变描边」最省事且不依赖额外元素的做法。
+ */
+.cw-phone::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 3px;
+  background: linear-gradient(150deg,
+    #7fd4ff 0%,
+    #a78bfa 22%,
+    #f472b6 46%,
+    #fbbf24 68%,
+    #34d399 86%,
+    #7fd4ff 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+/*
+ * 跑马灯：这个工作区有会话在跑时，描边上的光绕一圈。
+ *
+ * 做法是给描边再叠一层「一段亮弧 + 其余透明」的 conic-gradient，让它转角度，
+ * 而不是旋转整个伪元素——伪元素是圆角矩形，转起来四个角会扫出去。
+ * 转的是背景的角度，矩形不动，看上去就是光沿着边框跑。
+ *
+ * @property 注册成 <angle> 才能对角度做动画（自定义属性默认按字符串插值，转不起来）。
+ * 不支持的浏览器就停在这一帧上：@property 不认识时整条规则被忽略，描边回到
+ * 上面那层静态渐变，功能退化成「不转」，不会坏。
+ */
+@property --cw-ring-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+.cw-phone::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 3px;
+  /* 一段 90° 的亮弧，绕成一整圈，中间透明——转起来就是一道光在跑。 */
+  background: conic-gradient(from var(--cw-ring-angle, 0deg),
+    rgba(255, 255, 255, 0) 0deg,
+    rgba(255, 255, 255, 0) 300deg,
+    rgba(255, 255, 255, 0.9) 340deg,
+    #ffffff 355deg,
+    rgba(255, 255, 255, 0) 360deg);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  /* 不跑的时候整层透明，连合成都不做。 */
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+body[data-running="true"] .cw-phone::after {
+  opacity: 1;
+  animation: cw-ring-run 2.4s linear infinite;
+}
+@keyframes cw-ring-run {
+  from { --cw-ring-angle: 0deg; }
+  to { --cw-ring-angle: 360deg; }
+}
+/* 用户把系统的「减少动态效果」打开时不转：这类持续旋转正是那个开关要挡的。 */
+@media (prefers-reduced-motion: reduce) {
+  body[data-running="true"] .cw-phone::after {
+    animation: none;
+    opacity: 0;
+  }
+}
+/*
+ * 桌面壳也要跑马灯：它代表浏览器窗口，但「这个工作区在干活」这件事与壳的形状
+ * 无关，用户在两个壳里都该看到。桌面壳的机身只是 1px 描边的窗口框，3px 的光圈
+ * 会糊在框外，这里收细到 1px 压住那圈线。
+ */
+body[data-chrome="desktop"] .cw-phone::after {
+  padding: 1px;
+}
+/*
+ * 桌面壳：web-desktop 的产物是给浏览器窗口看的，套一只手机只会让人以为要测的是
+ * 手机布局。这里把机身整个去掉——没有银边、没有圆角、没有刘海。
+ *
+ * 屏幕也不按任何比例长：桌面游戏的「屏幕」就是浏览器窗口，没有固定形状。
+ * 之前按项目 project.json 的 720:1280 给桌面屏定比例，而 web-desktop 产物自己
+ * 声明的可见尺寸是 1024:640，于是竖屏比例把画面压成中间一条窄缝。
+ */
+body[data-chrome="desktop"] .cw-phone {
+  border-radius: 10px;
+  padding: 0;
+  background: none;
+  box-shadow: 0 0 0 1px var(--cw-border-l2);
+  width: 100%;
+  height: 100%;
+}
+body[data-chrome="desktop"] .cw-screen {
+  border-radius: 10px;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+}
+body[data-chrome="desktop"] .cw-camera {
+  display: none;
+}
+/* 桌面没有横竖屏之分，两个按钮留着只会误导。 */
+body[data-chrome="desktop"] #cw-landscape,
+body[data-chrome="desktop"] #cw-portrait {
+  display: none;
 }
 .cw-screen {
   position: relative;
@@ -563,6 +703,8 @@ const SCRIPT = `
     agent: __AGENT_PATH__,
     fadeMs: __FADE_MS__,
     design: { w: __DESIGN_W__, h: __DESIGN_H__ },
+    chrome: __CHROME__,
+    desktopRatio: __DESKTOP_RATIO__,
     frame: { portrait: __PHONE_RATIO_PORTRAIT__, landscape: __PHONE_RATIO_LANDSCAPE__ }
   };
 
@@ -636,6 +778,13 @@ const SCRIPT = `
       stage.style.width = sw.toFixed(2) + "px";
       stage.style.height = sh.toFixed(2) + "px";
       fitDesignToStage(sw, sh);
+      return;
+    }
+    // 桌面壳没有固定比例：屏幕就是浏览器窗口，画面直接铺满，不按设计比例留边。
+    // 手机壳才需要按真机比例把画面缩进去。
+    if (CONFIG.chrome === "desktop") {
+      stage.style.width = sw.toFixed(2) + "px";
+      stage.style.height = sh.toFixed(2) + "px";
       return;
     }
     var gameRatio = CONFIG.design.w / CONFIG.design.h;
@@ -739,6 +888,19 @@ const SCRIPT = `
     screen.style.setProperty("--cw-ratio", String(CONFIG.frame[next]));
     landscapeBtn.setAttribute("aria-pressed", next === "landscape" ? "true" : "false");
     portraitBtn.setAttribute("aria-pressed", next === "portrait" ? "true" : "false");
+    fitStage();
+  }
+
+  /**
+   * 桌面壳没有方向这回事：屏幕固定 16:9，横竖两个按钮已经隐藏。
+   *
+   * 单独一个函数而不是在 applyOrientation 里分支，是因为初始化和运行时都要用它，
+   * 而 applyOrientation 还要维护那两个按钮的按下态——桌面壳里它们根本不存在。
+   */
+  function applyDesktopChrome() {
+    document.body.setAttribute("data-chrome", "desktop");
+    screen.setAttribute("data-orientation", "landscape");
+    screen.style.setProperty("--cw-ratio", String(CONFIG.desktopRatio));
     fitStage();
   }
 
@@ -1201,6 +1363,9 @@ const SCRIPT = `
       updateStick();
     }, true);
     if (canvas !== null) attachTouchBridge(canvas);
+    // 桌面壳先剥展示页：这件事不该等场景就绪。web-desktop 的页眉页脚一加载就在，
+    // 等游戏起来再处理的话，玩家会先看到一屏带滚动条的错位画面。
+    if (CONFIG.chrome === "desktop") fitDesktopFrame(frame);
     attachAgentHooks(win, canvas);
     // 旧帧卸载时不会再送来那根手指的 touchend / touchcancel。不在这里清掉的话
     // finger.id 会一直停在它身上，新帧里所有触摸都不再被认领，触摸转鼠标直到刷新页面都失效。
@@ -2169,6 +2334,57 @@ const SCRIPT = `
   }
 
   /** 游戏帧加载后等引擎把场景立起来，再向 Host 报一声就绪；cocos_game run 等的就是它。 */
+  /**
+   * 把 web-desktop 产物自带的展示页外壳剥掉，让画面铺满整个屏幕。
+   *
+   * web-desktop 的模板（cocos-cli 的 static/build-templates/web-desktop/index.ejs）会写死
+   * 一个标题、一个页脚，并把 GameDiv 与 canvas 固定成构建时的 previewWidth x previewHeight
+   * （本机实测 1280x960），同时 cc_exact_fit_screen="false"。这意味着：
+   *   1. 页面文档比视口大，出现滚动条，画面只露左上角；
+   *   2. 引擎走 SubFrame 分支，只按 GameDiv 的 clientWidth/clientHeight 算可见尺寸，
+   *      不会跟随窗口。
+   *
+   * 所以不能只注入 CSS——screenAdapter 只在 GameDiv 的 style 真的变了才发 window-resize，
+   * 而 window-resize 才是引擎重设 canvas 位图与可见尺寸的入口。这里两件事都做：
+   * 注入样式隐藏页眉页脚，并把 GameDiv 的 style 直接改成视口尺寸。
+   *
+   * 幂等：尺寸没变就什么都不做，避免每次 resize 都让游戏重排。
+   */
+  function fitDesktopFrame(frame) {
+    var win = null;
+    var doc = null;
+    try {
+      win = frame.contentWindow;
+      doc = frame.contentDocument;
+    } catch (error) {
+      return;
+    }
+    if (win === null || doc === null) return;
+    var gameDiv = doc.getElementById("GameDiv");
+    if (gameDiv === null) return;
+    if (doc.getElementById("cw-desktop-fit") === null) {
+      var style = doc.createElement("style");
+      style.id = "cw-desktop-fit";
+      // overflow 必须一起收掉：只隐藏页眉页脚，body 仍按文档高撑开，滚动条还在。
+      style.textContent = ".header,.footer{display:none!important}" +
+        "html,body{margin:0!important;padding:0!important;overflow:hidden!important;" +
+        "width:100%!important;height:100%!important;display:block!important}";
+      doc.head.appendChild(style);
+    }
+    var width = win.innerWidth;
+    var height = win.innerHeight;
+    if (width <= 0 || height <= 0) return;
+    // 直接比 style 里的字符串：clientWidth 会被当前 style 反过来影响，比它没有意义。
+    var want = width + "px";
+    var wantHeight = height + "px";
+    if (gameDiv.style.width === want && gameDiv.style.height === wantHeight) return;
+    gameDiv.style.width = want;
+    gameDiv.style.height = wantHeight;
+    // screenAdapter 的 _updateContainer 靠 style 变化发 window-resize，view 收到才重设
+    // 设计分辨率与 canvas 位图。少了这一发，画面会被拉伸变形（位图仍是旧尺寸）。
+    win.dispatchEvent(new win.Event("resize"));
+  }
+
   function waitScene() {
     var tries = 0;
     var poll = function () {
@@ -2219,6 +2435,23 @@ const SCRIPT = `
       setStatus("failed", "__FAILED__" + (payload.errorLine ? ": " + payload.errorLine : ""));
       return;
     }
+    if (type === "activity") {
+      setRunning(payload.running === true);
+      return;
+    }
+  }
+
+  /*
+   * 工作区有没有会话在跑 → 描边转不转。
+   *
+   * 只在真的翻转时动 DOM：一个工作区开着几个会话，agent/status 就会来几次，
+   * 每次都重设 attribute 会让浏览器反复重启动画，看起来反而像卡顿。
+   */
+  var running = false;
+  function setRunning(next) {
+    if (next === running) return;
+    running = next;
+    document.body.setAttribute("data-running", next ? "true" : "false");
   }
 
   function connect() {
@@ -2256,7 +2489,7 @@ const SCRIPT = `
         /* not JSON; ignore */
       }
     };
-    ["building", "rebuilt", "failed", "agent", "ping"].forEach(function (name) {
+    ["building", "rebuilt", "failed", "agent", "ping", "activity"].forEach(function (name) {
       source.addEventListener(name, function (message) {
         if (name === "ping") {
           // 顺手的续命，Host 靠它知道这个壳还活着。
@@ -2465,12 +2698,24 @@ const SCRIPT = `
 
   // 初始方向：工作台可以用地址参数指定（面板「游戏」页的「方向」下拉框选了竖屏时带上
   // ?orientation=portrait），壳就按竖屏起来；不带参数或值不认识时是默认的横屏。
-  var wantedOrientation = new URLSearchParams(window.location.search).get("orientation");
-  applyOrientation(wantedOrientation === "portrait" ? "portrait" : "landscape");
+  // 桌面壳没有方向可言，直接把屏幕定成 16:9，两个方向按钮由 CSS 隐藏。
+  if (CONFIG.chrome === "desktop") {
+    applyDesktopChrome();
+  } else {
+    var wantedOrientation = new URLSearchParams(window.location.search).get("orientation");
+    applyOrientation(wantedOrientation === "portrait" ? "portrait" : "landscape");
+  }
   requestAnimationFrame(fitStage);
   window.addEventListener("resize", fitStage);
   if (typeof ResizeObserver !== "undefined") {
     new ResizeObserver(fitStage).observe(screen);
+  }
+  // 桌面壳没有旋转按钮，但面板宽度会变（拖拽分栏、窗口缩放）。stage 换了尺寸后
+  // iframe 自己的视口也变了，页内那个写死的 GameDiv 得跟着改，否则画面又只露一角。
+  if (CONFIG.chrome === "desktop" && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(function () {
+      fitDesktopFrame(frames[active]);
+    }).observe(stage);
   }
   setStatus("ready", "__READY__");
   // 500ms 一次：与内置统计的 500ms 平均窗口同量级，也顺便兜住"游戏自己又打开统计"
@@ -2518,6 +2763,7 @@ export function renderDevicePage(options: DevicePageOptions): string {
   const lanStop = options.lanStopPath ?? DEFAULT_LAN_STOP_PATH
   const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH
   const locale = options.locale === 'en' ? 'en' : 'zh'
+  const chrome = options.chrome === 'desktop' ? 'desktop' : 'phone'
   const text = TEXT[locale]
 
   const script = SCRIPT
@@ -2531,6 +2777,8 @@ export function renderDevicePage(options: DevicePageOptions): string {
     .replace('__DESIGN_H__', String(height))
     .replace('__PHONE_RATIO_PORTRAIT__', PHONE_FRAME_RATIO.portrait.toFixed(4))
     .replace('__PHONE_RATIO_LANDSCAPE__', PHONE_FRAME_RATIO.landscape.toFixed(4))
+    .replace('__CHROME__', JSON.stringify(chrome))
+    .replace('__DESKTOP_RATIO__', DESKTOP_FRAME_RATIO.toFixed(4))
     .replace(/"__BUILDING__"/g, JSON.stringify(text.building))
     .replace(/"__READY__"/g, JSON.stringify(text.ready))
     .replace(/"__FAILED__"/g, JSON.stringify(text.failed))
@@ -2548,7 +2796,7 @@ export function renderDevicePage(options: DevicePageOptions): string {
 ${STYLE}
 </style>
 </head>
-<body>
+<body data-running="false">
 <div class="cw-toolbar">
   <button type="button" class="cw-btn" id="cw-landscape" aria-pressed="true">${attr(text.landscape)}</button>
   <button type="button" class="cw-btn" id="cw-portrait" aria-pressed="false">${attr(text.portrait)}</button>

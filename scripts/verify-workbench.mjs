@@ -608,6 +608,51 @@ try {
   check('§10.2 the switch bar (with the project dropdown), the 游戏 row, the tab strip and the status bar all have styles',
     missingClasses.length === 0, missingClasses.length === 0 ? panelClasses.join(' ') : `missing ${missingClasses.join(' ')}`)
 
+  // --- 占位机身的跑马灯 -------------------------------------------------------
+  //
+  // 游戏没启动时，预览区里站着的是面板自己的 `IdlePhone`，不是 `device.ts` 的
+  // `.cw-phone`。用户报的「不运行就不动」正是因为它：跑马灯只加在了壳上，占位
+  // 机身还是静态渐变。所以这里断言占位机身自己也带一套，而且**两种壳都有**——
+  // 桌面待机屏代表浏览器窗口，但「这个工作区在干活」与壳的形状无关。
+  check('§10.2i 占位机身有跑马灯的伪元素与角度属性',
+    clientBundle.includes('@property --cw-idle-ring-angle')
+      && clientBundle.includes('.cw-idle-phone::after')
+      && clientBundle.includes('conic-gradient(from var(--cw-idle-ring-angle'),
+    'idle ring styles')
+  check('§10.2j 占位机身的跑马灯由 data-running 开合，且跟着会话状态走',
+    clientBundle.includes('.cw-idle[data-running="true"] .cw-idle-phone::after')
+      && clientBundle.includes('workspaceRunning'),
+    'idle running attribute')
+  // 桌面待机屏必须真的画光圈。这里要连同 `::after` 自己的声明一起查——只查
+  // `.cw-idle-desktop {` 那条规则抓不到 `::after { display: none }`，那正是
+  // 「桌面壳被关掉」最可能的写法（负控实测过：放宽后改 display:none 仍然全绿）。
+  const desktopAfter = /\.cw-idle-desktop::after\s*\{([^}]*)\}/.exec(clientBundle)
+  const desktopAfterBody = desktopAfter === null ? '' : desktopAfter[1]
+  check('§10.2k 桌面待机屏也画跑马灯（不是 display:none 掉）',
+    desktopAfter !== null
+      && !/display:\s*none/.test(desktopAfterBody)
+      && clientBundle.includes('.cw-idle[data-running="true"] .cw-idle-phone::after'),
+    desktopAfter === null ? 'no .cw-idle-desktop::after rule' : `body=${desktopAfterBody.trim()}`)
+
+  // --- /state 里的 workspaceRunning -------------------------------------------
+  //
+  // 占位机身拿不到 SSE（它不在壳里），只能靠面板每 2 秒问一次 /state。所以这条
+  // 链路必须真的算出来，不能只声明字段。断言的是三条容易写错的语义：
+  //   1. 没带 sid 时是 null（「不知道」），不是 false（「查过了，没在跑」）；
+  //   2. 会话不在 tracker 里时同样是 null，不猜成不转；
+  //   3. 判据是会话，走 workspaceOfSession + isRunning，不是游戏状态。
+  const routesSource = readFileSync(join(pluginRoot, 'src', 'workbench', 'routes.ts'), 'utf8')
+  const runningBody = /function workspaceRunningFor\([\s\S]*?\n\}/.exec(routesSource)?.[0] ?? ''
+  check('§10.2f /state 真的计算 workspaceRunning（不是只声明字段）',
+    routesSource.includes('workspaceRunning: workspaceRunningFor(sid)') && runningBody !== '',
+    runningBody === '' ? 'workspaceRunningFor not found' : 'wired')
+  check('§10.2g 没带 sid 或会话未知时返回 null，不猜成「没在跑」',
+    (runningBody.match(/return null/g) ?? []).length >= 3,
+    `null returns=${(runningBody.match(/return null/g) ?? []).length}`)
+  check('§10.2h 判据是会话所属工作区的运行状态',
+    runningBody.includes('workspaceOfSession(sid)') && runningBody.includes('isRunning(key)'),
+    runningBody === '' ? 'body not found' : 'uses workspaceOfSession + isRunning')
+
   // The entry is registered unconditionally in the right sidebar,
   // so `/cocos off` cannot make it disappear — the gate only masks the tools.
   // A gate read inside the client would be the bug this asserts against.
@@ -663,12 +708,25 @@ try {
     && /root\.style\.setProperty\(THEME_VARS\[key\], value\)/.test(deviceSource)
   check('§10.2c the device shell applies theme messages from its parent only',
     deviceThemeListener, deviceThemeListener ? 'parent check + CSS variables only' : 'theme listener not found')
-  // 机身银边、黑屏、游戏画面、二维码白底是实物/内容色，永远不跟主题走。
-  const fixedDeviceColours = deviceSource.includes('linear-gradient(160deg, #e8ecf2 0%')
+  // 机身、黑屏、游戏画面、二维码白底是实物/内容色，永远不跟主题走。
+  // 机身从银边改成黑壳 + 渐变描边之后，第一个特征跟着换：仍要断言「有一圈写死的
+  // 渐变」，而不是断言某个具体色标——色标以后会调，但「不跟主题走」这条不能松。
+  //
+  // 光看有没有 linear-gradient(150deg 不够：把色标换成 var(--cw-*) 一样能匹配上，
+  // 而那正是这条断言要拦的事。所以把整段描边声明取出来，要求它一个 var( 都不含。
+  const ringAt = deviceSource.indexOf('.cw-phone::before')
+  const ringBody = ringAt < 0 ? '' : deviceSource.slice(ringAt, ringAt + 700)
+  const ringHasGradient = /linear-gradient\(\s*150deg/.test(ringBody)
+  const ringIsLiteral = ringHasGradient && !ringBody.includes('var(')
+  const fixedDeviceColours = ringIsLiteral
+    && /\.cw-phone \{[\s\S]{0,460}?background:\s*radial-gradient\(120% 100% at 18% 0%/.test(deviceSource)
     && /\.cw-screen \{[\s\S]{0,220}?background: #000;/.test(deviceSource)
     && deviceSource.includes('.cw-qr { width: 168px; height: 168px; background: #fff;')
   check('§10.2c phone bezel, black screen and QR quiet zone stay fixed colours',
-    fixedDeviceColours, fixedDeviceColours ? 'gradient + #000 + #fff untouched' : 'a fixed colour was tokenised')
+    fixedDeviceColours,
+    fixedDeviceColours
+      ? 'black body + literal gradient ring + #000 + #fff untouched'
+      : (ringHasGradient && !ringIsLiteral ? 'the gradient ring was tokenised' : 'a fixed colour was tokenised'))
 
   const brokenToken = clientBundle.replace(/--dsw-alias-border-l1/g, '--dsw-broken-border')
   check('negative: dropping a host token turns the panel-token assertion red',

@@ -33,6 +33,7 @@ import { join } from 'node:path'
 
 import type { Context } from '@deepseek-ai/cordis'
 
+import { getActivity } from '../activity.js'
 import { directorySize } from '../build/fs.js'
 import { getBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
@@ -52,6 +53,7 @@ import { registerToolsRoutes, toolsViewFor } from './routes-tools.js'
 import {
   WB_CODES,
   WORKBENCH_PLATFORMS,
+  isPreviewable,
   type WorkbenchBuildOutputView,
   type WorkbenchBuildView,
   type WorkbenchCode,
@@ -650,6 +652,7 @@ export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: stri
     platform: session.platform,
     debug: session.debug,
     platforms: WORKBENCH_PLATFORMS,
+    previewable: isPreviewable(session.platform),
     installRoot,
     engine: {
       version: snapshot?.engine.version ?? null,
@@ -664,7 +667,29 @@ export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: stri
     playtest,
     buildOutput: readBuildOutput(project, session.platform),
     tools: toolsViewFor(ctx, gate, sid),
+    workspaceRunning: workspaceRunningFor(sid),
   }
+}
+
+/**
+ * 会话 `sid` 所属的工作区里，此刻有没有会话在跑。
+ *
+ * 面板的占位机身靠它决定描边转不转。判据是**会话**，不是游戏：游戏没启动、
+ * 会话正在答话，光圈照样转——这正是它存在的意义，用户想知道「这个工作区还
+ * 在干活吗」。
+ *
+ * 没带 `sid` 时返回 `null`：没有会话就没有工作区可解析，返回 `false` 会被读成
+ * 「查过了，没在跑」，那是另一种断言。`getActivity()` 在插件装好之前也是
+ * `undefined`，同样按「不知道」处理。
+ */
+function workspaceRunningFor(sid: string | undefined): boolean | null {
+  if (sid === undefined || sid === '') return null
+  const activity = getActivity()
+  if (activity === undefined) return null
+  const key = activity.workspaceOfSession(sid)
+  // 会话不在 tracker 里（刚起、还没上报过状态）也算「不知道」，不猜成不转。
+  if (key === undefined) return null
+  return activity.isRunning(key)
 }
 
 /** `GET /state` — everything the status card and the panel chrome need. */

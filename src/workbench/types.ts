@@ -142,6 +142,22 @@ export const WORKBENCH_PLATFORMS = [
   'huawei-agc',
 ] as const
 
+/**
+ * Platform ids whose build output is a web page the panel can preview.
+ *
+ * The dividing line is `index.html`: `web-mobile` and `web-desktop` both render
+ * one from an `index.ejs` template, and every native platform instead writes
+ * `build/<platform>/proj` plus `.cconb` assets that only the native engine can
+ * deserialise. Keep this in step with {@link WORKBENCH_PLATFORMS}; the panel
+ * disables 运行 for anything not listed here.
+ */
+export const PREVIEWABLE_PLATFORMS: readonly string[] = ['web-mobile', 'web-desktop']
+
+/** Whether a platform's build output can be served to a browser. */
+export function isPreviewable(platform: string): boolean {
+  return PREVIEWABLE_PLATFORMS.includes(platform.toLowerCase())
+}
+
 /** Engine identity as the status card shows it. */
 export interface WorkbenchEngineView {
   readonly version: string | null
@@ -231,6 +247,20 @@ export interface WorkbenchState {
   /** Platform ids the Cocos CLI declares a literal schema for. */
   readonly platforms: readonly string[]
   /**
+   * Whether the selected platform's build output is a web page the panel can
+   * show.
+   *
+   * Only `web-mobile` and `web-desktop` produce an `index.html`; every other
+   * platform emits a native project (`build/<platform>/proj`, `.cconb` assets)
+   * that no browser can load. The panel greys out 运行 for those instead of
+   * letting the user press it and read a rejection afterwards — the rejection
+   * is correct, but it arrives one click too late.
+   *
+   * Host-side because the answer is a property of the platform, not of the
+   * client: a second client must not be able to disagree with it.
+   */
+  readonly previewable: boolean
+  /**
    * Where the fixed install root is, as a single `stat` sees it.
    *
    * The panel renders on every poll, so this must never search the drives. It
@@ -258,6 +288,14 @@ export interface WorkbenchState {
    * 请求没带 `sid` 时为 `null`：没有会话就没有工作区可解析，面板据此收起开关，而不是猜一个。
    */
   readonly tools: WorkbenchToolsView | null
+  /**
+   * 本会话所属工作区里有没有会话在跑。
+   *
+   * 面板的占位机身（游戏还没启动时显示的那一只）靠它决定描边转不转：判据是
+   * **会话**，不是游戏——游戏没跑会话在跑，光圈照样转。请求没带 `sid` 时为
+   * `null`：没有会话就没有工作区，此时面板按「不转」画，不猜。
+   */
+  readonly workspaceRunning: boolean | null
 }
 
 /**

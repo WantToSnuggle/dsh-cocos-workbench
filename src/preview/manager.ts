@@ -19,9 +19,10 @@
 import { existsSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
+import { getActivity } from '../activity.js'
 import { getBuildManager } from '../build/manager.js'
 import type { BuildTask } from '../build/types.js'
-import { PreviewServer, type DeviceRebuildResult } from './server.js'
+import { PreviewServer, type ActivitySource, type DeviceRebuildResult } from './server.js'
 import { createAssetWatcher, type AssetWatcher } from './watcher.js'
 import type { PreviewRequest, PreviewStatus } from './types.js'
 
@@ -85,6 +86,22 @@ function assertServable(projectPath: string, platform: string): string {
     )
   }
   return root
+}
+
+/**
+ * 把插件的活动追踪器适配成预览服务器要的形状。
+ *
+ * 每次开预览时现取，而不是在 manager 构造时抓一次：插件重载会换掉追踪器，
+ * 抓死的那个引用会指向已经 dispose 的实例，描边就再也不转了。
+ */
+function activitySource(): ActivitySource | undefined {
+  const tracker = getActivity()
+  if (tracker === undefined) return undefined
+  return {
+    workspaceOf: (sessionId) => tracker.workspaceOfSession(sessionId),
+    isRunning: (key) => tracker.isRunning(key),
+    subscribe: (listener) => tracker.subscribe((change) => listener(change.key)),
+  }
 }
 
 /** Owns every preview server in this plugin instance. */
@@ -151,6 +168,7 @@ export class PreviewManager {
     if (pending !== undefined) return pending
 
     const root = assertServable(request.projectPath, request.platform)
+    const activity = activitySource()
     const server = new PreviewServer({
       projectPath: request.projectPath,
       platform: request.platform,
@@ -159,6 +177,8 @@ export class PreviewManager {
       // The shell asks for a rebuild through its own route; the hook is injected
       // so the preview server never imports the build manager itself.
       requestBuild: async () => this.#requestBuild(request.projectPath, request.platform),
+      // 工作区活动：插件层装配好传进来，服务器只管按 `sid` 换算成「这一屏转不转」。
+      ...(activity === undefined ? {} : { activity }),
     })
 
     const task = server.start().then((status) => {

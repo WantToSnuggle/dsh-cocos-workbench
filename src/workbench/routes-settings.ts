@@ -55,6 +55,7 @@ import {
 import {
   WB_CODES,
   WORKBENCH_PLATFORMS,
+  isPreviewable,
 } from './types.js'
 
 /** The read-only facts the panel shows next to the editable ones. */
@@ -78,6 +79,8 @@ interface SettingsView {
   readonly platform: string
   readonly debug: boolean
   readonly platforms: readonly string[]
+  /** Whether the selected platform's build output is a page a browser can load. */
+  readonly previewable: boolean
   readonly version: string | null
   readonly readOnly: SettingsReadOnly
 }
@@ -182,6 +185,7 @@ async function readSettings(req: IncomingMessage): Promise<SettingsView> {
     platform: session.platform,
     debug: session.debug,
     platforms: WORKBENCH_PLATFORMS,
+    previewable: isPreviewable(session.platform),
     version: settings.version,
     readOnly: await readOnlyFor(project),
   }
