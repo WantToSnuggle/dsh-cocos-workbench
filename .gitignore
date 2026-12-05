@@ -2,6 +2,7 @@ node_modules/
 lib/
 .dsh-verify/
 .qa-artifacts/
+.qa-rel/
 *.tsbuildinfo
 *.tgz
 .dsh-backup/
