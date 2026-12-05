@@ -101,6 +101,37 @@ function check(label, ok, detail) {
 
 let CURRENT_RUNTIME = null
 
+// Every runtime ever created. A component's effect cleanups live in its hook
+// slots, and nothing calls them when a render finishes — React would unmount
+// the tree, this stand-in does not. Without an explicit release the polling
+// intervals pile up and hold the process open after the last check.
+const ALL_RUNTIMES = []
+
+/** Run every effect cleanup this runtime collected, newest render first. */
+function releaseRuntime(runtime) {
+  const entries = [...runtime.instances.values()].reverse()
+  for (const entry of entries) {
+    // Function components keep their cleanups in hook slots; class components
+    // are `{ kind: 'class', instance }` and have no hook array at all.
+    if (entry === null || typeof entry !== 'object' || !Array.isArray(entry.hooks)) continue
+    for (const slot of entry.hooks) {
+      if (slot !== null && typeof slot === 'object' && typeof slot.cleanup === 'function') {
+        try {
+          slot.cleanup()
+        } catch {
+          // 卸载时的清理抛错不该让已经通过的断言失败。
+        }
+        slot.cleanup = null
+      }
+    }
+  }
+}
+
+/** Release every runtime this script created. */
+function releaseAllRuntimes() {
+  for (const runtime of ALL_RUNTIMES.splice(0, ALL_RUNTIMES.length)) releaseRuntime(runtime)
+}
+
 function depsEqual(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b)) return false
   if (a.length !== b.length) return false
@@ -693,6 +724,7 @@ async function renderTab(source, statePayload, options) {
     tree: null,
     unsettled: false,
   }
+  ALL_RUNTIMES.push(runtime)
   let failure = null
   let tree = null
   try {
@@ -1608,6 +1640,13 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
 // ---------------------------------------------------------------------------
 // Summary.
 // ---------------------------------------------------------------------------
+
+// 收掉所有渲染留下的定时器，否则轮询会让进程一直挂在这里。
+// 这条断言必须排在 summary 之前才算得进总数：漏掉释放时前面 118 条依然全绿，
+// 只有进程退不出去，所以「没有遗留定时器」本身也得是一条断言。
+releaseAllRuntimes()
+const leakedTimers = process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length
+check('Z.1 releasing the render runtimes leaves no polling timers behind', leakedTimers === 0, `${leakedTimers} still active`)
 
 const failed = checks.filter((entry) => !entry.ok)
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`)
