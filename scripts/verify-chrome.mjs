@@ -85,6 +85,44 @@ function check(name, ok, detail) {
 }
 
 /**
+ * 判断光弧是不是「深科技蓝 + 亮高光」。
+ *
+ * 不写死具体色值：光弧的颜色是要调的（用户已经改过两次——白 → 浅青蓝 → 深科技蓝），
+ * 断言写死 `86,196,255` 会让每次调色都变成「测试挂了」。但也不能只查「是不是蓝」：
+ * 浅青 `#56c4ff` 的 B−R 同样是 169，一样能通过，那这条断言就守不住「深一点」。
+ *
+ * 所以拆成两条同时成立，正好对上用户说的「深一点、亮一点」：
+ *   1. 深主体：B−R >= 80 且感知亮度 < 130。`#007aff` 亮度 101、`#56c4ff` 亮度 170，
+ *      这一条把「深」和「浅」分开。
+ *   2. 亮高光：B >= 240 且感知亮度 > 160。**必须看亮度，不能只看 B**——深蓝
+ *      `#007aff` 的 B 也是 255，光查 B 会让主体自己冒充高光（这条第一版就是这么
+ *      误通过的）。
+ * 两条还必须命中**不同的**色标，否则「深」「亮」还是同一个颜色。
+ *
+ * 取色标时不能只挑「最亮的那一个」：光弧有深蓝的 0.9 半透明段、深蓝实色段和
+ * 高光段三截，只挑最亮会永远挑到高光，深主体那一段就漏检了。
+ *
+ * @param {string} image - `getComputedStyle(el, '::after').backgroundImage`
+ */
+function ringColorVerdict(image) {
+  const colors = [...String(image).matchAll(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/g)]
+    .map((m) => {
+      const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])]
+      // 感知亮度（ITU-R BT.601），够用来区分「深」和「亮」。
+      return { r, g, b, luma: 0.299 * r + 0.587 * g + 0.114 * b }
+    })
+  const deep = colors.find((c) => c.b - c.r >= 80 && c.luma < 130)
+  const bright = colors.find((c) => c.b >= 240 && c.luma > 160 && c !== deep)
+  const show = (c) => (c === undefined ? 'none' : `rgb(${c.r},${c.g},${c.b})@${c.luma.toFixed(0)}`)
+  return {
+    ok: deep !== undefined && bright !== undefined,
+    deep: show(deep),
+    bright: show(bright),
+    stops: colors.length,
+  }
+}
+
+/**
  * 起一个只发假游戏的静态服务器，并把 chrome 传给预览页。
  *
  * 路径形状和真实预览一致（`/__device/` 与 `/game/`），否则壳里那条同源
@@ -159,7 +197,7 @@ const READ = `(() => {
     ringImage: phone === null ? null : getComputedStyle(phone, '::after').backgroundImage,
     ringOpacity: phone === null ? null : getComputedStyle(phone, '::after').opacity,
     ringAnimation: phone === null ? null : getComputedStyle(phone, '::after').animationName,
-    // 光圈宽度：手机壳 3px，桌面壳收细到 1px 压住窗口框那圈线。
+    // 光圈宽度：手机壳与桌面壳现在都是 3px（桌面壳也有同宽的渐变描边，两层要叠齐）。
     ringPadding: phone === null ? null : getComputedStyle(phone, '::after').paddingTop,
     ringAngle: phone === null ? null : getComputedStyle(phone).getPropertyValue('--cw-ring-angle').trim(),
     cameraDisplay: style(camera) === null ? null : style(camera).display,
@@ -238,6 +276,12 @@ try {
   check('C5f 跑马灯是一段亮弧（conic-gradient），不是整圈纯色',
     running.ringImage !== null && running.ringImage.includes('conic-gradient'),
     `image=${String(running.ringImage).slice(0, 50)}`)
+  // 光弧必须是「深科技蓝 + 亮高光」：浅青（R=86）过不了「深主体」那一条。
+  {
+    const verdict = ringColorVerdict(running.ringImage)
+    check('C5f2 手机壳的跑马灯是深科技蓝（深主体 + 亮高光）',
+      verdict.ok, `deep=${verdict.deep} bright=${verdict.bright} stops=${verdict.stops}`)
+  }
 
   // 角度真的在变才算「转」。@property 没注册成 <angle> 时角度会一直是初始值，
   // 上面两条仍然会通过——只有比两个时刻的值才能抓住这种情况。
@@ -271,19 +315,38 @@ try {
   await new Promise((done) => setTimeout(done, 3000))
   const desktop = await cdp.evaluate(sessionId, READ)
   check('C6 桌面壳标了 desktop', desktop.chrome === 'desktop', `chrome=${desktop.chrome}`)
-  check('C7 桌面壳没有银边机身', desktop.phoneBackground === 'none', `background=${String(desktop.phoneBackground).slice(0, 40)}`)
-  check('C8 桌面壳没有机身内边距', desktop.phonePadding !== null && parseFloat(desktop.phonePadding) === 0, `padding=${desktop.phonePadding}`)
+  check('C7 桌面壳没有厚机身', desktop.phoneBackground === 'none', `background=${String(desktop.phoneBackground).slice(0, 40)}`)
+  // 桌面壳现在留 3px 内边距给渐变描边。之前是 0，屏幕把机身完全盖住，`::before` 那圈
+  // 渐变和 `::after` 那道光都被压在下面——计算样式全都对，画面上只有一条灰线。
+  check('C8 桌面壳留出 3px 给描边（屏幕不许盖住它）',
+    desktop.phonePadding !== null && parseFloat(desktop.phonePadding) === 3,
+    `padding=${desktop.phonePadding}`)
   check('C9 桌面壳是小圆角而不是机身圆角',
-    desktop.phoneRadius !== null && parseFloat(desktop.phoneRadius) <= 12, `radius=${desktop.phoneRadius}`)
+    desktop.phoneRadius !== null && parseFloat(desktop.phoneRadius) <= 14, `radius=${desktop.phoneRadius}`)
+  // 桌面壳的渐变描边必须真的存在且露在外面：`background: none` 之后如果忘了给
+  // `::before` 补渐变，描边会退回透明，界面上什么都不剩。
+  const desktopStops = String(desktop.borderImage).match(/rgb\(/g)
+  check('C9b 桌面壳有渐变描边（不是一条灰线）',
+    desktop.borderImage !== null && desktop.borderImage !== 'none'
+      && desktop.borderImage.includes('linear-gradient')
+      && desktopStops !== null && desktopStops.length >= 3,
+    `stops=${desktopStops === null ? 0 : desktopStops.length} image=${String(desktop.borderImage).slice(0, 40)}`)
+  check('C9c 桌面壳的描边是 3px 宽', 
+    desktop.borderWidth !== null && parseFloat(desktop.borderWidth) === 3,
+    `width=${desktop.borderWidth}`)
   check('C10 桌面壳没有刘海镜头', desktop.cameraDisplay === 'none', `display=${desktop.cameraDisplay}`)
-  // 桌面屏没有固定形状：它必须和机身一样大，而不是按某个比例缩进去留边。
+  // 桌面屏没有固定形状：它必须跟着机身走，而不是按某个比例缩进去留边。
   // 之前这里断言 16:9，而 web-desktop 产物自己声明 1024:640，两个比例打架，
-  // 真实项目的画面被压成中间一条缝——所以改成断言「与机身同尺寸」。
-  check('C11 桌面壳的屏幕铺满机身',
-    desktop.screenBox !== null && desktop.phoneBox !== null
-      && Math.abs(desktop.screenBox[0] - desktop.phoneBox[0]) <= 1
-      && Math.abs(desktop.screenBox[1] - desktop.phoneBox[1]) <= 1,
-    `screen=${String(desktop.screenBox)} phone=${String(desktop.phoneBox)}`)
+  // 真实项目的画面被压成中间一条缝——所以改成断言「屏幕铺满机身内侧」。
+  //
+  // 现在机身留了 3px 给渐变描边，屏幕只该让出这两圈（2 × 3 = 6px）。断言
+  // 「差值正好等于两倍描边宽」，既拦住了「按比例缩进去」，也拦住了「屏幕盖住描边」。
+  const bezel = desktop.borderWidth === null ? null : parseFloat(desktop.borderWidth) * 2
+  check('C11 桌面壳的屏幕只让出描边宽度（不按比例缩进去）',
+    desktop.screenBox !== null && desktop.phoneBox !== null && bezel !== null
+      && Math.abs((desktop.phoneBox[0] - desktop.screenBox[0]) - bezel) <= 1
+      && Math.abs((desktop.phoneBox[1] - desktop.screenBox[1]) - bezel) <= 1,
+    `screen=${String(desktop.screenBox)} phone=${String(desktop.phoneBox)} bezel=${bezel}`)
   check('C12 桌面壳隐藏了横竖两个按钮',
     desktop.landscapeDisplay === 'none' && desktop.portraitDisplay === 'none',
     `landscape=${desktop.landscapeDisplay} portrait=${desktop.portraitDisplay}`)
@@ -292,9 +355,17 @@ try {
   check('C12b 桌面壳不跑时也不画光圈',
     desktop.ringOpacity === '0',
     `opacity=${desktop.ringOpacity}`)
-  check('C12c 桌面壳的光圈收细到 1px',
-    desktop.ringPadding !== null && parseFloat(desktop.ringPadding) === 1,
+  // 光圈宽度与手机壳一致（都是 3px）：桌面壳现在也有 3px 渐变描边，两层叠在同一个
+  // 位置，宽度不一致会露出两层。
+  check('C12c 桌面壳的光圈和手机壳同宽（3px）',
+    desktop.ringPadding !== null && parseFloat(desktop.ringPadding) === 3,
     `padding=${desktop.ringPadding}`)
+  // 光圈必须是「深科技蓝 + 亮高光」，判据与手机壳一致。
+  {
+    const verdict = ringColorVerdict(desktop.ringImage)
+    check('C12c2 桌面壳的跑马灯是深科技蓝（深主体 + 亮高光）',
+      verdict.ok, `deep=${verdict.deep} bright=${verdict.bright} stops=${verdict.stops}`)
+  }
   // 打开跑马灯再量一次：桌面壳必须真的转起来，不能只是「有样式但 display:none 掉」。
   //
   // 轮询到亮起来为止，而不是固定 sleep：桌面壳换到运行态会重建 DOM，新节点的
@@ -338,6 +409,42 @@ try {
       && desktopAngle1 !== null && desktopAngle2 !== null && desktopAngle1 !== desktopAngle2,
     `display=${desktopRing === null ? null : desktopRing.display} opacity=${litOpacity} animation=${desktopRing === null ? null : desktopRing.animation} ${desktopAngle1}° → ${desktopAngle2}°`)
   await cdp.evaluate(sessionId, `document.body.setAttribute('data-running', 'false')`)
+  // 描边必须是一整条连续的渐变，不能有规律缺口。
+  //
+  // 这条只能量像素：当时 29 条断言全绿，画面上左边框却是一段 5px 亮、11px 暗的
+  // 虚线。原因是屏幕层（.cw-stage 有 z-index:1）压在描边之上，两者边缘重叠 3px，
+  // 软件渲染把重叠区按 16px 网格裁掉了。计算样式看不到这件事，只有真的读像素
+  // 才看得见——所以这里把截图解码回页面里，沿左边框扫一遍相邻像素的亮度差。
+  //
+  // 判据用「相邻差 > 20」而不是「二值化后数段」：渐变自身每行只变 1~3，缺口是
+  // 骤降 90+。二值化会把渐变的颜色过渡也算成段，得到一堆假阳性（负控实测过：
+  // 多个变体都报同样的 19 段，量的其实是渐变本身）。
+  await new Promise((done) => setTimeout(done, 400))
+  const shotForEdge = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId)
+  const edgeScan = await cdp.evaluate(sessionId, `(async () => {
+    const res = await fetch('data:image/png;base64,${shotForEdge.data}');
+    const bmp = await createImageBitmap(await res.blob());
+    const cv = new OffscreenCanvas(bmp.width, bmp.height);
+    const ctx = cv.getContext('2d');
+    ctx.drawImage(bmp, 0, 0);
+    const phone = document.querySelector('.cw-phone');
+    if (phone === null) return null;
+    const box = phone.getBoundingClientRect();
+    const x = Math.round(box.x + 1.5);
+    const y0 = Math.round(box.y + 20);
+    const y1 = Math.round(box.y + box.height - 20);
+    const data = ctx.getImageData(x, 0, 1, bmp.height).data;
+    let jumps = 0;
+    for (let y = y0 + 1; y < y1; y++) {
+      const a = (data[(y - 1) * 4] + data[(y - 1) * 4 + 1] + data[(y - 1) * 4 + 2]) / 3;
+      const b = (data[y * 4] + data[y * 4 + 1] + data[y * 4 + 2]) / 3;
+      if (Math.abs(a - b) > 20) jumps++;
+    }
+    return { x, y0, y1, jumps };
+  })()`)
+  check('C17 桌面壳的描边是一整条连续渐变（没有规律缺口）',
+    edgeScan !== null && edgeScan.jumps <= 2,
+    edgeScan === null ? 'no .cw-phone' : `x=${edgeScan.x} y=${edgeScan.y0}..${edgeScan.y1} 突变=${edgeScan.jumps}`)
 
   const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 85 }, sessionId)
   writeFileSync(join(ARTIFACTS, 'chrome-desktop.jpg'), Buffer.from(shot.data, 'base64'))
@@ -389,6 +496,37 @@ try {
       && real.canvasCss[0] > 0 && real.canvasCss[1] > 0,
     `resize=${real === null ? 'null' : real.resizeCount} css=${real === null ? 'null' : String(real.canvasCss)}`)
   realFixture.server.close()
+
+  // --- 性能指标排成 3 列 × 4 行 ------------------------------------------------
+  //
+  // 12 项指标原来是一列 12 行，从状态条一路顶到画面中央。改成 grid 列优先填充后
+  // 必须真的排成 4 行一列、共 3 列——光断言 display:grid 证明不了这件事：
+  // 少写 grid-template-rows 时它仍然是 grid，但会排成 12 行 1 列。
+  // 所以这里数「有多少个不同的列 x 坐标」和「一列里有多少行」。
+  const metricsGrid = await cdp.evaluate(sessionId, `(() => {
+    const box = document.getElementById('cw-metrics');
+    if (box === null) return null;
+    box.textContent = '';
+    for (let i = 0; i < 12; i += 1) {
+      const cell = document.createElement('span');
+      cell.className = 'cw-metric';
+      cell.textContent = 'm' + i;
+      box.appendChild(cell);
+    }
+    const style = getComputedStyle(box);
+    const cells = [...box.children].map((c) => c.getBoundingClientRect());
+    const columns = [...new Set(cells.map((r) => Math.round(r.x)))].sort((a, b) => a - b);
+    const rows = [...new Set(cells.map((r) => Math.round(r.y)))].sort((a, b) => a - b);
+    // 第一列有多少格 = 每列行数
+    const perColumn = cells.filter((r) => Math.round(r.x) === columns[0]).length;
+    return { display: style.display, flow: style.gridAutoFlow,
+      columns: columns.length, rows: rows.length, perColumn };
+  })()`)
+  check('C18 指标排成 3 列、一列 4 行',
+    metricsGrid !== null && metricsGrid.display === 'grid'
+      && metricsGrid.columns === 3 && metricsGrid.perColumn === 4 && metricsGrid.rows === 4,
+    metricsGrid === null ? 'no #cw-metrics'
+      : `display=${metricsGrid.display} 列=${metricsGrid.columns} 每列=${metricsGrid.perColumn} 行=${metricsGrid.rows}`)
 } finally {
   cdp.close()
   child.kill()

@@ -626,13 +626,16 @@ try {
   // 桌面待机屏必须真的画光圈。这里要连同 `::after` 自己的声明一起查——只查
   // `.cw-idle-desktop {` 那条规则抓不到 `::after { display: none }`，那正是
   // 「桌面壳被关掉」最可能的写法（负控实测过：放宽后改 display:none 仍然全绿）。
+  //
+  // 桌面壳现在与手机壳同为 3px 光圈，那条 `padding: 1px` 的覆盖规则已经删掉，
+  // 所以「没有 .cw-idle-desktop::after 规则」本身是合法的——它继承
+  // .cw-idle-phone::after。只有「写了这条规则却把它关掉」才算错。
   const desktopAfter = /\.cw-idle-desktop::after\s*\{([^}]*)\}/.exec(clientBundle)
   const desktopAfterBody = desktopAfter === null ? '' : desktopAfter[1]
   check('§10.2k 桌面待机屏也画跑马灯（不是 display:none 掉）',
-    desktopAfter !== null
-      && !/display:\s*none/.test(desktopAfterBody)
+    (desktopAfter === null || !/display:\s*none/.test(desktopAfterBody))
       && clientBundle.includes('.cw-idle[data-running="true"] .cw-idle-phone::after'),
-    desktopAfter === null ? 'no .cw-idle-desktop::after rule' : `body=${desktopAfterBody.trim()}`)
+    desktopAfter === null ? 'inherits .cw-idle-phone::after' : `body=${desktopAfterBody.trim()}`)
 
   // --- /state 里的 workspaceRunning -------------------------------------------
   //

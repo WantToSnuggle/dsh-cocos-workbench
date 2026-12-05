@@ -100,8 +100,15 @@ const AGENT_BODY_LIMIT = 4 * 1024 * 1024
 /** 壳多久没上报就视为已经不在了。SSE 每 20 秒 ping 一次，这里留了两次的余量。 */
 const AGENT_SHELL_TTL_MS = 45_000
 
-/** agent 多久没有新请求就结束会话；真人输入随之解锁。 */
-const AGENT_IDLE_MS = 60_000
+/**
+ * agent 多久没有新请求就结束会话；真人输入随之解锁。
+ *
+ * 5 分钟不是随便给的：一次 web-mobile 构建实测 2 分 41 秒，而 `cocos_game` 的
+ * `run` 会先等构建完再起壳。原来定 60 秒，构建还没完空闲计时就到了，后台壳被
+ * `endAgentSession('idle')` 收掉，构建完 `act` 又开一个新浏览器——一次构建就能
+ * 留下一个 60 MB 的 profile 目录。这里必须比构建长。
+ */
+const AGENT_IDLE_MS = 5 * 60_000
 
 /**
  * 一步 agent 操作。
@@ -1817,6 +1824,13 @@ export class PreviewServer {
     if (this.#agentIdleTimer !== undefined) clearTimeout(this.#agentIdleTimer)
     this.#agentIdleTimer = setTimeout(() => {
       this.#agentIdleTimer = undefined
+      // 构建期间不收：`run` 会先等构建完再起壳，这中间可能一个请求都没有。
+      // 光靠 AGENT_IDLE_MS 定长是猜的——大项目构建能拖到 5 分钟以上。
+      // 构建在跑就续一次，构建结束后的下一个空闲周期照常收尾。
+      if (this.#deviceBuilding) {
+        this.#armAgentSession(owner, shellId)
+        return
+      }
       this.endAgentSession('idle')
     }, AGENT_IDLE_MS)
     this.#agentIdleTimer.unref?.()

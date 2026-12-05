@@ -16,7 +16,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -48,6 +48,110 @@ const BROWSER_LAYOUTS: readonly (readonly string[])[] = [
   ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
   ['Google', 'Chrome', 'Application', 'chrome.exe'],
 ]
+
+/** 后台壳 profile 目录的前缀，`mkdtempSync` 后面接 6 位随机字符。 */
+const PROFILE_PREFIX = 'cw-headless-'
+
+/**
+ * 本进程是否已经扫过陈旧 profile。
+ *
+ * 必须放在模块级，不能放进 {@link HeadlessShell}：那个类是**每个** `PreviewServer`
+ * 一个实例（manager 按 `项目+平台` 建服务器），放进实例就等于每换一个项目、每换一个
+ * 平台都重新扫一次 `%TEMP%`。扫一次约 10 ms，但那是同步 IO，发生在起后台壳的关键
+ * 路径上——扫的时机越少越好。
+ */
+let swept = false
+
+/**
+ * 陈旧 profile 的判定年龄。
+ *
+ * 单个 profile 约 60 MB，一个上午就能攒到几个 GB。留 2 小时是给「同时在跑的别的 DSH
+ * 实例」让路——它们手里的目录 mtime 一直在动，不会被这里收走。
+ */
+const STALE_PROFILE_MS = 2 * 60 * 60 * 1000
+
+/**
+ * 探一下这个目录是不是正被某个进程用着。
+ *
+ * 为什么要单独探：`rmSync` 删到一半才 EPERM 是最坏的结果——它已经删掉一部分文件，
+ * 剩下的又删不掉，运行中的浏览器 profile 就此残缺（实测 465 个条目删掉 5 个后 EPERM）。
+ * Windows 上「目录被占用」表现为 rename 失败（EPERM/EBUSY），所以先改名探一次：
+ * 能改回来就是没人用，改不动就跳过。
+ *
+ * rename 是原子操作，比「先读目录看有没有 lock 文件」可靠——Chromium 的锁文件在
+ * 崩溃后不会被清理，拿它判活会漏掉真正需要收的目录。
+ *
+ * @returns 目录空闲（已改名并改回）时 true。
+ */
+function isProfileFree(dir: string): boolean {
+  const probe = `${dir}.probe-${process.pid}`
+  try {
+    renameSync(dir, probe)
+  } catch {
+    // 改不动：正被占用。
+    return false
+  }
+  try {
+    renameSync(probe, dir)
+    return true
+  } catch {
+    // 改名成功但改不回来：不该发生，保守当成「别碰」。
+    return false
+  }
+}
+
+/**
+ * 收掉上次没收干净的 profile 目录。
+ *
+ * 为什么需要这一步：{@link HeadlessShell.stop} 里的删除是延迟 1.5 秒做的（浏览器退出
+ * 要时间才放开文件句柄），而 DSH 重启或插件卸载时那个定时器不会等到点——进程就没了，
+ * 目录留在 `%TEMP%` 里，谁也不认识它。实测一天能攒 100 个、5 GB。
+ *
+ * 两道判据，缺一不可：
+ *   1. 顶层目录的 mtime 超过 {@link STALE_PROFILE_MS}；
+ *   2. 目录确实没被占用（{@link isProfileFree}）。
+ *
+ * 只有第 1 条是不够的：Chromium 只在自己决定落盘时才更新顶层 mtime（实测 60 秒里
+ * 只变了 4 次，间隔最长 25 秒），一旦浏览器卡住或挂起，mtime 可以停滞很久，而它
+ * 仍然活着并在用这个 profile。只按 mtime 删，就会把一个正在用的目录删掉一半。
+ *
+ * 删除失败（被占用）静默跳过，留给下一次或系统清理。
+ *
+ * @returns 删掉的目录数，供调用方打日志。
+ */
+export function sweepStaleProfiles(): number {
+  let entries: string[]
+  try {
+    entries = readdirSync(tmpdir())
+  } catch {
+    return 0
+  }
+  const now = Date.now()
+  let removed = 0
+  for (const name of entries) {
+    if (!name.startsWith(PROFILE_PREFIX)) continue
+    const dir = join(tmpdir(), name)
+    let mtimeMs: number
+    try {
+      const stat = statSync(dir)
+      // 只收目录：`rmSync(..., {recursive:true})` 对同前缀的普通文件一样会删掉。
+      if (!stat.isDirectory()) continue
+      mtimeMs = stat.mtimeMs
+    } catch {
+      continue
+    }
+    if (now - mtimeMs < STALE_PROFILE_MS) continue
+    // 先确认没人用，再删。顺序不能反：反过来就是上面说的「删一半」。
+    if (!isProfileFree(dir)) continue
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      removed += 1
+    } catch {
+      // 探过之后才被别人抢走：跳过，下次再说。
+    }
+  }
+  return removed
+}
 
 /**
  * 找一个 Chromium 系浏览器。
@@ -148,9 +252,15 @@ export class HeadlessShell {
     const executable = findBrowserExecutable()
     if (executable === undefined) return false
 
+    // 顺手收掉上次遗留的 profile：只在本进程第一次起后台壳时做，扫一次目录约几十毫秒。
+    if (!swept) {
+      swept = true
+      sweepStaleProfiles()
+    }
+
     let profileDir: string
     try {
-      profileDir = mkdtempSync(join(tmpdir(), 'cw-headless-'))
+      profileDir = mkdtempSync(join(tmpdir(), PROFILE_PREFIX))
     } catch {
       return false
     }
@@ -218,10 +328,18 @@ export class HeadlessShell {
     this.#profileDir = undefined
     if (child !== undefined) killTree(child)
     if (profileDir === undefined) return
-    // 浏览器退出要一点时间才放开目录；放不开就留给系统清 %TEMP%。
-    const timer = setTimeout(() => {
-      try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* 还被占用 */ }
+    // 浏览器退出要一点时间才放开目录，所以延迟删。
+    //
+    // 这里**不能** unref：unref 过的定时器在 DSH 重启、插件卸载时根本不会跑到，
+    // 每个被中断的会话都留下一个 60 MB 的 profile 目录（实测一天 100 个、5 GB）。
+    // 留一个 1.5 秒的引用让进程多活一会儿，比漏一个目录划算；真被占用时
+    // sweepStaleProfiles 会在下次启动时收掉。
+    setTimeout(() => {
+      try {
+        rmSync(profileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // 还被占用：留给 sweepStaleProfiles。
+      }
     }, 1500)
-    timer.unref?.()
   }
 }

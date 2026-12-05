@@ -290,6 +290,11 @@ body {
  *
  * mask 挖掉中间：两层 mask 合成，padding-box 可见、content-box 透明，剩下的正好是
  * 外圈那一圈，宽度由 inset 决定。这是画「渐变描边」最省事且不依赖额外元素的做法。
+ *
+ * z-index 必须给：.cw-stage 是 z-index:1，屏幕因此压在描边之上，两者边缘重叠。
+ * 重叠区在软件渲染（SwiftShader）下会被按 16px 网格裁成 11px 暗 / 5px 亮的虚线，
+ * 只在渐变描边上出现、纯色描边和独立元素都不受影响。把描边抬到屏幕之上，
+ * 让它自己盖住屏幕那 3px 边，重叠消失，虚线也就没了。
  */
 .cw-phone::before {
   content: "";
@@ -297,6 +302,7 @@ body {
   inset: 0;
   border-radius: inherit;
   padding: 3px;
+  z-index: 2;
   background: linear-gradient(150deg,
     #7fd4ff 0%,
     #a78bfa 22%,
@@ -332,13 +338,21 @@ body {
   inset: 0;
   border-radius: inherit;
   padding: 3px;
-  /* 一段 90° 的亮弧，绕成一整圈，中间透明——转起来就是一道光在跑。 */
+  /* 压在描边之上：与 ::before 同理，屏幕（.cw-stage 的 z-index:1）不能盖住它，
+     否则边缘重叠区会被裁成虚线。 */
+  z-index: 3;
+  /* 一段 90° 的蓝色亮弧，绕成一整圈，中间透明——转起来就是一道蓝光在跑。
+     配色是「深科技蓝主体 + 同色系高光」：
+     - 主体 #005aff 是低 R 的高饱和蓝，比原来的浅青 #56c4ff 深一大截；
+     - 高光 #7ac8ff 只把亮度提上去、不往白里跑（R 控制在 122，再高就发灰）。
+     光弧占 90°（270→360），比原来的 64° 长，在暗背景上更醒目。 */
   background: conic-gradient(from var(--cw-ring-angle, 0deg),
-    rgba(255, 255, 255, 0) 0deg,
-    rgba(255, 255, 255, 0) 300deg,
-    rgba(255, 255, 255, 0.9) 340deg,
-    #ffffff 355deg,
-    rgba(255, 255, 255, 0) 360deg);
+    rgba(0, 90, 255, 0) 0deg,
+    rgba(0, 90, 255, 0) 270deg,
+    rgba(0, 90, 255, 0.85) 320deg,
+    #005aff 342deg,
+    #7ac8ff 354deg,
+    rgba(122, 200, 255, 0) 360deg);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -365,12 +379,11 @@ body[data-running="true"] .cw-phone::after {
 }
 /*
  * 桌面壳也要跑马灯：它代表浏览器窗口，但「这个工作区在干活」这件事与壳的形状
- * 无关，用户在两个壳里都该看到。桌面壳的机身只是 1px 描边的窗口框，3px 的光圈
- * 会糊在框外，这里收细到 1px 压住那圈线。
+ * 无关，用户在两个壳里都该看到。
+ *
+ * 光圈宽度和手机壳一样是 3px，不再收细：桌面壳现在也有自己的渐变描边（见下面
+ * .cw-phone 的 desktop 分支），两者叠在同一个位置，宽度不一致会露出两层。
  */
-body[data-chrome="desktop"] .cw-phone::after {
-  padding: 1px;
-}
 /*
  * 桌面壳：web-desktop 的产物是给浏览器窗口看的，套一只手机只会让人以为要测的是
  * 手机布局。这里把机身整个去掉——没有银边、没有圆角、没有刘海。
@@ -378,17 +391,32 @@ body[data-chrome="desktop"] .cw-phone::after {
  * 屏幕也不按任何比例长：桌面游戏的「屏幕」就是浏览器窗口，没有固定形状。
  * 之前按项目 project.json 的 720:1280 给桌面屏定比例，而 web-desktop 产物自己
  * 声明的可见尺寸是 1024:640，于是竖屏比例把画面压成中间一条窄缝。
+ *
+ * 描边留着，但 padding 必须给够：之前是 0，屏幕把机身完全盖住，::before 那圈
+ * 渐变和 ::after 那道光都被压在屏幕下面，桌面壳看起来只有一条灰线。留 3px 与
+ * 手机壳同宽，屏幕缩进去，描边才真的露在外面。
  */
 body[data-chrome="desktop"] .cw-phone {
-  border-radius: 10px;
-  padding: 0;
+  border-radius: 12px;
+  padding: 3px;
   background: none;
-  box-shadow: 0 0 0 1px var(--cw-border-l2);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
   width: 100%;
   height: 100%;
 }
+body[data-chrome="desktop"] .cw-phone::before {
+  /* 与手机壳同一套色标，只是换了个更平的起始角：桌面是长条，150deg 会让亮色
+     挤在左下角，120deg 让四种颜色在长边上分布得更匀。 */
+  background: linear-gradient(120deg,
+    #7fd4ff 0%,
+    #a78bfa 22%,
+    #f472b6 46%,
+    #fbbf24 68%,
+    #34d399 86%,
+    #7fd4ff 100%);
+}
 body[data-chrome="desktop"] .cw-screen {
-  border-radius: 10px;
+  border-radius: 9px;
   width: 100%;
   height: 100%;
   aspect-ratio: auto;
@@ -551,20 +579,24 @@ body[data-chrome="desktop"] #cw-portrait {
 .cw-status[data-state="failed"] { color: var(--cw-state-error); }
 /*
  * 性能指标：内置统计是画进游戏 canvas 的（DOM 里没有节点），壳把它关掉之后在这里重报。
- * 一行一个指标，自下而上堆叠，视觉顺序仍是 FPS 在最上 —— 所以列的方向是从底往上长，
- * 而列表按原顺序书写。整列贴状态条左下角，向左展开而不挤占状态文字。
- * 完整内容放在 title 里。
+ *
+ * 一列 4 行、按列填充，12 项排成 3 列：单列 12 行会从状态条一路顶到画面中央，
+ * 压住太多游戏内容。列优先（grid-auto-flow: column）而不是行优先，是为了让
+ * 同类的指标待在同一列里——帧率相关（FPS/Draw/Disp/Frame）、几何与逻辑
+ * （Inst/Tri/Logic/Phys）、耗时与显存（Render/Present/Tex/Buf）。
+ * 整块贴状态条左下角，向上生长而不挤占状态文字。完整内容放在 title 里。
  */
 .cw-metrics {
   position: absolute;
   left: 0;
   bottom: 100%;
   margin-bottom: 4px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
-  max-width: min(240px, 60vw);
+  display: grid;
+  grid-template-rows: repeat(4, auto);
+  grid-auto-flow: column;
+  justify-items: start;
+  gap: 1px 8px;
+  max-width: min(420px, 80vw);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--cw-label-tertiary);
@@ -582,17 +614,19 @@ body[data-chrome="desktop"] #cw-portrait {
   line-height: 15px;
 }
 /*
- * LAN 面板可见时指标列让位。
+ * LAN 面板可见时指标让位。
  *
- * 二维码是这一刻唯一要给人看的东西，而指标列是绝对定位向上生长的，正好压在它上面。
- * 改成流内元素后它落在状态条里、也就是 LAN 面板下方；同时转成横向换行，
- * 否则十二行竖排会把状态条撑得很高。
+ * 二维码是这一刻唯一要给人看的东西，而指标块是绝对定位向上生长的，正好压在它上面。
+ * 改成流内元素后它落在状态条里、也就是 LAN 面板下方；同时改成横向铺开，
+ * 否则 4 行 × 3 列竖排会把状态条撑得很高。
  */
 .cw-status[data-lan="true"] .cw-metrics {
   position: static;
   margin-bottom: 0;
-  flex-direction: row;
-  flex-wrap: wrap;
+  grid-template-rows: auto;
+  grid-auto-flow: row;
+  grid-template-columns: repeat(auto-fit, minmax(0, auto));
+  justify-content: start;
   gap: 2px 8px;
   max-width: 100%;
 }

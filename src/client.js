@@ -287,22 +287,22 @@ window.__ModuleLoader__.load({
       // 黑色机身 + 一圈渐变描边，与预览页里的手机壳一致（见 src/preview/device.ts 的 .cw-phone）。
       // 描边画在 ::before 上：border 只能一种颜色，画不出渐变。
       '.cw-idle-phone { --cw-idle-ratio: 2.1667; --cw-idle-h: min(calc(560px / var(--cw-idle-ratio)), calc(100cqw / var(--cw-idle-ratio)), 100cqh); --cw-idle-radius: clamp(14px, calc(var(--cw-idle-h) * 0.195), 39px); box-sizing: border-box; width: 100%; width: min(100cqw, calc(100cqh * var(--cw-idle-ratio))); max-width: 560px; aspect-ratio: var(--cw-idle-ratio); border-radius: calc(var(--cw-idle-radius) + 14px); padding: 14px; background: radial-gradient(120% 100% at 18% 0%, #23262d 0%, #14161a 42%, #0a0b0e 100%); box-shadow: 0 18px 48px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,255,255,.05), inset 0 0 3px 1px rgba(0,0,0,.9); position: relative; }',
-      '.cw-idle-phone::before { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 3px; background: linear-gradient(150deg, #7fd4ff 0%, #a78bfa 22%, #f472b6 46%, #fbbf24 68%, #34d399 86%, #7fd4ff 100%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude; pointer-events: none; }',
-      // 会话在跑的时候，机身上再叠一圈跑马灯——和预览页的手机壳同一套做法（见
+      '.cw-idle-phone::before { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 3px; z-index: 2; background: linear-gradient(150deg, #7fd4ff 0%, #a78bfa 22%, #f472b6 46%, #fbbf24 68%, #34d399 86%, #7fd4ff 100%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude; pointer-events: none; }',
+      // 会话在跑的时候，机身上再叠一圈蓝色跑马灯——和预览页的手机壳同一套做法（见
       // src/preview/device.ts 的 .cw-phone::after）。转的是 conic-gradient 的角度，
       // 不是伪元素本身：机身是圆角矩形，整体旋转四个角会扫到框外。
       // 这里**不按平台关掉**：桌面待机屏同样要转，判据是会话而不是游戏。
       '@property --cw-idle-ring-angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }',
-      '.cw-idle-phone::after { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 3px; background: conic-gradient(from var(--cw-idle-ring-angle, 0deg), rgba(255,255,255,0) 0deg, rgba(255,255,255,0) 300deg, rgba(255,255,255,.9) 340deg, #ffffff 355deg, rgba(255,255,255,0) 360deg); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude; pointer-events: none; opacity: 0; transition: opacity 240ms ease; }',
+      '.cw-idle-phone::after { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 3px; z-index: 3; background: conic-gradient(from var(--cw-idle-ring-angle, 0deg), rgba(0,90,255,0) 0deg, rgba(0,90,255,0) 270deg, rgba(0,90,255,.85) 320deg, #005aff 342deg, #7ac8ff 354deg, rgba(122,200,255,0) 360deg); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude; pointer-events: none; opacity: 0; transition: opacity 240ms ease; }',
       '.cw-idle[data-running="true"] .cw-idle-phone::after { opacity: 1; animation: cw-idle-ring-run 2.4s linear infinite; }',
       '@keyframes cw-idle-ring-run { from { --cw-idle-ring-angle: 0deg; } to { --cw-idle-ring-angle: 360deg; } }',
-      // 桌面待机屏本身没有机身（`background: none`），跑马灯画在它自己的边框上：
-      // 3px 太粗，1px 正好压在 `box-shadow` 那圈线上。
-      '.cw-idle-desktop::after { padding: 1px; }',
       '@media (prefers-reduced-motion: reduce) { .cw-idle[data-running="true"] .cw-idle-phone::after { animation: none; opacity: 0; } }',
       '.cw-idle-phone[data-orientation="portrait"] { --cw-idle-ratio: 0.4615; max-width: 100%; }',
-      // 桌面待机屏：16:9、直角、没有刘海和镜头。它代表的是浏览器窗口，不是设备。
-      '.cw-idle-desktop { --cw-idle-ratio: 1.7778; --cw-idle-radius: 8px; max-width: 640px; padding: 0; background: none; box-shadow: 0 0 0 1px var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }',
+      // 桌面待机屏：16:9、小圆角、没有刘海和镜头。它代表的是浏览器窗口，不是设备。
+      // 与预览页的桌面壳一致：留着 3px 机身内边距让渐变描边露在外面，`background: none`
+      // 则去掉手机那种厚机身——桌面壳的「机身」就是那圈描边本身。
+      '.cw-idle-desktop { --cw-idle-ratio: 1.7778; --cw-idle-radius: 8px; max-width: 640px; padding: 3px; background: none; box-shadow: 0 18px 48px rgba(0,0,0,.35); }',
+      '.cw-idle-desktop::before { background: linear-gradient(120deg, #7fd4ff 0%, #a78bfa 22%, #f472b6 46%, #fbbf24 68%, #34d399 86%, #7fd4ff 100%); }',
       '.cw-idle-screen { position: relative; box-sizing: border-box; width: 100%; height: 100%; border-radius: var(--cw-idle-radius); background: #000; color: #e8eef7; overflow: hidden; display: flex; align-items: center; justify-content: center; }',
       '.cw-idle-camera { position: absolute; z-index: 4; pointer-events: none; background: #050608; border: 1px solid rgba(255,255,255,.10); box-shadow: 0 1px 3px rgba(0,0,0,.65), inset 0 0 0 1px rgba(0,0,0,.8); }',
       '.cw-idle-phone[data-orientation="landscape"] .cw-idle-camera { left: 8px; top: 50%; transform: translateY(-50%); width: clamp(12px, 10%, 22px); height: clamp(24px, 34%, 132px); border-radius: 999px; }',
