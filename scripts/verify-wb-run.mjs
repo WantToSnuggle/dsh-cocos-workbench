@@ -387,6 +387,9 @@ try {
     // again the next time a module is added.
     `${ROUTE_PREFIX}/projects`,
     `${ROUTE_PREFIX}/project`,
+    // 文档页新增的目录自建端点。它只建空目录、不写文件，但「老项目打开文档页」
+    // 完全靠它，漏注册的话前端会一直停在「正在创建 game-design/ 目录…」。
+    `${ROUTE_PREFIX}/docs/ensure`,
   ]
   for (const path of expected) {
     check(`the exact route ${path} is registered`, paths.includes(path), path)
@@ -395,10 +398,12 @@ try {
   // their disposers to `ctx.effect`. If any module throws midway the routes it
   // already added stay registered forever, so the count is asserted as well: a
   // short table means the workbench half-installed and disposal cannot clean up.
-  // 16 = state 1 + project 2 + tools 2 (/tools, /engine/stop) + run 8
+  // 23 = state 1 + project 2 + tools 2 (/tools, /engine/stop) + run 8
   // (/run, /build, /build/status, /build/log, /build/cancel, /preview,
-  // /preview/stop, /playtest/stop) + settings 1 + assets 2.
-  check('the whole workbench route table is installed', paths.length === 16, `${paths.length} routes`)
+  // /preview/stop, /playtest/stop) + settings 1 + assets 2 + docs 7
+  // (/docs, /docs/file, /docs/create, /docs/ensure, /docs/delete,
+  // /docs/rename, /docs/copy — 前两条按方法分派，各算一个路径).
+  check('the whole workbench route table is installed', paths.length === 23, `${paths.length} routes`)
   check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)),
     paths.join(', '))
 

@@ -39,8 +39,23 @@ import { isAbsolute, resolve } from 'node:path'
 
 import { resolveLaunchFromEnvironment } from '../env/resolver.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
-import { getPreviewManager } from '../preview/manager.js'
-import { assetSkeletonDirs, ensureAssetSkeleton, isCocosProject, packageJsonOf, runScaffold } from './scaffold.js'
+import { rememberSelection } from '../workbench/project-selection.js'
+import { stopUnusedPreviews } from '../workbench/preview-lifecycle.js'
+import {
+  AGENTS_DOC_NAME,
+  DESIGN_DIR,
+  DESIGN_TEMPLATE_NAME,
+  GITIGNORE_NAME,
+  assetSkeletonDirs,
+  ensureAgentsDoc,
+  ensureAssetSkeleton,
+  ensureDesignDocs,
+  ensureGitRepo,
+  ensureGitignore,
+  isCocosProject,
+  packageJsonOf,
+  runScaffold,
+} from './scaffold.js'
 import { openScene, runScene, sceneFileOf } from './scene.js'
 import type { CreateOutcome, CreateRequest, ProjectType, SceneTemplate } from './types.js'
 
@@ -215,9 +230,24 @@ export async function createProject(request: CreateRequest): Promise<CreateOutco
 
   // The project exists from here on, so it becomes the session default even if
   // the scene step fails: the model can then fix the scene and keep going.
-  if (hasMcpService()) getMcpService().setDefaultProjectPath(projectPath)
-  // 会话默认项目换了，工作台跟着换：上一个项目的预览收掉，和在工作台里切项目同一规则。
-  await getPreviewManager()?.stopExcept(projectPath)
+  //
+  // 记到**发起它的那个工作区**名下。有工作区上下文时绝不写进程级默认值：那是全进程
+  // 一份的，写进去别的会话的工作台就会显示这个刚建的项目，而用户要的恰恰是
+  // 「B 工作区打开时看到新建项目页」。
+  //
+  // 拿不到工作区（直接调用 `createProject` 的脚本、旧壳）时退回旧语义，否则那些
+  // 调用方建完项目还得再传一次路径。
+  if (request.workspace !== undefined) {
+    rememberSelection(request.workspace, projectPath)
+  } else if (hasMcpService()) {
+    getMcpService().setDefaultProjectPath(projectPath)
+  }
+  // 会话默认项目换了，工作台跟着换：上一个项目的预览收掉。
+  //
+  // 但**只**收掉「没有任何工作区记着」的那些，与 `routes-project.ts` 的切项目规则一致。
+  // 早先这里调的是 `stopExcept(projectPath)`，那是进程级的「除它以外全关」：A 工作区
+  // 建一个项目，就把 B 工作区正在看的预览一起关了——正是这次改造要消灭的串扰。
+  await stopUnusedPreviews()
 
   const scaffolded: CreateOutcome = { ...base, created: !existedBefore }
 
@@ -232,6 +262,31 @@ export async function createProject(request: CreateRequest): Promise<CreateOutco
         + 'create them when you add assets.',
       )
     }
+    // 设计文档目录与 assets/ 平级，同样只给新项目建：已有项目里那是用户的目录，
+    // 缺了就由文档页给一个按钮，不在这里替他决定。
+    const missingDesign = ensureDesignDocs(projectPath)
+    if (missingDesign.length > 0) {
+      warnings.push(
+        `Could not create these design files: ${missingDesign.join(', ')}. The document tab can create them later.`,
+      )
+    }
+    // 项目约定文档：给没有本插件的助手（Cursor、Copilot 之类）读的编码约束，
+    // 也是 DSH 自己每轮注入的项目规则来源。同样只写一次，已有内容不覆盖。
+    const missingAgents = ensureAgentsDoc(projectPath)
+    if (missingAgents.length > 0) {
+      warnings.push(
+        `Could not create ${missingAgents.join(', ')}. It holds the project conventions other coding `
+        + 'assistants need; the project is unaffected but they will not see the rules.',
+      )
+    }
+    // .gitignore 要在 git init 之前落盘，否则第一次 add 会把 library/ 之类的
+    // 生成目录一起收进去，之后再 ignore 也只是「已跟踪但被忽略」，白占仓库体积。
+    const missingIgnore = ensureGitignore(projectPath)
+    if (missingIgnore.length > 0) {
+      warnings.push(`Could not create ${missingIgnore.join(', ')}. Generated folders are not ignored yet.`)
+    }
+    const gitError = await ensureGitRepo(projectPath)
+    if (gitError !== undefined) warnings.push(`${gitError}. Run git init yourself to version the project.`)
   }
 
   // ── Step 2: the initial scene ────────────────────────────────────────────
@@ -337,6 +392,23 @@ function renderMessage(outcome: CreateOutcome): string {
     + 'folder for its kind (scripts = code, textures = images, resources = assets code loads by path at '
     + 'runtime) and create the folder if it is missing.',
   )
+  // 设计文档是给「文档」标签页读的，和 assets/ 分开写一行：两者的读者不同，
+  // 混在 assets layout 里会让人以为 .md 也该放进资源库。
+  lines.push(
+    `design docs: ${DESIGN_DIR}/${DESIGN_TEMPLATE_NAME} in the project root (next to assets/, not inside it). `
+    + 'Write the game design there; the panel\'s document tab lists every .md in that folder.',
+  )
+  // 这三行只在新建项目时出现（已有项目的这些文件是用户自己的，不碰）。
+  if (outcome.created) {
+    lines.push(
+      `conventions: ${AGENTS_DOC_NAME} in the project root. It is read by DSH every turn and by other coding `
+      + 'assistants that follow the AGENTS.md convention. Keep it current when the project\'s rules change.',
+    )
+    lines.push(
+      `${GITIGNORE_NAME} excludes library/, temp/, local/, build/ and profiles/ — all regenerated from assets/. `
+      + 'assets/ and settings/ stay tracked; a project without them is empty on another machine.',
+    )
+  }
   lines.push(`buildable: ${outcome.buildable ? 'yes' : 'no'}`)
   lines.push(
     outcome.sceneOpened

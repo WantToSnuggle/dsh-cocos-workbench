@@ -15,7 +15,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 
 import { formatBytes } from '../build/fs.js'
-import { NO_PROJECT_REASON, resolveProjectPath } from './project.js'
+import { NO_PROJECT_REASON, normalizeWorkspaceKey, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
+import { selectionOf } from '../workbench/project-selection.js'
 import {
   PreviewRejectedError,
   previewRootOf,
@@ -188,8 +189,10 @@ const previewTool = defineTool({
     // beyond a socket bind, so parallel calls are safe.
     return true
   },
-  async execute(args): Promise<PreviewView> {
+  async execute(args, exec): Promise<PreviewView> {
     const action = args.action ?? 'start'
+    // 预览按工作区隔离：A 工作区开着 game 项目的预览，B 工作区的 status 不该看见它。
+    const workspace = workspaceKeyOfAgent(exec.agent)
 
     let manager
     try {
@@ -199,7 +202,19 @@ const previewTool = defineTool({
     }
 
     if (action === 'status') {
-      const running = manager.list()
+      // 只看本工作区记着的那些项目：预览服务器是进程级的，但「哪些是我的」按工作区算。
+      //
+      // 三种情况必须分开：
+      // - 拿不到工作区（旧壳、脚本）：退回全进程可见，与改造前一致；
+      // - 有工作区且记着项目：只看那个项目；
+      // - 有工作区但没记着项目（`undefined` / `null`）：**什么都看不见**。早先这里
+      //   把后两种并成一种，于是「B 工作区还没打开项目」会列出 A 工作区的预览。
+      const own = workspace === undefined ? undefined : selectionOf(workspace)
+      const running = workspace === undefined
+        ? manager.list()
+        : (own === undefined || own === null
+          ? []
+          : manager.list().filter(status => normalizeWorkspaceKey(status.projectPath) === normalizeWorkspaceKey(own)))
       if (running.length === 0) {
         return { ok: true, action, status: 'idle', previews: [], text: 'No preview is running.' }
       }
@@ -212,7 +227,7 @@ const previewTool = defineTool({
     }
 
     if (action === 'stop') {
-      const projectPath = resolveProjectPath(args.project)
+      const projectPath = resolveProjectPath(args.project, workspace)
       const platform = (args.platform ?? '').trim()
       if (projectPath === undefined) {
         // 没有任何项目可停时必须拒绝：以前这里调用无参的 stop()，把所有项目的预览一起关掉，
@@ -233,7 +248,7 @@ const previewTool = defineTool({
     }
 
     // action === 'start'
-    const projectPath = resolveProjectPath(args.project)
+    const projectPath = resolveProjectPath(args.project, workspace)
     if (projectPath === undefined) {
       return rejected(action, NO_PROJECT_REASON)
     }

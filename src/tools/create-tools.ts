@@ -27,6 +27,7 @@ import {
 } from '../create/creator.js'
 import type { CreateOutcome } from '../create/types.js'
 import { COCOS_CREATE } from '../gating/names.js'
+import { workspaceKeyOfAgent } from './project.js'
 
 /**
  * Output schema.
@@ -180,6 +181,7 @@ const createTool = defineTool({
       return { ...rejected, message: nameProblem }
     }
 
+    const workspace = workspaceKeyOfAgent(exec.agent)
     return createProject({
       projectPath: args.project,
       type,
@@ -189,6 +191,7 @@ const createTool = defineTool({
       timeoutMs: args.timeoutMs ?? DEFAULT_CREATE_TIMEOUT_MS,
       sceneTimeoutMs: args.sceneTimeoutMs ?? DEFAULT_SCENE_TIMEOUT_MS,
       signal: exec.signal,
+      ...(workspace === undefined ? {} : { workspace }),
     })
   },
   presentCall(args) {

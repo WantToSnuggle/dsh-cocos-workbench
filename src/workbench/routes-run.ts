@@ -26,6 +26,7 @@ import type { BuildTask } from '../build/types.js'
 import { getPreviewManager, PreviewRejectedError, requirePreviewManager } from '../preview/manager.js'
 import { resolveProjectPath } from '../tools/project.js'
 import { sidFromQuery } from './routes-project.js'
+import { selectionOf, workspaceKeyOfSession } from './project-selection.js'
 import {
   defineRoute,
   err,
@@ -128,10 +129,13 @@ function registerRun(ctx: WebServerContext): () => void {
       const project = stringField(body, 'project')
       const platform = stringField(body, 'platform')
 
+      const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+
       try {
         const view = await runProject({
           ...(project === undefined ? {} : { project }),
           ...(platform === undefined ? {} : { platform }),
+          ...(workspace === undefined ? {} : { workspace }),
           force: trueField(body, 'force'),
         })
         return { ok: true as const, data: view }
@@ -161,7 +165,8 @@ function registerBuildStart(ctx: WebServerContext): () => void {
     run: async (req) => {
       const body = await bodyObject(req)
       const requested = stringField(body, 'project')
-      const projectPath = resolveProjectPath(requested)
+      const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+      const projectPath = resolveProjectPath(requested, workspace)
       if (projectPath === undefined) {
         return err(
           RUN_NO_PROJECT,
@@ -172,7 +177,7 @@ function registerBuildStart(ctx: WebServerContext): () => void {
 
       try {
         // 平台解析放在 try 里：它拒绝的值是请求错误（settings.invalid → 400），落到外面会被当成 500。
-        const platform = resolveRunPlatform(stringField(body, 'platform'))
+        const platform = resolveRunPlatform(stringField(body, 'platform'), workspace)
         const options = objectField(body, 'options') ?? {}
 
         // The session's debug switch is merged under the caller's options so an
@@ -180,7 +185,7 @@ function registerBuildStart(ctx: WebServerContext): () => void {
         const task = requireBuildManager().start({
           projectPath,
           platform,
-          options: { debug: getSessionState().debug, ...options },
+          options: { debug: getSessionState(workspace).debug, ...options },
         })
         return { ok: true as const, data: { taskId: task.taskId, phase: task.phase, platform: task.platform } }
       } catch (error) {
@@ -252,9 +257,10 @@ function registerBuildStatus(ctx: WebServerContext): () => void {
       }
 
       const projectParam = url.searchParams.get('project')?.trim() ?? ''
+      const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
       const projectPath = projectParam === ''
-        ? resolveProjectPath(undefined)
-        : resolveProjectPath(projectParam)
+        ? resolveProjectPath(undefined, workspace)
+        : resolveProjectPath(projectParam, workspace)
       const tasks = recentTasks(projectPath)
       const active = tasks.filter(task => task.phase === 'running')
 
@@ -329,7 +335,8 @@ function registerPreviewStart(ctx: WebServerContext): () => void {
     path: '/preview',
     run: async (req) => {
       const body = await bodyObject(req)
-      const projectPath = resolveProjectPath(stringField(body, 'project'))
+      const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+      const projectPath = resolveProjectPath(stringField(body, 'project'), workspace)
       if (projectPath === undefined) {
         return err(
           RUN_NO_PROJECT,
@@ -340,7 +347,7 @@ function registerPreviewStart(ctx: WebServerContext): () => void {
 
       // 平台解析放在 try 里：它拒绝的值是请求错误（settings.invalid → 400），落到外面会被当成 500。
       try {
-        const platform = resolveRunPlatform(stringField(body, 'platform'))
+        const platform = resolveRunPlatform(stringField(body, 'platform'), workspace)
         const status = await requirePreviewManager().start({ projectPath, platform })
         return { ok: true as const, data: toPreviewView(status) }
       } catch (error) {
@@ -362,12 +369,26 @@ function registerPreviewStop(ctx: WebServerContext): () => void {
 
       try {
         const manager = requirePreviewManager()
-        // No project means "stop everything": the panel's Stop button has no
-        // project of its own, and leaving a server on a stale port is worse
-        // than closing one the user did not name.
-        const stopped = requested === undefined
-          ? await manager.stop()
-          : await manager.stop(resolveProjectPath(requested), platform)
+        const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+        // 没写项目时只停**本工作区**记得的那个项目：Stop 按钮没有自己的项目，
+        // 但把别的工作区的预览一起关掉，就是 B 工作区点了按钮、A 工作区的页面白了。
+        let target = requested
+        if (target === undefined && workspace !== undefined) {
+          const own = selectionOf(workspace)
+          if (own !== undefined && own !== null) target = own
+        }
+        // 三种情况必须分开，否则会误伤或误空：
+        // - 拿不到工作区（旧壳、`curl`、无 `sessions` 服务）：退回旧的「全都停」，
+        //   否则不带 sid 的调用方点了 Stop 什么都不会发生；
+        // - 有工作区且有记录：只停那一个；
+        // - 有工作区但没记录：停 0 个。这时「不知道停哪个」和「全都停」是两件事。
+        if (target === undefined) {
+          if (workspace !== undefined) return { ok: true as const, data: { stopped: 0 } }
+          return { ok: true as const, data: { stopped: await manager.stop() } }
+        }
+        const projectPath = resolveProjectPath(target, workspace)
+        if (projectPath === undefined) return { ok: true as const, data: { stopped: 0 } }
+        const stopped = await manager.stop(projectPath, platform)
         return { ok: true as const, data: { stopped } }
       } catch (error) {
         return toFailure(error)
@@ -443,11 +464,12 @@ function registerPlaytestStop(ctx: WebServerContext): () => void {
     path: '/playtest/stop',
     run: async (req) => {
       const body = await bodyObject(req)
-      const projectPath = resolveProjectPath(stringField(body, 'project'))
       // 会话 id 走查询参数，与 `/state` 同一套解析：面板本来就在用它。
       const sid = sidFromQuery(req)
+      const workspace = workspaceKeyOfSession(ctx, sid)
+      const projectPath = resolveProjectPath(stringField(body, 'project'), workspace)
       try {
-        const platform = resolveRunPlatform(stringField(body, 'platform'))
+        const platform = resolveRunPlatform(stringField(body, 'platform'), workspace)
         const server = projectPath === undefined ? undefined : getPreviewManager()?.serverFor(projectPath, platform)
         // 没有会话时也照实回答：按钮点早了不算错。
         return { ok: true as const, data: { stopped: server?.endAgentSession('user', sid) ?? false } }

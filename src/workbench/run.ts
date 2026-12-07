@@ -50,6 +50,12 @@ export interface RunRequest {
   platform?: string
   /** Rebuild even when the output looks fresh. */
   force?: boolean
+  /**
+   * 工作区键（`workspaceKey`）。决定「会话默认」落在谁身上：平台、调试开关、选中的
+   * 项目都按它分开，A 工作区切到 android 不该让 B 工作区的面板也变成 android。
+   * 缺省时退回进程级的那一份，行为与旧版一致。
+   */
+  workspace?: string
 }
 
 /**
@@ -192,8 +198,8 @@ export async function checkFreshness(projectPath: string, platform: string): Pro
 }
 
 /** Resolve the project for a workbench request, or reject with `run.no-project`. */
-export function resolveRunProject(requested: string | undefined): string {
-  const projectPath = resolveProjectPath(requested)
+export function resolveRunProject(requested: string | undefined, workspace?: string): string {
+  const projectPath = resolveProjectPath(requested, workspace)
   if (projectPath === undefined) {
     throw new RunRejectedError(
       RUN_NO_PROJECT,
@@ -205,8 +211,8 @@ export function resolveRunProject(requested: string | undefined): string {
 }
 
 /** Platform for a workbench request: argument, then the panel, then the default. */
-export function resolveRunPlatform(requested: string | undefined): string {
-  const candidate = requested ?? getSessionState().platform
+export function resolveRunPlatform(requested: string | undefined, workspace?: string): string {
+  const candidate = requested ?? getSessionState(workspace).platform
   const trimmed = candidate.trim()
   const platform = trimmed === '' ? DEFAULT_RUN_PLATFORM : trimmed
   // 平台会被直接拼成 build/<platform>（产物目录、构建日志名都用它）：带分隔符或以点
@@ -268,8 +274,8 @@ function latestBlockingFailure(projectPath: string, platform: string): BuildTask
  *   fresh build exists but is not servable.
  */
 export async function runProject(request: RunRequest = {}): Promise<RunView> {
-  const projectPath = resolveRunProject(request.project)
-  const platform = resolveRunPlatform(request.platform)
+  const projectPath = resolveRunProject(request.project, request.workspace)
+  const platform = resolveRunPlatform(request.platform, request.workspace)
   const force = request.force === true
 
   const freshness = await checkFreshness(projectPath, platform)
@@ -313,7 +319,7 @@ export async function runProject(request: RunRequest = {}): Promise<RunView> {
     }
   }
 
-  const session = getSessionState()
+  const session = getSessionState(request.workspace)
   const task = manager.start({
     projectPath,
     platform,

@@ -22,7 +22,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { formatBytes, formatDuration } from '../build/fs.js'
 import { COCOS_BUILD } from '../gating/names.js'
 import { failureHint } from '../prompt.js'
-import { NO_PROJECT_REASON, resolveProjectPath } from './project.js'
+import { selectionOf } from '../workbench/project-selection.js'
+import { NO_PROJECT_REASON, normalizeWorkspaceKey, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
 import {
   BuildRejectedError,
   DEFAULT_BUILD_TIMEOUT_MS,
@@ -158,6 +159,24 @@ function projectProblem(projectPath: string): string | undefined {
     return `Cannot inspect project directory ${projectPath}: ${error instanceof Error ? error.message : String(error)}`
   }
   return undefined
+}
+
+/**
+ * 这个构建任务在这个工作区可见吗？
+ *
+ * 构建管理器是进程级的：`running()` / `settled()` 返回全进程的任务。以前 `status`
+ * 会把它们全部列出来、`cancel` 能取消任何一个，于是 A 工作区的构建出现在 B 工作区
+ * 的任务列表里，B 还能把它掐掉。
+ *
+ * 判据是任务的 `projectPath` 与本工作区记着的项目相同（大小写/分隔符归一后比较）。
+ * 拿不到工作区（旧壳、脚本）时全部可见，与改造前一致；有工作区但没记着项目时**什么都
+ * 看不见**——那时没有任何项目属于这个工作区。
+ */
+export function visibleTo(task: BuildTask, workspace: string | undefined): boolean {
+  if (workspace === undefined) return true
+  const own = selectionOf(workspace)
+  if (own === undefined || own === null) return false
+  return normalizeWorkspaceKey(task.projectPath) === normalizeWorkspaceKey(own)
 }
 
 /** Summarise one task for the model. */
@@ -338,6 +357,9 @@ const buildTool = defineTool({
   },
   async execute(args, exec): Promise<BuildView> {
     const action = args.action ?? 'start'
+    // 构建任务是进程级的（`manager.running()` / `settled()` 返回全进程），
+    // 但「哪些是我的」按工作区算：判据是任务的 `projectPath` 与本工作区记着的项目相同。
+    const workspace = workspaceKeyOfAgent(exec.agent)
     let manager
     try {
       manager = requireBuildManager()
@@ -353,16 +375,21 @@ const buildTool = defineTool({
         if (!task) {
           return rejected(action, `No build task with id "${requested}". Use action "status" without a taskId to list recent tasks.`)
         }
+        if (!visibleTo(task, workspace)) {
+          return rejected(action, `Build task "${task.taskId}" belongs to another workspace; it is not visible here.`)
+        }
         return viewOf(task, action)
       }
-      const running = manager.running().map(taskView)
-      const settled = manager.settled().map(taskView)
+      const runningTasks = manager.running().filter(task => visibleTo(task, workspace))
+      const settledTasks = manager.settled().filter(task => visibleTo(task, workspace))
+      const running = runningTasks.map(taskView)
+      const settled = settledTasks.map(taskView)
       const lines: string[] = []
       if (running.length === 0) {
         lines.push('No build is running.')
       } else {
         lines.push(`${running.length} build(s) running:`)
-        for (const task of manager.running()) {
+        for (const task of runningTasks) {
           lines.push(`- ${task.taskId} ${task.platform} via ${task.transport} since ${formatDuration(Date.now() - task.startedAt)} ago`)
         }
       }
@@ -390,6 +417,9 @@ const buildTool = defineTool({
       }
       const task = manager.get(requested.trim())
       if (!task) return rejected(action, `No build task with id "${requested}".`)
+      if (!visibleTo(task, workspace)) {
+        return rejected(action, `Build task "${task.taskId}" belongs to another workspace; it cannot be cancelled here.`)
+      }
       if (task.phase !== 'running') {
         return rejected(action, `Task ${task.taskId} already finished (${task.phase}); nothing to cancel.`, {
           taskId: task.taskId,
@@ -404,7 +434,8 @@ const buildTool = defineTool({
     }
 
     // action === 'start'
-    const projectPath = resolveProjectPath(args.project)
+    // 按工作区解析：A 工作区选中的项目不能被 B 工作区的 build 工具读到。
+    const projectPath = resolveProjectPath(args.project, workspaceKeyOfAgent(exec.agent))
     if (projectPath === undefined) {
       return rejected(action, NO_PROJECT_REASON)
     }

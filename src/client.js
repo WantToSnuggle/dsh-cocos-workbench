@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
     const useState = React.useState
     const useEffect = React.useEffect
     const useCallback = React.useCallback
+    const useMemo = React.useMemo
 
     // -----------------------------------------------------------------------
     // Wire constants. These mirror `src/workbench/routes.ts`; the client never
@@ -215,10 +216,18 @@ window.__ModuleLoader__.load({
       '.cw-btn-run:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 22%, transparent); }',
       '.cw-btn:disabled { opacity: .45; cursor: default; }',
       '.cw-btn-primary { border-color: transparent; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.22)); }',
+      // 次要按钮：同色描边 + 同色文字 + 同色淡底，和主 CTA 并排时明确退一档。
+      // 宿主 primitives 的 Button 只有 primary / ghost / outline 三档，没有 secondary 语义
+      // （outline 的描边是 `--dsw-alias-border-l3`，深色下 rgba(255,255,255,.16)，几乎看不见）。
+      // 这里借 `--dsw-alias-state-idle-primary` 当 secondary 语义色：它表示「非激活状态」，
+      // 语义最接近，且随主题自动切换（深色 neutral-600、浅色 neutral-300），不写死颜色。
+      // 兜底链走 label-secondary → border-l3，token 缺失时仍是一条可见的次要描边。
+      '.cw-btn-secondary { --cw-secondary-color: var(--dsw-alias-state-idle-primary, var(--dsw-alias-label-secondary, var(--dsw-alias-border-l3, #888))); border-color: color-mix(in srgb, var(--cw-secondary-color) 70%, transparent); background: color-mix(in srgb, var(--cw-secondary-color) 18%, transparent); color: var(--cw-secondary-color); }',
+      '.cw-btn-secondary:hover:not(:disabled) { background: color-mix(in srgb, var(--cw-secondary-color) 28%, transparent); border-color: var(--cw-secondary-color); }',
       // 「▶ 运行」的主 CTA：品牌色淡底 + 同色描边 + 同色文字，和标签下划线、开关轨道同源。
       // 只给这一个按钮用，其它 cw-btn-primary（关闭、跳过等）保持中性，免得侧栏里出现一堆彩块。
       // 兜底不用 currentColor：本规则要改 color，在 color-mix 里引用它会取到自己。
-      '.cw-btn-run { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); font-weight: 600; }',
+      '.cw-btn-run { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); font-weight: 500; }',
       '.cw-btn-sm { height: 24px; padding: 0 8px; font-size: 12px; }',
       '.cw-tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; }',
       // 标签的下边框不压容器分界线：两条线上下紧贴但各自独立，激活时是「主题色下划线」
@@ -275,6 +284,125 @@ window.__ModuleLoader__.load({
       '.cw-split { display: flex; min-height: 0; height: 100%; }',
       '.cw-split-tree { flex: 1 1 55%; min-width: 0; overflow: auto; }',
       '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
+      // ── 文档页 ────────────────────────────────────────────────────────────
+      // 左列比资源页窄一些：文档名通常只有几个字，正文才是要看的东西。
+      '.cw-docs { display: flex; min-height: 0; height: 100%; }',
+      '.cw-docs-list { flex: 0 0 28%; min-width: 100px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }',
+      '.cw-docs-list-head { display: flex; align-items: center; gap: 4px; padding: 8px 8px 6px; flex: 0 0 auto; }',
+      '.cw-docs-items { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 4px 8px; }',
+      '.cw-docs-item { display: flex; align-items: center; gap: 4px; width: 100%; padding: 5px 6px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }',
+      // 悬停用 interactive-bg-hover 而不是 bg-layer-2：后者亮色下是纯白，
+      // 压在白侧栏上等于没有悬停反馈。
+      '.cw-docs-item:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12)); }',
+      '.cw-docs-item-on { background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); font-weight: 600; }',
+      '.cw-docs-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      // 新建那一行：外形照抄列表项，只把文件名换成输入框。内边距和圆角沿用
+      // `.cw-docs-item`，所以它看起来就是「列表里多了一行」，不是弹出来的表单。
+      '.cw-docs-item-naming { cursor: text; background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 10%, transparent); }',
+      // 输入框本身要「不像输入框」：无边框、透明底、继承字号和颜色，只留一条
+      // 下划线提示「这里可以打字」。做成标准输入框的话，这一行会明显比别的
+      // 列表项高，看起来像两套东西拼在一起。
+      // 输入框不再 `width: 100%`：右边要给常驻的 `.md` 让出位置，`flex: 1 1 auto`
+      // 加 `min-width: 0` 就够了（`100%` 会把后缀挤出这一行）。
+      '.cw-docs-nameinput { flex: 1 1 auto; width: auto; min-width: 0; padding: 0; border: 0; border-bottom: 1px solid var(--dsw-alias-brand-primary, rgba(128,128,128,.4)); background: transparent; color: inherit; font: inherit; outline: none; }',
+      '.cw-docs-nameinput::placeholder { color: var(--dsw-alias-label-caption, inherit); opacity: .7; }',
+      // 常驻的 `.md`：不占输入框的位置，紧贴在它右边，字号和颜色跟文件名一致但
+      // 稍淡一点，读起来像「这个名字后面固定跟着 .md」而不是一个可编辑的字符。
+      '.cw-docs-suffix { flex: 0 0 auto; color: var(--dsw-alias-label-secondary, inherit); font: inherit; user-select: none; }',
+      // 就地重命名时，输入框那一行要顶替原来的列表项：外层槽位保持原来的
+      // 内边距为零，靠里面的 `.cw-docs-item` 撑开，高度才不会跳。
+      '.cw-docs-item-slot { display: block; }',
+      // 右键菜单：`position: fixed` 用视口坐标（见 openMenu），所以这里不能
+      // 相对任何滚动容器定位。`z-index` 要高过胶囊（6）和工具条。
+      '.cw-menu { position: fixed; z-index: 40; min-width: 132px; padding: 4px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); background: var(--dsw-alias-bg-layer-2, #fff); box-shadow: 0 8px 24px rgba(0,0,0,.18); display: flex; flex-direction: column; gap: 2px; }',
+      '.cw-menu-item { display: block; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap; }',
+      '.cw-menu-item:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12)); }',
+      '.cw-menu-item:disabled { opacity: .45; cursor: default; }',
+      '.cw-menu-item-danger { color: var(--dsw-alias-danger, #d9534f); }',
+      '.cw-menu-item-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-danger, #d9534f) 12%, transparent); }',
+      // 未保存标记：一个点，不占宽度，也不跟文件名抢空间。
+      '.cw-docs-dot { flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: var(--dsw-alias-brand-primary, currentColor); }',
+      // 「自动」角标：索引是派生的，这一行要一眼看出来跟别的不一样，但也不能
+      // 抢走文件的注意力——所以是描边小标签，不是实心色块。
+      '.cw-docs-auto { flex: 0 0 auto; padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.4)); border-radius: 4px; font-size: 10px; line-height: 14px; opacity: .7; }',
+      '.cw-docs-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 0; }',
+      '.cw-docs-toolbar { display: flex; align-items: center; gap: 6px; padding: 8px; flex: 0 0 auto; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }',
+      '.cw-docs-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }',
+      // 编辑区的定位上下文：悬浮胶囊按选区坐标绝对定位在它里面。
+      // 正文区：胶囊的定位容器。坐标相对它左上角，所以它必须是
+      // `position: relative` 且撑满剩余高度。
+      '.cw-docs-body { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }',
+      // 文档流：整篇的滚动容器。块与块之间不给外边距——间距由 `.cw-md` 里
+      // 各自的 margin 决定（h1/h2 上边距更大，p 是 8px），在这里再叠一层会让
+      // 标题的间距被翻倍。`padding` 给胶囊留出横向余量。
+      '.cw-docs-flow { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px 12px; }',
+      // 单个块的包裹层。`position: relative` 让块内的绝对定位元素有参照，
+      // 也让「点这一块进编辑」有一个明确的命中区域（包括块的外边距）。
+      '.cw-docs-slot { position: relative; }',
+      // 块内的编辑框：视觉上要尽量贴近渲染结果，否则一进编辑态整页就跳一下。
+      // 字体用等宽（编辑源码时要看清 `**`、`|` 这些标记），但左右不留 padding——
+      // 外层 `.cw-docs-flow` 已经有 12px，再补一层会让文字横移。
+      '.cw-docs-blockeditor { display: block; width: 100%; box-sizing: border-box; resize: none; border: 0; margin: 0; padding: 0; background: transparent; color: inherit; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.65; tab-size: 2; overflow: hidden; }',
+      '.cw-docs-blockeditor:focus { outline: none; }',
+      // 编辑中的块按它「此刻是什么块」套排版，而不是一律按正文显示。
+      //
+      // 这是「敲 `## 标题` 就提升为标题」在 textarea 架构下的实现方式：块内容
+      // 一变就重新切块，切出来的 kind 决定这个 textarea 用哪套字号/字重/缩进。
+      // 于是用户敲下 `## ` 的那一瞬间，这一块就长得像标题了——不需要退出编辑，
+      // 也不需要额外点「设为标题」。标记 `## ` 仍然留在框里，那是必须的：不显示
+      // 标记，用户就不知道自己改的是哪一级标题。
+      '.cw-docs-blockeditor-h1 { font-family: inherit; font-size: 16px; font-weight: 700; line-height: 1.35; }',
+      '.cw-docs-blockeditor-h2 { font-family: inherit; font-size: 14px; font-weight: 700; line-height: 1.35; }',
+      '.cw-docs-blockeditor-h3 { font-family: inherit; font-size: 13px; font-weight: 600; line-height: 1.35; }',
+      '.cw-docs-blockeditor-h4 { font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.35; }',
+      '.cw-docs-blockeditor-quote { font-family: inherit; padding-left: 10px; border-left: 2px solid var(--dsw-alias-label-caption, currentColor); color: var(--dsw-alias-label-secondary, inherit); }',
+      '.cw-docs-blockeditor-code { font-size: 11px; background: var(--dsw-alias-markdown-code-block, transparent); border-radius: 6px; padding: 6px 8px; }',
+      // 列表块编辑时整体缩进一格，和渲染出来的 `<ul>` 对齐。
+      '.cw-docs-blockeditor-list { padding-left: 20px; }',
+      // 正在编辑的块给一层淡底和左侧竖线：让人一眼看出「现在改的是这一段」，
+      // 而不是以为整篇都能直接打字。
+      '.cw-docs-slot-editing { background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 4%, transparent); border-radius: 4px; box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary, currentColor); padding: 2px 6px; margin: 0 -6px; }',
+      // 空行块：给一个细条当点击目标。不给高度的话它既看不见也点不到，
+      // 用户就没法在段落之间插入新内容。hover 时才显形，不打扰阅读。
+      '.cw-docs-slot-blank { min-height: 8px; cursor: text; border-radius: 2px; }',
+      '.cw-docs-slot-blank:hover { background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 6%, transparent); }',
+      // 空文档的落点：整块可点，给足高度。
+      '.cw-docs-placeholder { min-height: 120px; display: flex; align-items: center; justify-content: center; cursor: text; border-radius: 6px; border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,.25)); color: var(--dsw-alias-label-caption, inherit); font-size: 12px; }',
+      '.cw-docs-placeholder:hover { border-color: var(--dsw-alias-border-l3, rgba(128,128,128,.4)); }',
+      // 选区操作做成悬浮胶囊，挂在选中文字的**下方**，水平方向跟着光标走。
+      // 外观抄宿主 @deepseek-ai/dsh-message-quotes 的 .action（会话区那个「引用文本」）：
+      // 999px 圆角、浮起底、panel 阴影、13px/20px。三项字体分开写而不是套 font 简写——
+      // 简写里嵌 var() 一旦取不到值整条声明失效，连继承来的字族也一起丢掉。
+      // --dsw-elevation-stroke-color 必须跟着设：panel 阴影里引用了它，不设就是空描边。
+      // 亮色下 floating-fill 是纯白，压在白编辑区上只靠这层描边才看得出是个按钮。
+      //
+      // `left` 不写在基础类里——正常情况由 JS 按光标位置算出内联值，
+      // 基础类再写一个 `left: 50%` 只会被内联盖掉，白白让人以为它有用。
+      // `translateX(-50%)` 保留：内联给的是胶囊组的中心点，得往回退半个宽度。
+      '.cw-quote-anchor { position: absolute; z-index: 6; display: flex; align-items: center; gap: 6px; transform: translateX(-50%); }',
+      // 量不出坐标时（无真实 DOM、或选择发生在键盘上而镜像失败）退到编辑区底部居中：
+      // 位置不准远好过按钮不见。这里才需要 `left: 50%`。
+      '.cw-quote-anchor-fallback { top: auto; bottom: 10px; left: 50%; }',
+      '.cw-quote-pill { --dsw-elevation-stroke-color: var(--dsw-alias-border-l3, rgba(128,128,128,.35)); background: var(--dsw-alias-button-floating-fill, var(--dsw-alias-bg-layer-3, #2c2c2e)); color: var(--dsw-alias-label-primary, inherit); font-size: 13px; line-height: 20px; font-family: inherit; cursor: pointer; border: none; border-radius: 999px; padding: 5px 10px; box-shadow: var(--dsw-elevation-panel, 0 0 0 1px rgba(128,128,128,.35), 0 3px 8px rgba(0,0,0,.16)); white-space: nowrap; }',
+      '@media (hover: hover) { .cw-quote-pill:hover { background: var(--dsw-alias-button-floating-hover, var(--dsw-alias-bg-layer-3, #3a3a3c)); } }',
+      '.cw-quote-pill:focus-visible { background: var(--dsw-alias-button-floating-hover, var(--dsw-alias-bg-layer-3, #3a3a3c)); outline: 2px solid var(--dsw-alias-border-l3, rgba(128,128,128,.4)); outline-offset: 1px; }',
+      '.cw-docs-empty { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; }',
+      // 空状态里的主 CTA（「让 agent 帮我写设计文档」）：这块区域只有它一个能点的东西，
+      // 所以给足份量——居中、加粗、字号放大到 14px、撑高到 32px、圆角 8px，
+      // 文字和边框都切到主题的强调色（brand-primary），和标签激活态、开态开关轨道同源。
+      // 基规则 .cw-btn-primary 的 border-color 是 transparent，这里必须显式覆盖，
+      // 否则只剩文字变色、看不到框。全部走 var()，换主题自动跟着变。
+      // 目录创建失败那个「重试」是 cw-btn-sm、不是 primary，不受这几条影响。
+      '.cw-docs-empty .cw-row { justify-content: center; }',
+      // 外观走「▶ 运行」那套淡底描边，不用宿主 primary 的实心反色块。
+      // 这个按钮不执行任何东西，只是把提示词填进输入框，实心块会给「按下去就发生」
+      // 的错误暗示；同一个面板里只有 ▶ 运行 是真正会执行的，两者的视觉重量要分清。
+      // 尺寸用宿主 md 档（36px / 14px / 500），空状态里没有别的按钮跟它争，给足体量。
+      // 三项字体分开写而不是套 font 简写：简写里嵌 var() 一旦取不到值整条声明失效，
+      // 连 .cw-btn 的 font: inherit 也一起丢掉，字体族会退回浏览器默认。
+      '.cw-docs-empty .cw-btn-primary { font-size: 14px; font-weight: 500; line-height: 22px; height: 36px; padding: 0 16px; border-radius: var(--dsw-radius-md, 12px); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); }',
+      // 悬停加深到 22%，和 .cw-btn-run:hover 同一档，避免两条 CTA 悬停反馈不一致。
+      '.cw-docs-empty .cw-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 22%, transparent); }',
       '.cw-thumb { max-width: 100%; max-height: 260px; object-fit: contain; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.3)); border-radius: 6px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); }',
       // 壳还没画出第一帧时的底色跟宿主正文底一致；壳自己的页面背景由它收到主题消息后决定。
       '.cw-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: var(--dsw-alias-bg-base, #fff); }',
@@ -380,31 +508,51 @@ window.__ModuleLoader__.load({
       '.cw-tools-note { flex: 1 1 100%; }',
       // markdown 渲染区（`.cw-md`）：面板里唯一「有层次」的文本块。六类元素各自落到
       // 不同语义层级而不是靠 opacity 压暗——标题与 strong 用 label-primary，em 与引用
-      // 用 label-secondary，引用左边框用 label-caption，行内代码用 markdown-inline-code
-      // 底色，链接用 link。全部带 inherit / transparent 兜底，宿主换主题时同一段文字直接变。
+      // 标题、强调、斜体、引用这四类文字**不写 color**，交给主题插件上色。
+      // 主题插件（dsh-opencode-palette）用裸选择器 `h1,h2,…`、`strong`、`em`、
+      // `blockquote`、`code:not(pre code)`、`.markdown a` 给 markdown 元素刷色，
+      // 特异性是 0,0,1；我们只要写 `.cw-md strong`（0,1,1）就会把它盖掉，
+      // 于是面板里的 markdown 永远是 label-primary 单色，而宿主聊天区是彩色的。
+      // 这里只保留字号与字重，颜色继承父级 → 主题插件写在 body 上的裸规则能命中。
       '.cw-md { font-size: 12px; line-height: 1.65; color: var(--dsw-alias-label-primary, inherit); overflow-wrap: anywhere; }',
-      '.cw-md > :first-child { margin-top: 0; }',
-      '.cw-md > :last-child { margin-bottom: 0; }',
+      '.cw-md > :first-child, .cw-md > .cw-docs-slot:first-child > :first-child { margin-top: 0; }',
+      '.cw-md > :last-child, .cw-md > .cw-docs-slot:last-child > :last-child { margin-bottom: 0; }',
       '.cw-md p { margin: 0 0 8px; }',
       // 标题保留字号阶梯：h1 最大且最粗，往后递减，四级的字重仍高于正文。
-      '.cw-md h1, .cw-md h2, .cw-md h3, .cw-md h4 { margin: 12px 0 6px; line-height: 1.35; font-weight: 600; color: var(--dsw-alias-label-primary, inherit); }',
+      '.cw-md h1, .cw-md h2, .cw-md h3, .cw-md h4 { margin: 12px 0 6px; line-height: 1.35; font-weight: 600; }',
       '.cw-md h1 { font-size: 16px; font-weight: 700; }',
       '.cw-md h2 { font-size: 14px; font-weight: 700; }',
       '.cw-md h3 { font-size: 13px; }',
       '.cw-md h4 { font-size: 12px; }',
-      '.cw-md strong { font-weight: 600; color: var(--dsw-alias-label-primary, inherit); }',
-      '.cw-md em { font-style: italic; color: var(--dsw-alias-label-secondary, inherit); }',
-      '.cw-md blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 2px solid var(--dsw-alias-label-caption, currentColor); color: var(--dsw-alias-label-secondary, inherit); }',
-      // 行内代码用宿主专门给 markdown 代码的字体 token（asar 里 defs=3 真实存在）；
-      // 它没定义时退到面板一贯的等宽 token，再退到系统等宽字体，三级别都不会掉成衬线。
-      '.cw-md code { font-family: var(--dsw-font-markdown-code-font-family, var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)); font-size: 11px; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1, transparent); background: var(--dsw-alias-markdown-inline-code, transparent); }',
-      // 代码块与构建日志同一个底色来源，但它自己是一条 markdown 元素，不跟 .cw-mono 抢样式。
-      '.cw-md pre { margin: 8px 0; padding: 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1, transparent); background: var(--dsw-alias-markdown-code-block, transparent); overflow: auto; max-height: 220px; }',
+      '.cw-md strong { font-weight: 600; }',
+      '.cw-md em { font-style: italic; }',
+      // 引用块除了左边框还给一层极淡底：深色主题下引用与正文同为浅色字，
+      // 只靠左边框分不开，加了底才看得出「这一段是引来的」。
+      '.cw-md blockquote { margin: 8px 0; padding: 4px 10px; border-left: 2px solid var(--dsw-alias-label-caption, currentColor); border-radius: 0 4px 4px 0; background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 4%, transparent); }',
+      // 行内代码同理不写 color：主题插件的 `code:not(pre code)` 会刷成它自己的
+      // 行内代码色。底色仍由我们叠——主题插件只上色，不管底。
+      '.cw-md code { font-family: var(--dsw-font-markdown-code-font-family, var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)); font-size: 11px; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 8%, transparent); }',
+      // 代码块用宿主给的 markdown-code-block：这个 token 亮暗两套差异够大
+      // （rgb(249,250,251) / rgb(27,27,28)），本身就跟着主题走。
+      '.cw-md pre { margin: 8px 0; padding: 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); background: var(--dsw-alias-markdown-code-block, transparent); overflow: auto; max-height: 220px; }',
       '.cw-md pre code { padding: 0; border: 0; background: transparent; white-space: pre-wrap; word-break: break-all; }',
-      '.cw-md a { color: var(--dsw-alias-link, currentColor); text-decoration: underline; text-underline-offset: 2px; }',
+      // 链接不写 color：主题插件用 `.markdown a`（0,1,1）刷色，我们的 `.cw-md a`
+      // 也是 0,1,1，靠注入顺序决胜——写在插件样式表之后才赢，不可靠。
+      // 只留下划线，颜色交给它。
+      '.cw-md a { text-decoration: underline; text-underline-offset: 2px; }',
       '.cw-md ul, .cw-md ol { margin: 0 0 8px; padding-left: 20px; }',
       '.cw-md li { margin: 2px 0; }',
-      '.cw-md hr { border: 0; border-top: 1px solid var(--dsw-alias-border-l1, transparent); margin: 10px 0; }',
+      '.cw-md hr { border: 0; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); margin: 10px 0; }',
+      // 表格：侧栏窄，宽表只能横向滑。外层 wrap 单独承担滚动，`width: max-content`
+      // 让表格按内容撑开、`min-width: 100%` 让短表铺满容器——两者配合，短表不缩水、
+      // 长表不把整页顶宽。单元格允许换行（默认），只有表头不换行，避免表头被挤成竖排。
+      '.cw-md-table-wrap { margin: 8px 0; max-width: 100%; overflow-x: auto; }',
+      '.cw-md table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 11px; }',
+      '.cw-md th, .cw-md td { padding: 4px 8px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.3)); text-align: left; vertical-align: top; }',
+      // 表头底与斑马纹同样不能用 bg-layer-2：亮色下它是纯白，表头和白纸没区别。
+      // 用 label-primary 反色叠 6% / 3%，亮色得浅灰、深色得深灰，两边都有层次。
+      '.cw-md th { font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 7%, transparent); color: var(--dsw-alias-label-primary, inherit); }',
+      '.cw-md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 3%, transparent); }',
       // Narrow side pane: stack the resource tree above its preview, give form
       // inputs room to shrink, and reclaim horizontal padding. `.cw-body-flush`
       // and `.cw-frame` are intentionally untouched: they form the flex chain
@@ -422,6 +570,9 @@ window.__ModuleLoader__.load({
         + '.cw-split { flex-direction: column; }'
         + '.cw-split-tree, .cw-split-preview { flex: 0 0 auto; width: 100%; max-height: 50%; border-left: 0; }'
         + '.cw-split-tree { border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }'
+        // 文档页在窄侧栏里也上下叠：左列压到 40% 高，正文占剩下的。
+        + '.cw-docs { flex-direction: column; }'
+        + '.cw-docs-list { flex: 0 0 auto; max-height: 38%; border-right: 0; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }'
         + '.cw-label { min-width: 0; }'
         + '.cw-input { flex: 1 1 72px; min-width: 72px; width: auto; }'
         // Project picker in a narrow pane: stack each candidate's name, version
@@ -474,6 +625,27 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 当前正在显示的那个面板所属的会话 id。
+     *
+     * 工作台里「选中的项目 / 平台 / 调试开关」是按**工作区**存的，而一个请求属于哪个
+     * 工作区只有 Host 能从会话头上解析出来——所以每条路由都得带上 `sid`。以前只有
+     * `/state`、`/projects`、`/project` 这几条带，其余（`/build`、`/run`、`/settings`、
+     * `/assets`、`/docs`、`/preview`）一律落到进程级默认值，于是 A 工作区打开的项目
+     * 会出现在 B 工作区的面板里。
+     *
+     * 面板跨会话保活，所以这个值跟着「最后渲染的那个面板」走：同时只有一屏是用户
+     * 正在看的那一屏，其余面板重新渲染时会自己把它改回来。
+     */
+    let activeSessionId = null
+
+    /** 把 `sid` 拼进一条路径；已经带了就不重复拼。 */
+    function withSid(path, sid) {
+      if (typeof sid !== 'string' || sid === '') return path
+      if (path.indexOf('sid=') !== -1) return path
+      return path + (path.indexOf('?') === -1 ? '?' : '&') + 'sid=' + encodeURIComponent(sid)
+    }
+
+    /**
      * Call one workbench route and unwrap its envelope.
      *
      * `ok: true` resolves to `data`; `ok: false` rejects with an error carrying
@@ -489,7 +661,7 @@ window.__ModuleLoader__.load({
 
       let response
       try {
-        response = await fetch(ROUTE_PREFIX + path, options)
+        response = await fetch(ROUTE_PREFIX + withSid(path, activeSessionId), options)
       } catch (cause) {
         throw apiError(
           'network.failed',
@@ -716,10 +888,203 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 把一小段 markdown 渲染成 `div.cw-md` 里的 React 元素树。
+     * 按 `|` 拆一行表格，去掉首尾多余的分隔符。
+     *
+     * `\|` 是转义的竖线，要还原成普通字符而不是分列——否则单元格里写 `a \| b`
+     * 会被多切一刀。只处理 `\|` 这一种转义，其它反斜杠原样留着。
+     */
+    function splitTableRow(line) {
+      let text = line.trim()
+      if (text.charAt(0) === '|') text = text.slice(1)
+      if (text.charAt(text.length - 1) === '|') text = text.slice(0, -1)
+      const cells = []
+      let buffer = ''
+      let index = 0
+      while (index < text.length) {
+        const char = text.charAt(index)
+        if (char === '\\' && text.charAt(index + 1) === '|') {
+          buffer += '|'
+          index += 2
+          continue
+        }
+        if (char === '|') {
+          cells.push(buffer.trim())
+          buffer = ''
+        } else {
+          buffer += char
+        }
+        index += 1
+      }
+      cells.push(buffer.trim())
+      return cells
+    }
+
+    /** 表格的分隔行：每一格都是 `---`、`:---`、`---:` 或 `:---:`。 */
+    function isTableDelimiterRow(line) {
+      if (!/^\s*\|?[\s:|-]+\|?\s*$/.test(line)) return false
+      const cells = splitTableRow(line)
+      if (cells.length === 0) return false
+      return cells.every(cell => /^:?-+:?$/.test(cell))
+    }
+
+    /**
+     * `lines[at]` 是否是一张表的开头——GFM 要求「表头行 + 分隔行」两行连着，
+     * 列数还得对得上。只凭一行 `| a | b |` 不认：正文里随手写根竖线不该变成表格。
+     */
+    function isTableStart(lines, at) {
+      if (at + 1 >= lines.length) return false
+      if (lines[at].indexOf('|') < 0) return false
+      if (!isTableDelimiterRow(lines[at + 1])) return false
+      const header = splitTableRow(lines[at])
+      const delimiters = splitTableRow(lines[at + 1])
+      return header.length > 0 && header.length === delimiters.length
+    }
+
+    /** 分隔行里的对齐标记转成 `text-align` 的值；没写就返回 null（走默认左对齐）。 */
+    function tableAlign(cell) {
+      const left = cell.charAt(0) === ':'
+      const right = cell.charAt(cell.length - 1) === ':'
+      if (left && right) return 'center'
+      if (right) return 'right'
+      if (left) return 'left'
+      return null
+    }
+
+    /**
+     * 把文档切成「块」：每块是一段连续的源码行，渲染后是独立的块级元素。
+     *
+     * 块边界必须和 `renderBlock` 的识别规则**完全一致**，否则会出现「点了
+     * 这一段、渲染的却是那一段」。所以这里不另写一套识别规则，而是共用同一组
+     * 谓词（`isMarkdownBlockStart` / `isTableStart` / `isTableDelimiterRow`）。
+     * 两处要一起改——这是这个方案唯一的维护成本。
+     *
+     * 返回 `[{ start, end, charStart, charEnd, kind }]`：`start`/`end` 是行号
+     * （`end` 不含），`charStart`/`charEnd` 是在源码里的字符偏移（同样不含
+     * `charEnd` 处的那个换行符）。块内编辑要用字符偏移去 `slice` 源码、
+     * 改完再拼回去，所以两套坐标都给。
+     *
+     * 空行也是块（`kind: 'blank'`）：它占一个可点击的位置，点它就能在中间插
+     * 一个新段落，否则用户想在两段之间加一段时无处可点。
+     */
+    function docBlocks(text) {
+      const lines = String(text === undefined || text === null ? '' : text).replace(/\r\n?/g, '\n').split('\n')
+      // 每行在源码里的起始字符偏移。最后一行后面没有换行符，但 `lineStart`
+      // 依然按「前面每行长度 +1」算，`charEnd` 用 `lineStart[start + n]` 自然正确。
+      const lineStart = []
+      let cursor = 0
+      for (let i = 0; i < lines.length; i += 1) {
+        lineStart.push(cursor)
+        cursor += lines[i].length + 1
+      }
+      const blocks = []
+      const push = (start, end, kind) => {
+        const charStart = lineStart[start]
+        // 不包含行尾那个换行符：`draft.slice(charStart, charEnd)` 就是这一块
+        // 的源码原文。含了换行的话，textarea 里会永远多一个空行，而拼回去时
+        // 又会被下一个块开头的换行再叠一层。
+        const charEnd = lineStart[end - 1] + lines[end - 1].length
+        blocks.push({
+          start: start,
+          end: end,
+          charStart: charStart,
+          charEnd: charEnd,
+          // 源码原文顺便带上：渲染要用它，编辑要用它，调用方不必再切一次。
+          source: lines.slice(start, end).join('\n'),
+          kind: kind,
+        })
+      }
+      let index = 0
+      while (index < lines.length) {
+        const start = index
+        const line = lines[index]
+
+        if (/^\s*$/.test(line)) {
+          push(start, start + 1, 'blank')
+          index = start + 1
+          continue
+        }
+
+        // 代码块：吃到闭合的 ``` 或文末。未闭合时吃到文末——和渲染器一致。
+        if (/^\s*```/.test(line)) {
+          index += 1
+          while (index < lines.length && !/^\s*```/.test(lines[index])) index += 1
+          if (index < lines.length) index += 1
+          push(start, index, 'code')
+          continue
+        }
+
+        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+          push(start, start + 1, 'hr')
+          index = start + 1
+          continue
+        }
+
+        if (/^\s{0,3}#{1,4}\s+/.test(line)) {
+          push(start, start + 1, 'heading')
+          index = start + 1
+          continue
+        }
+
+        if (/^\s{0,3}>/.test(line)) {
+          index += 1
+          while (index < lines.length && /^\s{0,3}>/.test(lines[index])) index += 1
+          push(start, index, 'quote')
+          continue
+        }
+
+        if (/^\s*(?:[-*+]|\d+\.)\s+/.test(line)) {
+          index += 1
+          while (index < lines.length && /^\s*(?:[-*+]|\d+\.)\s+/.test(lines[index])) index += 1
+          push(start, index, 'list')
+          continue
+        }
+
+        if (isTableStart(lines, index)) {
+          index += 2
+          while (index < lines.length && lines[index].trim() !== '' && lines[index].indexOf('|') >= 0) index += 1
+          push(start, index, 'table')
+          continue
+        }
+
+        // 段落：先吃掉当前行，再吃到空行或下一个块级开头。
+        index = start + 1
+        while (index < lines.length) {
+          if (/^\s*$/.test(lines[index])) break
+          if (isMarkdownBlockStart(lines[index])) break
+          if (isTableStart(lines, index)) break
+          index += 1
+        }
+        push(start, index, 'paragraph')
+      }
+      return blocks
+    }
+
+    /**
+     * 字符偏移 `caret` 落在第几个块里。
+     *
+     * 区间用**闭区间** `[charStart, charEnd]`，两端都算这一块。这很重要：用户
+     * 在一段末尾打完最后一个字时，光标正好停在 `charEnd` 上，若按开区间算就会
+     * 落到下一个块（通常是空行块），表现为「打着打着字，编辑框突然变空了」。
+     *
+     * 块与块之间至少隔一个换行符，所以 `charEnd` 与下一块的 `charStart` 不会
+     * 相同（除非下一块是空块，那时两者的值相差 1），闭区间不会产生歧义。
+     *
+     * 越界归首/末块：光标在文首之前或文末之后时，总得有个块接着。
+     */
+    function blockAtOffset(blocks, caret) {
+      if (blocks.length === 0) return -1
+      for (let i = 0; i < blocks.length; i += 1) {
+        if (caret >= blocks[i].charStart && caret <= blocks[i].charEnd) return i
+      }
+      return caret < blocks[0].charStart ? 0 : blocks.length - 1
+    }
+
+    /**
+     * 渲染单个块。
      *
      * 支持的块级语法：`#`~`####` 标题、段落、`>` 引用、`-`/`*`/`+` 与 `1.` 列表、
-     * ``` 代码块、`---` 分隔线；行内语法见 `renderInline`。未闭合的代码块吃到文末，
+     * ``` 代码块、`---` 分隔线、GFM 表格（表头 + 分隔行 + 数据行）；行内语法见
+     * `renderInline`。未闭合的代码块吃到文末，
      * 未闭合的行内标记按字面量保留——两种都是「用户少打了几个字符」，不该变成一个错误。
      *
      * 实测的降级行为（不是理想行为，是刻意不做的取舍；写在这里免得后来者当成 bug 去修）：
@@ -728,10 +1093,174 @@ window.__ModuleLoader__.load({
      * - 嵌套引用 `>>` 退化为字面量：只剥一层标记，多出来的 `>` 原样留在文字里。
      * - 未闭合的 ``` fence 一直吃到文末：后面的标题、正文会整段被吞进同一个 pre。
      *   这是「少打一个 fence」的自然结果，比把它当段落拆开更好解释。
-     *
-     * 第二个参数是给根节点补的额外属性（例如外边距），这样调用处不需要再套一层同样的
-     * `.cw-md`，避免 `.cw-md > :first-child` 这类结构选择器被多套一层打断。
      */
+    /**
+     * 标题的锚点 id，与后端 `slugifyHeading` 必须逐字符一致。
+     *
+     * 规则只有一份权威实现（`src/workbench/docs.ts`），这里是**镜像**，因为浏览器半
+     * 拿不到后端函数。镜像的风险是漂移，所以 `verify-docs.mjs` 里用同一组样例同时
+     * 喂给两边比对——那一条断言就是防漂移的闸。
+     *
+     * 索引页里的 `文件.md#小节` 之所以能点进去，靠的就是这里的 id 与那边的 slug
+     * 是同一个字符串。
+     */
+    function headingSlug(text) {
+      return String(text)
+        .trim()
+        .toLowerCase()
+        .replace(/[`*_~[\]()<>#!?:;,.·、。，；：！？「」『』《》〈〉“”‘’|\\/]/g, '')
+        .replace(/\s+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+    }
+
+    /**
+     * 给一份文档的所有标题算出 id，重复的按出现顺序加 `-2`、`-3`。
+     *
+     * 与后端 `extractHeadings` 同一套规则，包括「围栏代码块里的 # 不算标题」。
+     * 这里只需要 id，所以返回的是 slug 数组而不是完整的 heading 对象。
+     */
+    function headingIds(text) {
+      const ids = []
+      const seen = new Map()
+      let fence = null
+      for (const line of String(text).split('\n')) {
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+        if (fenceMatch !== null) {
+          const run = fenceMatch[1]
+          const info = fenceMatch[2]
+          if (fence === null) {
+            fence = { marker: run.charAt(0), length: run.length }
+            continue
+          }
+          if (run.charAt(0) === fence.marker && run.length >= fence.length && info.trim() === '') {
+            fence = null
+            continue
+          }
+        }
+        if (fence !== null) continue
+        const match = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/.exec(line)
+        if (match === null) continue
+        const base = headingSlug(match[2])
+        if (base === '') continue
+        const count = seen.get(base) === undefined ? 0 : seen.get(base)
+        seen.set(base, count + 1)
+        ids.push(count === 0 ? base : base + '-' + (count + 1))
+      }
+      return ids
+    }
+
+    /**
+     * 渲染一个块。
+     *
+     * @param block - `docBlocks` 切出来的块。
+     * @param ctx - 可选，跨块共享的渲染上下文。目前只有一个字段 `slugs`：
+     *   标题的锚点要去重（第二个「核心循环」是 `核心循环-2`），而去重必须知道
+     *   前面出现过什么，单看一块算不出来。调用方按文档顺序传同一个 Map 进来，
+     *   块与块之间就共享了这份计数。不给就退化成「每个标题都用自己的 slug」，
+     *   即只有重复标题才会撞 id——而重复标题本来就少见。
+     */
+    function renderBlock(block, ctx) {
+      const slugs = ctx === undefined || ctx === null || ctx.slugs === undefined ? null : ctx.slugs
+      const key = 'md-b' + block.start
+      const slice = block.source.split('\n')
+      const prefix = kind => 'md-' + kind + block.start
+
+      if (block.kind === 'blank') return null
+
+      // 代码块：`slice[0]` 是开 fence，闭合时最后一行也是 fence。内容原样保留，
+      // 不解析里面的任何标记——这正是代码块的意义。
+      if (block.kind === 'code') {
+        const closed = slice.length > 1 && /^\s*```/.test(slice[slice.length - 1])
+        const body = slice.slice(1, closed ? slice.length - 1 : slice.length)
+        return h('pre', { key: key }, h('code', null, body.join('\n')))
+      }
+
+      if (block.kind === 'hr') return h('hr', { key: key })
+
+      if (block.kind === 'heading') {
+        const match = /^\s{0,3}(#{1,4})\s+(.*)$/.exec(slice[0])
+        // 切块谓词和这里用的是同一个正则，匹配不上只可能是两块规则被改歪了。
+        // 退回 null（不渲染）比抛异常好：一份文档不该因为一处识别失败整页白掉。
+        if (match === null) return null
+        const text = match[2].trim()
+        const base = headingSlug(text)
+        let id = base
+        if (slugs !== null && base !== '') {
+          const count = slugs.get(base) === undefined ? 0 : slugs.get(base)
+          slugs.set(base, count + 1)
+          id = count === 0 ? base : base + '-' + (count + 1)
+        }
+        return h('h' + match[1].length, { key: key, id: id === '' ? undefined : id }, renderInline(text, prefix('h')))
+      }
+
+      if (block.kind === 'quote') {
+        const quoted = slice.map(line => line.replace(/^\s{0,3}>\s?/, ''))
+        return h('blockquote', { key: key }, renderInline(quoted.join(' '), prefix('q')))
+      }
+
+      if (block.kind === 'list') {
+        const ordered = /^\s*\d+\.\s+/.test(slice[0])
+        const items = slice.map(line => {
+          const match = /^\s*(?:[-*+]|\d+\.)\s+(.*)$/.exec(line)
+          return match === null ? line : match[1]
+        })
+        const tag = ordered ? 'ol' : 'ul'
+        return h(tag, { key: key }, items.map((text, itemIndex) =>
+          h('li', { key: 'md-li' + block.start + '-' + itemIndex }, renderInline(text, 'md-li' + block.start + '-' + itemIndex))))
+      }
+
+      // 表格：`slice[0]` 表头、`slice[1]` 分隔行、其后是数据行。列数按表头算，
+      // 多写的单元格丢掉、少写的补空——这样列不会因为某一行少一根竖线就整体错位。
+      // 外层包一层可横向滚动的容器：侧栏很窄，宽表格只能横向滑，不能把整页撑宽。
+      if (block.kind === 'table') {
+        const header = splitTableRow(slice[0])
+        const aligns = splitTableRow(slice[1]).map(tableAlign)
+        const rows = slice.slice(2).map(splitTableRow)
+        const cellStyle = column => (aligns[column] === null || aligns[column] === undefined
+          ? null
+          : { textAlign: aligns[column] })
+        const cellOf = (tag, text, rowIndex, column) => h(tag, {
+          key: 'md-' + tag + block.start + '-' + rowIndex + '-' + column,
+          style: cellStyle(column),
+        }, renderInline(text, 'md-' + tag + block.start + '-' + rowIndex + '-' + column))
+        return h('div', { key: key, className: 'cw-md-table-wrap' },
+          h('table', null,
+            h('thead', null,
+              h('tr', null, header.map((cell, column) => cellOf('th', cell, 0, column)))),
+            rows.length === 0
+              ? null
+              : h('tbody', null, rows.map((row, rowIndex) =>
+                h('tr', { key: 'md-tr' + block.start + '-' + rowIndex },
+                  header.map((_, column) =>
+                    cellOf('td', row[column] === undefined ? '' : row[column], rowIndex + 1, column)))))))
+      }
+
+      // 段落：块边界已经把「吃到空行或下一个块级开头」做完了，这里整块就是一段。
+      // 行间换行合成一个空格，是 markdown 的软换行。
+      return h('p', { key: key }, renderInline(slice.join(' '), prefix('p')))
+    }
+
+    /**
+     * 渲染一份文档，返回块级元素数组（不含外层 `.cw-md`）。
+     *
+     * 单独暴露出来是给块级编辑器用的：编辑器要把每个块包进自己的可编辑容器，
+     * 只能拿到元素数组自己拼，不能要一个已经包好的 `div.cw-md`。
+     */
+    function renderMarkdownBlocks(text) {
+      const source = text.length > MARKDOWN_MAX_CHARS
+        ? text.slice(0, MARKDOWN_MAX_CHARS) + '\n\n（内容过长，后面的部分没有渲染）'
+        : text
+      const nodes = []
+      // 标题 id 的去重计数跨块共享，所以按文档顺序传同一个 Map。
+      const ctx = { slugs: new Map() }
+      docBlocks(source).forEach(block => {
+        const node = renderBlock(block, ctx)
+        if (node !== null) nodes.push(node)
+      })
+      return nodes
+    }
+
     function renderMarkdown(text, extraProps) {
       const extra = extraProps || {}
       // `cw-md` 始终在类名里：调用处只追加自己的类（例如 cw-err-hint 的外边距），
@@ -740,94 +1269,7 @@ window.__ModuleLoader__.load({
         className: extra.className === undefined ? 'cw-md' : 'cw-md ' + extra.className,
       })
       if (typeof text !== 'string' || text === '') return h('div', root)
-      const source = text.length > MARKDOWN_MAX_CHARS
-        ? text.slice(0, MARKDOWN_MAX_CHARS) + '\n\n（内容过长，后面的部分没有渲染）'
-        : text
-      const lines = source.replace(/\r\n?/g, '\n').split('\n')
-      const blocks = []
-      let seq = 0
-      let index = 0
-      const key = () => 'md-b' + seq++
-      while (index < lines.length) {
-        const line = lines[index]
-        const before = index
-
-        if (/^\s*$/.test(line)) {
-          index += 1
-          continue
-        }
-
-        // 代码块：吃到闭合的 ``` 或文末；内容原样保留（不解析里面的任何标记）。
-        if (/^\s*```/.test(line)) {
-          const body = []
-          index += 1
-          while (index < lines.length && !/^\s*```/.test(lines[index])) {
-            body.push(lines[index])
-            index += 1
-          }
-          if (index < lines.length) index += 1
-          blocks.push(h('pre', { key: key() }, h('code', null, body.join('\n'))))
-          continue
-        }
-
-        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-          blocks.push(h('hr', { key: key() }))
-          index += 1
-          continue
-        }
-
-        const heading = /^\s{0,3}(#{1,4})\s+(.*)$/.exec(line)
-        if (heading !== null) {
-          const level = heading[1].length
-          blocks.push(h('h' + level, { key: key() }, renderInline(heading[2].trim(), 'md-h' + seq)))
-          seq += 1
-          index += 1
-          continue
-        }
-
-        // 引用：连续的 > 行合成一段，行间换行保留成一个空格（markdown 的软换行）。
-        if (/^\s{0,3}>/.test(line)) {
-          const quoted = []
-          while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
-            quoted.push(lines[index].replace(/^\s{0,3}>\s?/, ''))
-            index += 1
-          }
-          blocks.push(h('blockquote', { key: key() }, renderInline(quoted.join(' '), 'md-q' + seq)))
-          seq += 1
-          continue
-        }
-
-        // 列表：从首行标记决定是有序还是无序；两种标记混排时按首行归类。
-        if (/^\s*(?:[-*+]|\d+\.)\s+/.test(line)) {
-          const ordered = /^\s*\d+\.\s+/.test(line)
-          const items = []
-          while (index < lines.length) {
-            const item = /^\s*(?:[-*+]|\d+\.)\s+(.*)$/.exec(lines[index])
-            if (item === null) break
-            items.push(item[1])
-            index += 1
-          }
-          const tag = ordered ? 'ol' : 'ul'
-          blocks.push(h(tag, { key: key() }, items.map((itemText, itemIndex) =>
-            h('li', { key: 'md-li' + seq + '-' + itemIndex }, renderInline(itemText, 'md-li' + seq + '-' + itemIndex))))
-          )
-          seq += 1
-          continue
-        }
-
-        // 段落：吃到空行或下一个块级开头；至少吃掉当前行，保证 index 一定前进。
-        const paragraph = []
-        while (index < lines.length) {
-          if (/^\s*$/.test(lines[index])) break
-          if (index > before && isMarkdownBlockStart(lines[index])) break
-          paragraph.push(lines[index])
-          index += 1
-        }
-        if (index === before) index += 1
-        blocks.push(h('p', { key: key() }, renderInline(paragraph.join(' '), 'md-p' + seq)))
-        seq += 1
-      }
-      return h('div', root, blocks)
+      return h('div', root, renderMarkdownBlocks(text))
     }
 
     // -----------------------------------------------------------------------
@@ -988,7 +1430,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 标签页，按画出来的顺序；第一个也是默认停在的那一页。 */
-    const TABS = [['game', '游戏'], ['assets', '资源'], ['params', '参数']]
+    const TABS = [['game', '游戏'], ['docs', '文档'], ['assets', '资源'], ['params', '参数']]
     /** 游戏页「方向」下拉框的选项。 */
     const ORIENTATIONS = [['landscape', '横屏'], ['portrait', '竖屏']]
     /** 项目下拉框里「选择文件夹…」那一项的值：不会和任何真实路径撞上。 */
@@ -1119,6 +1561,8 @@ window.__ModuleLoader__.load({
     /** The whole workbench tab body. `sid` identifies the conversation, not the project. */
     function WorkbenchPage(props) {
       const sid = props && props.sid ? props.sid : null
+      // 每次渲染都把「当前这一屏」记到模块级：`api()` 用它给每条请求补 `sid`。
+      activeSessionId = sid
       const t = typeof props.t === 'function' ? props.t : key => COPY[key] || key
       const [state, setState] = useState(null)
       const [stateError, setStateError] = useState(null)
@@ -1948,6 +2392,9 @@ window.__ModuleLoader__.load({
               tab === 'assets'
                 ? h(AssetsPage, { key: state.project, state })
                 : null,
+              tab === 'docs'
+                ? h(DocsPage, { key: state.project, state, prompt: promptProps })
+                : null,
             )
             : null,
 
@@ -2147,7 +2594,9 @@ window.__ModuleLoader__.load({
           // 放在这里而不是外面，是为了让两个入口共用同一行。
           props.leading === undefined ? null : props.leading,
           h('button', {
-            className: 'cw-btn cw-btn-primary',
+            // 次要按钮：同色描边 + 同色文字 + 同色淡底（`.cw-btn-secondary`），不用
+            // `cw-btn-primary` 的中性实底——那一档留给真正的主 CTA，两个都实底会分不出主次。
+            className: 'cw-btn cw-btn-secondary',
             type: 'button',
             disabled: picking || props.sid === null,
             onClick: () => props.onPick(),
@@ -2663,6 +3112,310 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 从光标位置往前找最近的 Markdown 标题。
+     *
+     * 只认 `#`~`####` 开头的整行：设计文档里 `#` 出现在行中的情况（比如「第 3 关
+     * #2」）不该被当成小节名。找不到就返回空串——提示词里少一句「所在小节」比标错
+     * 小节名好，标错会让 agent 去改另一节。
+     *
+     * `caret` 为 null（预览模式：选区在渲染后的 DOM 上，对不上原文下标）时退到
+     * 全文第一个标题。这是个粗粒度近似——但比空着强：至少告诉 agent 这份文档的
+     * 第一节是哪一节，比让它自己从头扫一遍省事。
+     */
+    function nearestHeading(text, caret) {
+      const upto = caret === null || caret === undefined
+        ? text
+        : text.slice(0, Math.max(0, Math.min(caret, text.length)))
+      const lines = upto.split('\n')
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const match = /^(#{1,4})\s+(.+?)\s*$/.exec(lines[i])
+        if (match !== null) return match[1] + ' ' + match[2]
+      }
+      return ''
+    }
+
+    /**
+     * 把一段正文包成 Markdown 引用块。
+     *
+     * 每行都加 `> `，包括空行（写成单个 `>`）：发送后 `dsh-message-quotes` 会把整块
+     * 认成一个引用节点。只给第一行加会把后面的行甩出引用，读起来像是两句不相干的话。
+     */
+    function quoteBlock(text) {
+      return text.split('\n').map(line => (line === '' ? '>' : '> ' + line)).join('\n')
+    }
+
+    /**
+     * 算胶囊该浮在哪（相对 `bodyEl` 左上角，px）——挂在选中文字的**下方**，
+     * 水平方向跟着选区走，而不是钉在编辑区左边。
+     *
+     * 这里**不建镜像 div** 去精确测量：textarea 里的换行是软换行，镜像要把宽度、
+     * 字体、padding、tab-size 全部复刻一遍才准，而任何一处对不上就会偏一整行。
+     * 改用行号估算——把 `caret` 之前的文字按 `\n` 切段，每段按「显示宽度 / 每行
+     * 可容纳宽度」向上取整得到占用的视觉行数，再乘行高。中文按 2 个字符宽算，
+     * 因为等宽字体下中文正好占两格。
+     *
+     * `caret` 传的是**选区末尾**：胶囊挂在选中文字的下方，不是上方。用起点会
+     * 让它压在选中文字的头顶，看着像在问「上面那句要不要引用」。
+     *
+     * 横向用 `caret` 在它那个视觉行里的偏移量，再以胶囊组中心对齐（CSS 的
+     * `translateX(-50%)`）。两头要夹住：胶囊组有宽度，贴到行首会往左溢出、
+     * 贴到行尾会往右溢出，所以按半宽收进编辑区内。
+     *
+     * 第四个参数 `bodyEl` 是胶囊的定位父节点。块内编辑时 textarea 只占文档里的
+     * 一小段，用它自己的 rect 当原点会让胶囊跑偏，所以坐标一律换成相对 `bodyEl`。
+     *
+     * 估偏了也不会出事：胶囊只是浮在附近，点它做的事与位置无关。
+     * 量不出来（没有真实 DOM、没有尺寸）时返回 null，调用方退回底部居中。
+     */
+    function measurePill(textarea, text, caret, bodyEl) {
+      try {
+        if (textarea === null || textarea === undefined) return null
+        const style = typeof window !== 'undefined' && window.getComputedStyle
+          ? window.getComputedStyle(textarea)
+          : null
+        const lineHeight = style === null ? NaN : parseFloat(style.lineHeight)
+        const box = typeof textarea.getBoundingClientRect === 'function'
+          ? textarea.getBoundingClientRect()
+          : null
+        if (!(lineHeight > 0) || box === null || !(box.width > 0)) return null
+        // 坐标一律相对正文容器算：块内编辑时 textarea 只占文档里的一小段，
+        // 它自己的 rect 原点在页面中间，直接当原点会让胶囊跑到错误的位置。
+        // 视口坐标相减而不是减 scrollTop：滚动的是外层容器，bodyEl 自己不滚，
+        // 视口差值天然带着滚动量。
+        const bodyRect = bodyEl !== null && bodyEl !== undefined && typeof bodyEl.getBoundingClientRect === 'function'
+          ? bodyEl.getBoundingClientRect()
+          : null
+        const originTop = bodyRect === null ? 0 : box.top - bodyRect.top
+        const originLeft = bodyRect === null ? 0 : box.left - bodyRect.left
+        // 纵向夹边界用容器的可视高度：textarea 只有几行高，按它的高度夹会把
+        // 胶囊压在文字上。
+        const visibleHeight = bodyRect !== null && bodyRect.height > 0 ? bodyRect.height : box.height
+
+        const padTop = style === null ? 0 : parseFloat(style.paddingTop) || 0
+        const padLeft = style === null ? 0 : parseFloat(style.paddingLeft) || 0
+        const padRight = style === null ? 0 : parseFloat(style.paddingRight) || 0
+        // 滚动条宽度算进去，否则行数会被高估一行。
+        const usable = box.width - padLeft - padRight - (textarea.offsetWidth - textarea.clientWidth || 0)
+        if (!(usable > 0)) return null
+        const fontSize = style === null ? 12 : parseFloat(style.fontSize) || 12
+        const charWidth = fontSize * 0.6 // 等宽字体下拉丁字符的常见宽度比
+        if (!(charWidth > 0)) return null
+
+        const before = text.slice(0, Math.max(0, caret))
+        let lines = 0
+        // 最后一行已经用掉多少格：横向定位要用它，决定胶囊挂在行的哪个位置。
+        let lastLineWidth = 0
+        for (const paragraph of before.split('\n')) {
+          // 中文与全角标点占两格，其余占一格。用码点判断而不是字节。
+          let width = 0
+          for (const ch of paragraph) {
+            const code = ch.codePointAt(0)
+            width += code !== undefined && code > 0x2e80 ? 2 : 1
+          }
+          const wrapped = Math.max(1, Math.ceil((width * charWidth) / usable))
+          lines += wrapped
+          // 段内软换行后，最后一行的起点是「总格数 % 每行格数」。整除时说明刚好
+          // 写满一整行，光标落到下一行的行首。
+          const perLine = Math.max(1, Math.floor(usable / charWidth))
+          const rest = width % perLine
+          lastLineWidth = rest === 0 && width > 0 ? 0 : rest
+        }
+        // 胶囊浮在选中文字的**下方**：`lines * lineHeight` 已经是末尾那一行的底边，
+        // 再加 6px 让它和文字拉开一点，别贴着下一行。
+        const top = originTop + padTop + lines * lineHeight - textarea.scrollTop + 6
+        // 选中最后一行时下方没有空间，胶囊会掉出可视区被裁掉。压回可视区内，
+        // 宁可盖住一点文字，也不能让它看不见。
+        const maxTop = visibleHeight - 32
+        const clampedTop = maxTop > padTop ? Math.min(Math.max(padTop, top), maxTop) : Math.max(padTop, top)
+
+        // 横向：光标在最后一行里的位置，再以胶囊组中心对齐（CSS 的 translateX(-50%)）。
+        // 夹住两头——胶囊组有宽度，贴到行首会往左溢出、贴到行尾会往右溢出。
+        const halfPill = PILL_HALF_WIDTH
+        const rawLeft = originLeft + padLeft + lastLineWidth * charWidth
+        const minLeft = halfPill
+        const maxLeft = (bodyRect === null ? box.width : bodyRect.width) - halfPill
+        const left = maxLeft > minLeft ? Math.min(Math.max(minLeft, rawLeft), maxLeft) : rawLeft
+        return { top: clampedTop, left: left }
+      } catch (error) {
+        return null
+      }
+    }
+
+    /**
+     * 预览模式：读浏览器的真实选区，返回选中的文字与胶囊该浮的坐标。
+     *
+     * 预览区是渲染后的真 DOM（`renderMarkdown` 产出的是元素树），所以这里不需要
+     * `measurePill` 那套行号估算——`Range.getClientRects()` 给的是浏览器算好的
+     * 真实矩形，软换行、行内代码、表格全都不用操心。
+     *
+     * 两个元素的角色不同，不能混：
+     * - `previewEl` 只用来**判断选区在不在预览区里**，并读出被选中的文字；
+     * - `bodyEl` 是胶囊的定位父节点，坐标必须相对它算。
+     *
+     * 两者都用视口坐标相减（`rect.bottom - bodyRect.top`），不用 `scrollTop`：
+     * 预览区自己滚动、bodyEl 不滚动，视口差值天然带上了滚动量，再减一次就错了。
+     *
+     * 返回 `{ text, at }`：`at` 是相对 bodyEl 的坐标，量不出来时为 null（调用方
+     * 退回底部居中）。没有选区、或选区不在预览容器内时返回 `{ text: '' }`。
+     *
+     * 用 `rangeCount` 而不是只看 `toString()`：后者在有选区但全空白时也会给一串
+     * 空格，而「只选了空白」不该弹出胶囊。
+     */
+    function readPreviewSelection(previewEl, bodyEl) {
+      const empty = { text: '' }
+      try {
+        if (previewEl === null || previewEl === undefined) return empty
+        if (bodyEl === null || bodyEl === undefined) return empty
+        const selection = typeof window === 'undefined' ? null : window.getSelection()
+        if (selection === null || selection === undefined || selection.rangeCount === 0) return empty
+        const range = selection.getRangeAt(0)
+        const text = String(selection.toString() === undefined ? '' : selection.toString())
+        if (text.trim() === '') return empty
+        // 选区必须落在预览容器内：用户可能在侧栏或工具栏里选中了别的东西。
+        if (typeof previewEl.contains === 'function' && !previewEl.contains(range.commonAncestorContainer)) {
+          return empty
+        }
+        const box = bodyEl.getBoundingClientRect()
+        const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : null
+        // 取**最后一个**矩形：胶囊挂在选中文字的末尾下方，和编辑模式一致。
+        const last = rects !== null && rects.length > 0 ? rects[rects.length - 1] : null
+        if (last === null || !(last.width >= 0)) return { text: text }
+        const at = {
+          top: last.bottom - box.top + 6,
+          left: last.right - box.left,
+        }
+        // 两头夹住：胶囊组有宽度，贴边会溢出。下半部分同理，避免掉出可视区。
+        at.left = Math.min(Math.max(PILL_HALF_WIDTH, at.left), Math.max(PILL_HALF_WIDTH, box.width - PILL_HALF_WIDTH))
+        at.top = Math.min(Math.max(0, at.top), Math.max(0, box.height - 32))
+        return { text: text, at: at }
+      } catch (error) {
+        return empty
+      }
+    }
+
+    /** 文档在提示词里的落点：优先用后端给的真实路径，旧后端没有就按约定拼。 */
+    function docLocation(doc, name) {
+      if (doc !== null && doc !== undefined && typeof doc.path === 'string' && doc.path !== '') return doc.path
+      return 'game-design/' + name
+    }
+
+    /**
+     * 「让 agent 帮我写设计文档」的提示词。
+     *
+     * 它不描述章节结构：章节由 `game-design` 这个 skill 决定，提示词里再抄一份骨架，
+     * 两处就会慢慢对不上。这里只交代三件事——写哪个文件、哪些信息必须问我、什么样
+     * 的句子算写完了。`[UNDECIDED]` 的写法也是刻意写进来的：允许留白，比逼 agent 编
+     * 一个数字好。
+     */
+    function buildDesignDocPrompt(options) {
+      const where = options.where
+      const docName = options.docName
+      const hasContent = options.hasContent === true
+      return [
+        '请用 game-design skill 帮我把这个游戏的设计文档写出来：' + where,
+        '',
+        '## 开始之前',
+        '1. 先读一遍 ' + docName + '。' + (hasContent
+          ? '里面已经有内容了，已经写下的结论不要重写，也不要换个说法再写一遍。'
+          : '它现在是空的。'),
+        '2. 我还没说清的地方，一次问我 3-5 个问题，每个问题都附上你建议的默认答案，我只要说「行」就能往下走。',
+        '3. 不要一次抛出十几个问题，也不要替我决定玩法方向——那是我要自己定的事。',
+        '',
+        '## 写作要求',
+        '- 每一条设计决策都要写清四件事：决定了什么、为什么、拒绝了哪些替代方案、具体数字是多少。',
+        '- 数字要能追溯。写推导过程（比如「单局 90 秒 × 每分钟约 12 次操作 = 18 次」），不要只丢一个孤立的数值。',
+        '- 还没有定下来的地方写成 `[UNDECIDED: 什么信息能定它]`，不要编一个数字填进去。',
+        '- 「范围」一节必须写清明确不做什么。',
+        '- 只写设计。不要写场景树、脚本清单、开发计划——那是实现阶段的事。',
+        '',
+        '## 完成后',
+        '- 直接改 ' + docName + ' 这个文件，不要新建别的文档。',
+        '- 告诉我改了哪几节，以及还有哪些 `[UNDECIDED]` 在等我的回答。',
+      ].join('\n')
+    }
+
+    /**
+     * 「让 agent 补充这一段」的提示词：引用 + 改动范围。
+     *
+     * 引用的原文和「所在小节」都写进正文，因为 agent 拿不到我屏幕上的选区。范围写成
+     * 「只改这一节」而不是「只改这几句」：一句话的改动常常要连带改同一节里的数字，
+     * 卡死到句子会让它不敢动那些必须跟着改的地方。
+     */
+    function buildDocSupplementPrompt(options) {
+      const where = options.where
+      const heading = options.heading
+      const excerpt = options.excerpt
+      const lines = [
+        '我在设计文档里标出了一段，请把它补充完整。',
+        '',
+        '文件：' + where,
+      ]
+      if (heading !== '') lines.push('所在小节：' + heading)
+      lines.push('', quoteBlock(excerpt), '')
+      lines.push(
+        '## 要求',
+        '- 只改这一节，文档其他内容保持原样。',
+        '- 要补数字就写出推导过程；你拒绝了哪些替代方案也写进去，否则我下次会再问一遍同样的问题。',
+        '- 没有依据的地方写 `[UNDECIDED: 什么信息能定它]`，不要编。',
+        '- 缺的信息先问我，一次 3-5 个问题，每个都附上你建议的默认答案。',
+      )
+      return lines.join('\n')
+    }
+
+    /**
+     * 自动生成的索引文件名，与后端 `DESIGN_INDEX_NAME` 是同一个字符串。
+     *
+     * 前端要它是因为两件事：列表里要把它标成自动生成（不给改名/删除/复制），
+     * 以及打开它时不进编辑态——改了也会被下一次保存覆盖掉。后端也会拒（409
+     * `docs.index-generated`），但让用户先看到「这是只读的」比让他改完再挨一
+     * 个错误强。
+     */
+    const DESIGN_INDEX_NAME = '索引.md'
+
+    /**
+     * 「引用到对话」的提示词：把整份文档（或它的一个小节）交给 agent。
+     *
+     * 与 `buildDocSupplementPrompt` 的分工：那个是「我选中了一段，帮我补完这一
+     * 段」，带的是选中的原文；这个是「这是我写好的东西，你看一下」，带的是整份
+     * 文档或整节。两者的共同点是都**不自动发送**，用户还有机会改口。
+     *
+     * 正文用引用块而不是直接粘贴：`dsh-message-quotes` 会把引用块认成一个节点，
+     * 折叠起来只有一行，不会把输入框撑满，也不会让用户分不清哪些字是自己写的。
+     *
+     * 正文超过 `QUOTE_BODY_MAX` 就截断。整份文档塞进输入框没有意义——宿主的输入框
+     * 有上限，超了会被整段拒绝；而 agent 本来就能自己读文件，路径已经给它了。截断
+     * 处写明「已截断」，让它知道自己看到的不是全文。
+     *
+     * 这个上限写在函数里而不是模块级：它只在这一处用，而放在外面会让回归脚本
+     * （`verify-docs-prompt.mjs` 按函数名切源码）拿到一个未定义的标识符。
+     */
+    function buildDocQuotePrompt(options) {
+      const QUOTE_BODY_MAX = 4000
+      const where = options.where
+      const docName = options.docName
+      const heading = options.heading
+      const body = options.body
+      const trimmed = body.trim() === '' ? '' : body
+      let excerpt = trimmed
+      if (excerpt.length > QUOTE_BODY_MAX) {
+        excerpt = excerpt.slice(0, QUOTE_BODY_MAX) + '\n\n（以上为节选，全文请看 ' + docName + '，已截断 ' + (trimmed.length - QUOTE_BODY_MAX) + ' 字符）'
+      }
+      const lines = [
+        heading === ''
+          ? '这是我写好的设计文档，请读一下：' + where
+          : '这是我设计文档里的一节，请读一下：' + where + ' → ' + heading,
+        '',
+      ]
+      if (excerpt !== '') lines.push(quoteBlock(excerpt), '')
+      lines.push(
+        '## 要求',
+        '- 先说我这份文档里哪些地方还没定、哪些数字缺依据，不要直接重写。',
+        '- 要提改动就指出具体是哪个小节、为什么。',
+      )
+      return lines.join('\n')
+    }
+
+    /**
      * 「让 agent 去做」的按钮：生成一段提示词放进输入框，不自动发送。
      *
      * 安装环境和创建项目共用这一套状态机，提示词正文由 `props.build` 给。它不拥有任何
@@ -2767,7 +3520,8 @@ window.__ModuleLoader__.load({
           : null,
         h('div', { className: 'cw-row', style: { marginBottom: '0' } },
           h('button', Object.assign({
-            className: 'cw-btn cw-btn-primary',
+            // 默认是中性实底；调用点要主 CTA 时传 `buttonClass` 换成品牌色（`cw-btn-run`）。
+            className: props.buttonClass === undefined ? 'cw-btn cw-btn-primary' : 'cw-btn ' + props.buttonClass,
             type: 'button',
             disabled: status === 'loading' || status === 'ready' || props.disabled === true,
             onClick: run,
@@ -2878,6 +3632,9 @@ window.__ModuleLoader__.load({
           : h(ProjectPicker, Object.assign({}, props.picker, {
             leading: h(PromptButton, {
               label: '＋ 创建项目',
+              // 和「▶ 运行」用同一串类名，不是只加 cw-btn-run：两个按钮是同一档主 CTA，
+              // 类名不一致的话以后改其中一档样式就会悄悄分叉。
+              buttonClass: 'cw-btn-primary cw-btn-run',
               title: missing.length === 0
                 ? '生成一段创建项目的提示词填进输入框，不会自动发送'
                 : '先让 agent 安装环境，再创建项目',
@@ -3563,6 +4320,1467 @@ window.__ModuleLoader__.load({
             ),
         ),
       )
+    }
+
+    // -----------------------------------------------------------------------
+    // 文档页
+    // -----------------------------------------------------------------------
+
+    /**
+     * 切页时保住没保存的草稿。
+     *
+     * `DocsPage` 在换标签时会被整个卸载（父组件按 tab 决定挂谁），组件内的
+     * state 随之消失。用户正在写一段话、顺手点回「游戏」看一眼、再点回来，
+     * 丢掉的就是刚写的东西——这是最难让用户原谅的一种丢失，因为它没有任何提示。
+     *
+     * 键是「项目 + 文件名」：换项目不该把上一个项目的草稿带过去。值里带着
+     * 打开时的原文，用来判断草稿到底是不是真的改过（改回原样就该当没改过）。
+     */
+    const DRAFT_CACHE = new Map()
+
+    /** 草稿的键；项目为空时不缓存（没有项目就没有可写的文件）。 */
+    function draftKey(project, name) {
+      return project === null || project === '' ? null : project + '\u0000' + name
+    }
+
+    /**
+     * 两次列表结果是否一样。
+     *
+     * 用来挡住轮询里的无谓重渲染：每 5 秒拿回的新对象哪怕内容一字不差也是新引用，
+     * `setState` 会照样触发重画，预览区随之把整份文档重新解析一遍。比较的是
+     * 目录、存在性和每一条的名字/大小/时间——正是列表会显示的全部内容。
+     */
+    function sameListing(a, b) {
+      if (a === b) return true
+      if (a === null || b === null) return false
+      if (a.dir !== b.dir || a.exists !== b.exists) return false
+      const left = a.entries
+      const right = b.entries
+      if (left.length !== right.length) return false
+      for (let i = 0; i < left.length; i += 1) {
+        if (left[i].name !== right[i].name) return false
+        if (left[i].size !== right[i].size) return false
+        if (left[i].mtimeMs !== right[i].mtimeMs) return false
+      }
+      return true
+    }
+
+    /**
+     * 文档正文的渲染上限。
+     *
+     * 比错误提示用的 `MARKDOWN_MAX_CHARS` 高一个数量级：设计文档是用户自己
+     * 写的东西，几万字很正常，而错误提示只是几句解释。截断仍然保留——一份
+     * 几百 KB 的文档一次画出来会卡住整个面板，而卡住比少画几段糟糕得多。
+     */
+    const DOC_RENDER_MAX_CHARS = 200000
+
+    /**
+     * 胶囊组的一半宽度（px），横向夹边界用。
+     *
+     * 写死一个近似值而不是去量真实 DOM：两个胶囊是「引用文本」+「让 agent 补充」，
+     * 13px 字号下总宽约 180px。量真实宽度需要在渲染后再读一次布局并触发重排，
+     * 为这点精度不值得。估大一点——夹过头只是偏内，夹少了会溢出到面板外。
+     */
+    const PILL_HALF_WIDTH = 100
+
+    /**
+     * 文档列表的轮询间隔。
+     *
+     * 5 秒是「够快」和「别太吵」之间的折中：agent 写完一份文档到它出现在侧栏
+     * 之间最多等 5 秒，而一次列表请求只是读目录，代价可以忽略。调小到 1 秒
+     * 看不出差别却让请求数翻五倍，调大到 30 秒则失去了替掉「刷新」按钮的意义。
+     */
+    const DOCS_POLL_MS = 5000
+
+    /**
+     * 文档标签页：左边文件名，右边可编辑的正文。
+     *
+     * 三个状态，互斥：
+     * - 没有项目 → 一句提示；
+     * - 项目还没有 `game-design/` → 一个「创建」按钮（不偷偷建）；
+     * - 有目录 → 左列列表 + 右侧编辑器。
+     *
+     * 保存是显式的（点按钮或 Ctrl+S），**不自动保存**：自动保存意味着每敲几个字
+     * 就写一次盘，而用户对自己的文档有「我按了保存才算」的预期。切页时草稿留在
+     * 内存里（`DRAFT_CACHE`），所以不会丢。
+     */
+    function DocsPage(props) {
+      const project = props.state && props.state.project ? props.state.project : null
+
+      const [listing, setListing] = useState(null)
+      const [listError, setListError] = useState(null)
+      const [creating, setCreating] = useState(false)
+      /**
+       * 新建正在提交中的同步标记。
+       *
+       * 必须是 ref 而不是 state：回车和失焦常常在同一帧里连着发生（按完回车
+       * 顺手点别处），`setState` 要到下一次渲染才生效，闭包里读到的还是旧值，
+       * 闸拦不住第二次提交——那样会连发两个 `POST /docs/create`，第二个撞重名
+       * 报错，用户看到一条莫名其妙的失败。
+       */
+      const namingBusyRef = React.useRef(false)
+
+      const [selected, setSelected] = useState(null)
+      const [doc, setDoc] = useState(null)
+      const [docError, setDocError] = useState(null)
+      const [draft, setDraft] = useState('')
+      const [saving, setSaving] = useState(false)
+      const [saveError, setSaveError] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [newName, setNewName] = useState('')
+      /**
+       * 正在新建的那一行开着吗。
+       *
+       * 默认关着。点「新建」后不是弹命名框，而是**在列表最上面直接长出一行
+       * 输入框**，光标已经在里面、内容为空，直接打字就是文件名。失焦时定去留：
+       * 有名字就建，没名字就当作取消（不落盘）。
+       *
+       * 之所以不在点下去的那一刻就 `POST /docs/create`：那样每点一次新建都必然
+       * 在盘上留一个文件，用户点了又不想建时得手动去删。等失焦再建，一次请求
+       * 解决，也没有垃圾文件。
+       */
+      const [naming, setNaming] = useState(false)
+      /**
+       * 正在重命名哪一份文档；`null` 表示这一行是**新建**而不是重命名。
+       *
+       * 新建和重命名共用同一行输入框（同一个手感、同一套 `.md` 后缀），靠这个
+       * 字段区分失焦时该发 `/docs/create` 还是 `/docs/rename`。
+       */
+      const [renameFrom, setRenameFrom] = useState(null)
+      const [confirmDelete, setConfirmDelete] = useState(false)
+      /**
+       * 右键菜单：`{ x, y, name }`，`name` 为 null 表示点在列表空白处。
+       *
+       * 两种菜单的项不同——点中一行是文件操作（重命名/删除/复制），点空白处
+       * 只有「粘贴」（新建一份）。所以名字要存进来，渲染时据此决定菜单内容。
+       *
+       * `x`/`y` 是视口坐标（`clientX`/`clientY`），菜单是 `position: fixed`：
+       * 用相对列表的坐标会让菜单被列表的 `overflow: auto` 裁掉一半。
+       */
+      const [menu, setMenu] = useState(null)
+      /**
+       * 剪贴板里那一份「待粘贴的文档名」。
+       *
+       * 复制不写系统剪贴板，只记下这个名字——这是文件管理器式的复制：粘贴
+       * 出来的是这份文档的**副本**，不是它的正文。用 React state 而不是
+       * ref，因为「粘贴」这一项要根据它有没有值来决定禁不禁用。
+       */
+      const [clipboard, setClipboard] = useState(null)
+      /**
+       * 正在就地编辑的块（`{ index, offset }`），`null` 表示整篇都是渲染态。
+       *
+       * 一次只编辑一块。这是这个编辑器最核心的约束：块与块之间的边界由
+       * `docBlocks` 从源码算出来，只要不在同一块里跨行改动，重新切块的结果就
+       * 是可预测的。放开成「多块同时编辑」后，两块各自改了行数，第二次切块时
+       * 谁也说不清光标该落在哪。
+       *
+       * `offset` 是光标在这一块源码里的字符偏移；块被重新切分后（比如敲了
+       * `## ` 让段落变成标题），靠它把光标放回原处。
+       */
+      const [editing, setEditing] = useState(null)
+      /**
+       * 当前选区在草稿里的位置。
+       *
+       * 渲染态下选中的是渲染后的文本，没法映射回源码，所以只在块内编辑时
+       * 有意义；不在编辑时一律清空，胶囊靠渲染态的 DOM 选区（`previewSel`）出现。
+       */
+      const [selStart, setSelStart] = useState(0)
+      const [selEnd, setSelEnd] = useState(0)
+      /** 空状态那个按钮的进行中状态；与「新建文档」的 `creating` 分开，两者不会同时用。 */
+      const [seeding, setSeeding] = useState(false)
+
+      /** 编辑框本体：量胶囊位置要用它的滚动与行高。 */
+      const editorRef = React.useRef(null)
+      // 上一次把光标搬进哪一块。和 `editing.index` 比对，只有换了块才重设光标——
+      // 同一个块内打字时不碰 DOM 选区，否则中文输入法的组合过程会被打断。
+      const focusKeyRef = React.useRef(null)
+      /** 胶囊坐标（相对编辑区左上角，px）；`null` 表示量不出来，退回底部居中。 */
+      const [pillAt, setPillAt] = useState(null)
+      /**
+       * 渲染态的选区。渲染出来的是真 DOM，没有 textarea 的 selectionStart，
+       * 只能在 mouseup / keyup 时从 `window.getSelection()` 现读一次存进来。
+       * `at` 是同一时刻量到的坐标——留到渲染时再量，选区可能已经被别的东西改掉。
+       */
+      const [previewSel, setPreviewSel] = useState({ text: '', at: null })
+      /** 渲染态的容器：判断选区在不在里面、读出被选中的文字。 */
+      const flowRef = React.useRef(null)
+      /** 正文定位容器：胶囊的定位父节点，两种形态的坐标都相对它。 */
+      const bodyRef = React.useRef(null)
+
+      const prompt = props.prompt === undefined ? null : props.prompt
+
+      /** 重新拉列表；`quiet` 时失败不把页面刷成错误条（轮询用）。 */
+      const loadList = useCallback(async (quiet) => {
+        if (project === null) return
+        try {
+          const data = await api('/docs?project=' + encodeURIComponent(project))
+          // 内容没变就不 setState：轮询每 5 秒一次，每次都换一个新对象会让整页
+          // 重渲染一遍，而预览区会把几万字的 Markdown 重新解析一次。
+          // 只有「真的有人动了盘」才值得重画。
+          setListing(previous => sameListing(previous, data) ? previous : data)
+          setListError(null)
+        } catch (error) {
+          // 轮询每 5 秒一次，偶发失败把整页刷成错误条比多看几秒旧列表糟糕得多。
+          // 用户主动点出来的失败仍然照常报。
+          if (quiet === true) return
+          setListing(null)
+          setListError(error)
+        }
+      }, [project])
+
+      useEffect(() => {
+        loadList()
+      }, [loadList])
+
+      /**
+       * 每 5 秒重拉一次列表。
+       *
+       * 原来侧栏有个「刷新」按钮，可这个列表在**别处**被改——agent 写完文档、
+       * 用户在资源管理器里改了文件名——按钮就得一次次手点。轮询替掉按钮：
+       * 打开文档页就等于「这个列表要跟着盘走」。
+       *
+       * 只刷列表，不碰正文：正在编辑的草稿在 `draft` 里，`loadList` 只写
+       * `listing`，所以轮询不会把用户写了一半的文字冲掉。代价是**别人改过的
+       * 同一份文档不会自动出现在编辑框里**——那需要处理冲突，而这一版没有。
+       *
+       * 页面不可见时跳过：切到别的标签页还每秒打一次接口没有意义。回到可见
+       * 时立刻补一次，免得看到的是几分钟前的列表。
+       */
+      useEffect(() => {
+        if (typeof document === 'undefined') return undefined
+        const tick = () => {
+          if (document.visibilityState === 'hidden') return
+          loadList(true)
+        }
+        const timer = timers.setInterval(tick, DOCS_POLL_MS)
+        timers.unref(timer)
+        const onVisible = () => {
+          if (document.visibilityState === 'visible') loadList(true)
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          timers.clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
+      }, [loadList])
+
+      /** 打开一份文档；有草稿就接着草稿，没有就读盘。 */
+      const open = useCallback(async name => {
+        if (project === null) return
+        setSelected(name)
+        setDocError(null)
+        setSaveError(null)
+        setNotice(null)
+        setConfirmDelete(false)
+        setEditing(null)
+        setSelStart(0)
+        setSelEnd(0)
+        setPreviewSel({ text: '', at: null })
+        setPillAt(null)
+
+        const key = draftKey(project, name)
+        const cached = key === null ? undefined : DRAFT_CACHE.get(key)
+        if (cached !== undefined) {
+          setDoc(cached.doc)
+          setDraft(cached.text)
+          return
+        }
+
+        setDoc(null)
+        setDraft('')
+        try {
+          const data = await api('/docs/file?project=' + encodeURIComponent(project) + '&name=' + encodeURIComponent(name))
+          setDoc(data)
+          setDraft(data.content)
+        } catch (error) {
+          setDocError(error)
+        }
+      }, [project])
+
+      /**
+       * 跳到文档里的某个锚点：`文件.md#小节`、`文件.md`、`#小节`。
+       *
+       * 索引页的每一条链接都是这种形式，所以这条函数决定了索引「点得动」还是
+       * 「点了没反应」。三件事按顺序做：换文档、等它渲染、再滚过去。
+       *
+       * 等渲染用 `requestAnimationFrame` 而不是 `setTimeout`：切文档是一次异步
+       * 请求，谁也不知道要多久；一帧之后 DOM 里可能还没有目标元素，那时滚了个
+       * 空。所以先用 `scrollTo` 的 `getElementById` 判一下，没有就再等一帧，
+       * 最多等 30 帧（约半秒）——真的没找到就放弃，不无限重试。
+       *
+       * 目标元素找不到也算正常：用户可能删掉了那一节，或者标题里带特殊字符导致
+       * slug 对不上。这时**至少把文档切过去**，比什么都不做强。
+       */
+      const jumpToDocLink = useCallback((href) => {
+        const raw = String(href)
+        const hashAt = raw.indexOf('#')
+        const filePart = hashAt === -1 ? raw : raw.slice(0, hashAt)
+        const slug = hashAt === -1 ? '' : raw.slice(hashAt + 1)
+        const target = filePart === '' ? selected : decodeURIComponent(filePart)
+        if (target === null || target === undefined || target === '') return
+
+        const scrollTo = attempt => {
+          const id = slug === '' ? '' : decodeURIComponent(slug)
+          if (id === '') return
+          const node = typeof document === 'undefined' ? null : document.getElementById(id)
+          if (node !== null && node !== undefined) {
+            try {
+              node.scrollIntoView({ block: 'start' })
+            } catch (error) {
+              /* 老浏览器没有 options 参数，退到无参调用 */
+              try { node.scrollIntoView() } catch (inner) { /* 滚不动就算了 */ }
+            }
+            return
+          }
+          if (attempt < 30) {
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollTo(attempt + 1))
+          }
+        }
+
+        if (target === selected) {
+          scrollTo(0)
+          return
+        }
+        const opened = open(target)
+        if (opened !== null && opened !== undefined && typeof opened.then === 'function') {
+          opened.then(() => {
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scrollTo(0))
+            else scrollTo(0)
+          }).catch(() => { /* open 自己会显示错误 */ })
+        }
+      }, [open, selected])
+
+      /** 把草稿记进缓存，顺带清掉改回原样的那些。 */
+      const remember = useCallback((name, original, text) => {
+        const key = draftKey(project, name)
+        if (key === null) return
+        if (original !== null && text === original.content) DRAFT_CACHE.delete(key)
+        else DRAFT_CACHE.set(key, { doc: original, text })
+      }, [project])
+
+      const dirty = doc !== null && draft !== doc.content
+
+      /**
+       * 把 `draft` 切成块。整篇文档只在草稿变化时切一次，不是每次渲染都切——
+       * 切块要遍历全文，几万字的文档每帧切一遍会明显卡。
+       */
+      const blocks = useMemo(() => docBlocks(draft), [draft])
+      /**
+       * 标题锚点 id 的去重计数，逐块渲染时共享。
+       *
+       * 每个块各自算自己的 slug 的话，两个同名标题会拿到同一个 id——而索引里
+       * 第二个叫 `#核心循环-2`，点它不会有任何反应。
+       *
+       * 每次渲染都新建一个 Map，**不能**用 `useMemo`：计数要跟着这一趟渲染的
+       * 顺序从零开始走，复用同一个 Map 会让第二次渲染从上次留下的计数继续加，
+       * id 变成 `-2`、`-3`……越刷越偏。
+       */
+      const slugCtx = { slugs: new Map() }
+
+      // 「是否正在编辑」的布尔形态。下面几个 effect 的依赖只能写它，不能写
+      // `editing` 对象本身：`commitBlock` 每敲一个字都会换一个新对象，拿它当
+      // 依赖会让监听器每输入一个字符就摘挂一次。
+      const editingActive = editing !== null
+
+      /**
+       * 进入某一块的编辑态，光标放到 `offset`（相对这一块源码）。
+       *
+       * `offset` 缺省时放到块尾——点一段已有文字进入编辑，光标落在末尾比落在
+       * 开头更符合预期（继续往下写，而不是从头改）。
+       */
+      const startEditing = useCallback((index, offset) => {
+        // 索引是派生文件：进编辑态改了也会被下一次保存覆盖掉。后端会拒（409
+        // `docs.index-generated`），但那要等用户敲完字、点保存才告诉他。这里
+        // 直接不进编辑态，顺手说一句为什么。
+        if (selected === DESIGN_INDEX_NAME) {
+          setNotice('索引.md 是自动生成的，改它会被下一次保存覆盖；要改就改对应的文档')
+          return
+        }
+        const block = blocks[index]
+        if (block === undefined) return
+        const text = draft.slice(block.charStart, block.charEnd)
+        const at = offset === undefined ? text.length : Math.max(0, Math.min(offset, text.length))
+        setEditing({ index: index, offset: at })
+        setSelStart(at)
+        setSelEnd(at)
+        setPillAt(null)
+        setPreviewSel({ text: '', at: null })
+      }, [blocks, draft, selected])
+
+      /** 退出编辑态。块已经渲染回去了，光标位置也就没意义了。 */
+      const stopEditing = useCallback(() => {
+        setEditing(null)
+        setSelStart(0)
+        setSelEnd(0)
+        setPillAt(null)
+        // 清掉「上次把光标放进了哪一块」的记录，否则再点回同一块时
+        // `switched` 判定为 false，光标不会被放进去，用户得自己点一下。
+        focusKeyRef.current = null
+      }, [])
+
+      /**
+       * 进编辑态后把光标放到 `editing.offset`。
+       *
+       * 用 effect 而不是 `autoFocus`：autoFocus 只在挂载时生效，而同一块的
+       * textarea 在反复进出编辑态时是复用的，autoFocus 不会再触发。
+       *
+       * **只在「换了一块」时才重设光标。** `commitBlock` 每敲一个字都会产生新的
+       * `editing` 对象（`offset` 跟着变），如果无脑 `setSelectionRange`，每输入
+       * 一个字符都要写一次 DOM 选区——中文输入法在组合过程中被这么插一手会直接
+       * 断掉（拼音打到一半没了）。普通打字时光标本来就由浏览器管着，不需要我们
+       * 插手；只有块切换（点了另一段、回车切出新的下一段、`## ` 让段落变标题后
+       * 块被重新切分）才需要把光标搬过去。
+       *
+       * 高度每次都要跟着内容走：textarea 的 rows 是写死的，块变长时得把高度
+       * 撑开，否则多出来的行被滚出可视区，看着像「打字打丢了」。
+       */
+      useEffect(() => {
+        const node = editorRef.current
+        if (editing === null || node === null || node === undefined) return
+        const switched = focusKeyRef.current !== editing.index
+        focusKeyRef.current = editing.index
+        if (switched) {
+          if (typeof node.focus === 'function') node.focus()
+          if (typeof node.setSelectionRange === 'function') {
+            try {
+              node.setSelectionRange(editing.offset, editing.offset)
+            } catch (error) {
+              /* 光标放不进去就算了，用户自己点一下也能继续 */
+            }
+          }
+        }
+        if (typeof node.scrollHeight === 'number' && node.style !== undefined) {
+          node.style.height = 'auto'
+          node.style.height = node.scrollHeight + 'px'
+        }
+      }, [editing])
+
+      /**
+       * 点文档区外面就退出编辑。
+       *
+       * 判据是 `bodyRef`（正文流 + 胶囊），不是 `flowRef`：胶囊挂在 body 下、
+       * 不在 flow 里，按 flow 判会让「点胶囊引用这段」先失焦——胶囊当场消失，
+       * 用户点了个空。
+       *
+       * 用 `mousedown` 而不是 `click`：失焦要在手指按下的那一刻发生。等 click
+       * 就晚了，如果目标元素本身会因为退出编辑而变样，click 可能根本发不出来。
+       *
+       * 依赖只取 `editingActive` 这个布尔量，不取 `editing` 对象：`editing` 每敲
+       * 一个字都是新对象，那样每输入一个字符就要摘挂一次 document 监听。
+       */
+      useEffect(() => {
+        if (!editingActive) return undefined
+        const onMouseDown = event => {
+          const body = bodyRef.current
+          if (body === null || body === undefined) return
+          const target = event === null || event === undefined ? null : event.target
+          if (target !== null && target !== undefined && typeof body.contains === 'function' && body.contains(target)) return
+          stopEditing()
+        }
+        document.addEventListener('mousedown', onMouseDown)
+        return () => document.removeEventListener('mousedown', onMouseDown)
+      }, [editingActive, stopEditing])
+
+      /**
+       * 块内容变化：把这一块的新源码拼回整篇，并重新定位光标。
+       *
+       * 这里**不**直接退出编辑态。用户敲 `## ` 让这一段变成标题时，块会被重新
+       * 切分，但那仍然是「同一处在编辑」，只是它现在渲染成标题了。把 `editing`
+       * 的 index 换成新的、`offset` 按新块重算，用户接着往下打就行——这正是
+       * Typora 的手感。
+       *
+       * 三种情况的处理：
+       * - 新块还是同一块（kind 没变、边界没动）：原地不动，最常见。
+       * - 块变短/变长但仍是同一块：`offset` 夹进新长度。
+       * - 敲 `## ` 让段落变成标题、或删掉 `-` 让列表变回段落：`kind` 变了，
+       *   块数也可能变了。这时按「新光标位置落在哪一块」重新找，找不到就退出。
+       */
+      const commitBlock = useCallback((index, nextSource, nextOffset) => {
+        const block = blocks[index]
+        if (block === undefined) return
+        const next = draft.slice(0, block.charStart) + nextSource + draft.slice(block.charEnd)
+        setDraft(next)
+        remember(selected, doc, next)
+        setNotice(null)
+        const caret = block.charStart + nextOffset
+        const nextBlocks = docBlocks(next)
+        const hit = blockAtOffset(nextBlocks, caret)
+        if (hit < 0) {
+          setEditing(null)
+          return
+        }
+        const target = nextBlocks[hit]
+        setEditing({ index: hit, offset: Math.max(0, Math.min(caret - target.charStart, target.charEnd - target.charStart)) })
+        setSelStart(Math.max(0, caret - target.charStart))
+        setSelEnd(Math.max(0, caret - target.charStart))
+      }, [blocks, draft, doc, remember, selected])
+
+      /**
+       * 在块之间按回车：把这一块从光标处切开，后半段成为新的一块。
+       *
+       * 这是「在段落中间按回车」最自然的语义——不需要用户先手动插一个空行。
+       * 切开后光标落到新块的开头，继续打字就是新段落。
+       */
+      const splitBlock = useCallback((index, offset) => {
+        const block = blocks[index]
+        if (block === undefined) return
+        const text = draft.slice(block.charStart, block.charEnd)
+        const at = Math.max(0, Math.min(offset, text.length))
+        const head = text.slice(0, at)
+        const tail = text.slice(at)
+        const next = draft.slice(0, block.charStart) + head + '\n\n' + tail + draft.slice(block.charEnd)
+        setDraft(next)
+        remember(selected, doc, next)
+        setNotice(null)
+        // 光标放到新块的开头：`head` + 两个换行之后。
+        const caret = block.charStart + head.length + 2
+        const nextBlocks = docBlocks(next)
+        const hit = blockAtOffset(nextBlocks, caret)
+        if (hit < 0) {
+          setEditing(null)
+          return
+        }
+        const target = nextBlocks[hit]
+        setEditing({ index: hit, offset: Math.max(0, caret - target.charStart) })
+        setSelStart(Math.max(0, caret - target.charStart))
+        setSelEnd(Math.max(0, caret - target.charStart))
+      }, [blocks, draft, doc, remember, selected])
+
+      const save = useCallback(async () => {
+        if (project === null || selected === null || doc === null || saving) return
+        setSaving(true)
+        setSaveError(null)
+        setNotice(null)
+        try {
+          await api('/docs/file', {
+            method: 'POST',
+            body: { project, name: selected, content: draft },
+          })
+          const updated = Object.assign({}, doc, { content: draft, size: draft.length })
+          setDoc(updated)
+          const key = draftKey(project, selected)
+          if (key !== null) DRAFT_CACHE.delete(key)
+          setNotice('已保存')
+          loadList()
+        } catch (error) {
+          setSaveError(error)
+        } finally {
+          setSaving(false)
+        }
+      }, [project, selected, doc, draft, saving, loadList])
+
+      /**
+       * 落定新建：有名字就建，没名字就当作取消。
+       *
+       * 三条入口都走这里——失焦、回车、点列表别处——所以「有名字才算建」这条
+       * 规则只写一遍。
+       *
+       * `namingBusy` 是必需的：失焦和回车常常一起发生（用户按回车后习惯性
+       * 点别处），没有这道闸就会连发两次 `POST /docs/create`，第二次撞重名
+       * 报错，用户看到一条莫名其妙的失败。
+       */
+      /**
+       * 把输入框里的名字归一化成真实文件名。
+       *
+       * 后缀 `.md` 是固定的：输入框里只放名字部分，右边常驻一个 `.md` 标签，
+       * 用户永远不用自己打后缀，也永远删不掉它。但粘贴进来的东西可能是完整的
+       * `战斗设计.md`，所以这里先剥掉尾部后缀再拼一次——否则会得到
+       * `战斗设计.md.md`，服务端倒是会接受，但名字丑且和列表里的其他文件对不上。
+       */
+      const fileNameOf = useCallback((raw) => {
+        const base = raw.trim().replace(/\.md$/i, '').trim()
+        return base === '' ? '' : base + '.md'
+      }, [])
+
+      /**
+       * 落定新建：有名字就建，没名字就当作取消。
+       *
+       * 三条入口都走这里——失焦、回车、点列表别处——所以「有名字才算建」这条
+       * 规则只写一遍。
+       *
+       * `namingBusyRef` 是必需的：失焦和回车常常一起发生（用户按回车后习惯性
+       * 点别处），没有这道闸就会连发两次 `POST /docs/create`，第二次撞重名
+       * 报错，用户看到一条莫名其妙的失败。
+       */
+      const commitNaming = useCallback(async () => {
+        if (namingBusyRef.current) return
+        const name = fileNameOf(newName)
+        if (name === '') {
+          // 空名字失焦 = 取消。文件根本没有创建过，所以不需要删任何东西。
+          setNaming(false)
+          setNewName('')
+          return
+        }
+        if (project === null || creating) return
+        namingBusyRef.current = true
+        setCreating(true)
+        setSaveError(null)
+        setNotice(null)
+        try {
+          await api('/docs/create', { method: 'POST', body: { project, name } })
+          setNewName('')
+          setNaming(false)
+          await loadList()
+          await open(name)
+        } catch (error) {
+          // 失败时留着这一行和已填的名字：重打一遍名字是最没必要的重复劳动。
+          setSaveError(error)
+        } finally {
+          setCreating(false)
+          namingBusyRef.current = false
+        }
+      }, [project, creating, newName, fileNameOf, loadList, open])
+
+      /** 收起新建那一行，清掉填了一半的名字。Esc 走这条。 */
+      const cancelNaming = useCallback(() => {
+        setNaming(false)
+        setNewName('')
+      }, [])
+
+      /**
+       * 给重命名/复制起一个新名字。
+       *
+       * 重命名：`名字 2.md`，重名就继续往上加（`名字 3.md`……），最多试到 99。
+       * 复制：`名字 副本.md`，同样避重。
+       *
+       * 两种都只在**已存在的名字**里找，所以不会撞上列表里没有的文件——但列表
+       * 可能比磁盘旧（每 5 秒才重拉一次），真正的重名由服务端的 `docs.exists`
+       * 兜底，这里只负责给一个大概率能用的默认值。
+       */
+      const uniqueName = useCallback((base, suffixWord) => {
+        const stem = base.replace(/\.md$/i, '')
+        const taken = new Set(listing.entries.map(entry => entry.name.toLowerCase()))
+        for (let sequence = 1; sequence < 100; sequence += 1) {
+          const candidate = sequence === 1
+            ? `${stem}${suffixWord}.md`
+            : `${stem}${suffixWord} ${sequence}.md`
+          if (!taken.has(candidate.toLowerCase())) return candidate
+        }
+        return `${stem}${suffixWord} 99.md`
+      }, [listing])
+
+      /**
+       * 右键点中一行：开始重命名。
+       *
+       * 复用「新建那一行」的那套输入框（`namingRow`），只是初值填成旧名字、
+       * 失焦时走的是 rename 而不是 create。这样两种改名是同一个手感，也不用
+       * 再写一套就地编辑。
+       *
+       * 名字输入框里只放名字部分（`.md` 常驻右边），所以这里要把后缀剥掉。
+       */
+      const startRename = useCallback((name) => {
+        setMenu(null)
+        setConfirmDelete(false)
+        setRenameFrom(name)
+        setNewName(name.replace(/\.md$/i, ''))
+        setNaming(true)
+        setSaveError(null)
+      }, [])
+
+      /**
+       * 重命名提交。名字没变就直接收起，不发请求。
+       *
+       * 换名字后要把「当前打开的是哪一份」跟着改：用户重命名的是正在看的文档，
+       * 重命名完还停在旧名字上的话，下一页轮询就会报 `docs.not-found`。
+       */
+      const commitRename = useCallback(async () => {
+        if (namingBusyRef.current) return
+        const from = renameFrom
+        const to = fileNameOf(newName)
+        if (from === null) return
+        if (to === '' || to === from) {
+          setNaming(false)
+          setNewName('')
+          setRenameFrom(null)
+          return
+        }
+        if (project === null || creating) return
+        namingBusyRef.current = true
+        setCreating(true)
+        setSaveError(null)
+        setNotice(null)
+        try {
+          await api('/docs/rename', { method: 'POST', body: { project, from, to } })
+          setNaming(false)
+          setNewName('')
+          setRenameFrom(null)
+          // 草稿缓存跟着搬家，否则改名后未保存的改动会凭空消失。
+          const oldKey = draftKey(project, from)
+          const oldDraft = oldKey === null ? undefined : DRAFT_CACHE.get(oldKey)
+          if (oldKey !== null) DRAFT_CACHE.delete(oldKey)
+          if (oldDraft !== undefined) {
+            const newKey = draftKey(project, to)
+            if (newKey !== null) DRAFT_CACHE.set(newKey, oldDraft)
+          }
+          if (selected === from) setSelected(to)
+          await loadList()
+        } catch (error) {
+          setSaveError(error)
+        } finally {
+          setCreating(false)
+          namingBusyRef.current = false
+        }
+      }, [project, creating, renameFrom, newName, fileNameOf, selected, loadList])
+
+      /**
+       * 复制一份。默认名是 `名字 副本.md`，重名就往上加号。
+       *
+       * 复制完不自动打开副本：用户复制通常是想「保留现在这份、另起一份改」，
+       * 自动跳过去会把他从正在编辑的地方拽走。列表里多出一行、点一下就进去。
+       */
+      const copyOne = useCallback(async (name) => {
+        setMenu(null)
+        if (project === null) return
+        const to = uniqueName(name, ' 副本')
+        setSaveError(null)
+        setNotice(null)
+        try {
+          await api('/docs/copy', { method: 'POST', body: { project, from: name, to } })
+          setNotice(`已复制为 ${to}`)
+          await loadList()
+        } catch (error) {
+          setSaveError(error)
+        }
+      }, [project, uniqueName, loadList])
+
+      /**
+       * 粘贴：把剪贴板里记下的那份文档复制成一个新名字。
+       *
+       * 名字每次都比上一次多一号（`设计文档 副本.md` → `设计文档 副本 2.md`），
+       * 因为剪贴板里存的是**名字**而不是内容——粘贴两次就该得到两份副本。
+       */
+      const pasteOne = useCallback(async () => {
+        setMenu(null)
+        if (project === null || clipboard === null) return
+        const to = uniqueName(clipboard, ' 副本')
+        setSaveError(null)
+        setNotice(null)
+        try {
+          await api('/docs/copy', { method: 'POST', body: { project, from: clipboard, to } })
+          setNotice(`已粘贴为 ${to}`)
+          await loadList()
+        } catch (error) {
+          setSaveError(error)
+        }
+      }, [project, clipboard, uniqueName, loadList])
+
+      /** 右键：记下坐标和被点中的名字（空白处为 null），并收起其他浮层。 */
+      const openMenu = useCallback((event, name) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const x = typeof event.clientX === 'number' ? event.clientX : 0
+        const y = typeof event.clientY === 'number' ? event.clientY : 0
+        setMenu({ x, y, name })
+        setConfirmDelete(false)
+      }, [])
+
+      /** 关菜单。点菜单外面、按 Esc、选完任意一项都走这条。 */
+      const closeMenu = useCallback(() => setMenu(null), [])
+
+      // 菜单开着的时候：点别处 / 按 Esc / 滚动，都收起。挂在 document 上是因为
+      // 点击可能落在菜单和列表之外（比如正文区），列表自身的 onClick 收不到。
+      useEffect(() => {
+        if (menu === null) return undefined
+        const onDown = () => setMenu(null)
+        const onKey = event => {
+          if (event.key === 'Escape') setMenu(null)
+        }
+        document.addEventListener('mousedown', onDown)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDown)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [menu])
+
+      const remove = useCallback(async () => {
+        if (project === null || selected === null) return
+        try {
+          await api('/docs/delete', { method: 'POST', body: { project, name: selected } })
+          const key = draftKey(project, selected)
+          if (key !== null) DRAFT_CACHE.delete(key)
+          setSelected(null)
+          setDoc(null)
+          setDraft('')
+          setConfirmDelete(false)
+          setNotice(null)
+          await loadList()
+        } catch (error) {
+          setSaveError(error)
+          setConfirmDelete(false)
+        }
+      }, [project, selected, loadList])
+
+      // Ctrl+S / Cmd+S 保存。挂在 document 上而不是 textarea 上：焦点在编辑框
+      // 之外时用户也会按这个组合，而浏览器的「保存网页」对话框一旦弹出来就很烦。
+      useEffect(() => {
+        if (selected === null || doc === null) return undefined
+        const onKeyDown = event => {
+          if ((event.ctrlKey || event.metaKey) && (event.key === 's' || event.key === 'S')) {
+            event.preventDefault()
+            save()
+          }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [selected, doc, save])
+
+      // 离开页面前提醒：只提醒真正改过的那一份。
+      useEffect(() => {
+        if (typeof window === 'undefined') return undefined
+        const onBeforeUnload = event => {
+          if (!dirty) return undefined
+          event.preventDefault()
+          event.returnValue = ''
+          return ''
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
+        return () => window.removeEventListener('beforeunload', onBeforeUnload)
+      }, [dirty])
+
+      // 目录还不存在时自己去建，不再让用户点一下。
+      //
+      // 之前这里是「创建文档目录」按钮，理由是「已有项目里这个目录属于用户，悄悄创建
+      // 会让他看到一个没打算有的文件夹」。但整个文档页就是为了这个目录存在的：用户
+      // 打开这一页，本身就是想写设计文档。真正需要防的是**替他决定文件名**，所以这里
+      // 只建空目录，一份文档都不写，列表随即变成「（还没有文档）」。
+      //
+      // `ensured` 记的是「这个项目已经试过」而不是「成功了」：建目录失败时（只读盘、
+      // 权限不足）不能每个渲染都重试一遍，那会变成一串失败请求。
+      //
+      // 这个 hook 必须排在下面三个提前 return **之前**：React 按调用顺序对号入座，
+      // 放在 return 后面会让「没选项目」和「选了项目」两种渲染的 hook 数量不一样，
+      // 直接炸 React #310。
+      const ensured = React.useRef(null)
+      useEffect(() => {
+        if (project === null || listing === null) return undefined
+        if (listing.exists === true) return undefined
+        if (ensured.current === project) return undefined
+        ensured.current = project
+        let alive = true
+        api('/docs/ensure', { method: 'POST', body: { project } })
+          .then(data => { if (alive) { setListing(data); setListError(null) } })
+          .catch(error => { if (alive) setSaveError(error) })
+        return () => { alive = false }
+      }, [project, listing])
+
+      if (project === null) {
+        return h('div', { className: 'cw-docs-empty' },
+          h('div', { className: 'cw-empty' }, '还没有选择项目。先在「游戏」页选一个 Cocos 项目。'))
+      }
+
+      if (listError !== null) {
+        return h('div', { className: 'cw-docs-empty' }, h(ErrorBar, { error: listError }))
+      }
+
+      if (listing === null) {
+        return h('div', { className: 'cw-docs-empty' }, h('div', { className: 'cw-empty' }, '加载中…'))
+      }
+
+      // 自动创建失败时的兜底：说明发生了什么，并留一个重试按钮。
+      if (listing.exists !== true) {
+        return h('div', { className: 'cw-docs-empty' },
+          h('div', null,
+            h('div', { className: 'cw-empty', style: { marginBottom: '10px' } },
+              seeding ? '正在创建 game-design/ 目录…' : '没能创建 game-design/ 目录。'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              disabled: seeding,
+              onClick: () => {
+                ensured.current = null
+                setSeeding(true)
+                setSaveError(null)
+                api('/docs/ensure', { method: 'POST', body: { project } })
+                  .then(data => { setListing(data); setListError(null) })
+                  .catch(error => setSaveError(error))
+                  .then(() => setSeeding(false))
+              },
+            }, seeding ? '创建中…' : '重试'),
+            saveError !== null ? h(ErrorBar, { error: saveError }) : null,
+          ))
+      }
+
+      // 新建 / 重命名共用的那一行输入框。
+      //
+      // 形状刻意做成和普通列表项一样（`cw-docs-item` 那套内边距/圆角），只是把
+      // 文件名换成一个铺满的输入框——用户看到的是「列表里多了一行，正在等你
+      // 起名字」，而不是「弹出了一个要填的表单」。
+      //
+      // 后缀 `.md` 常驻在输入框右边，只读：用户只填名字，后缀永远在、删不掉。
+      // 这样既不用记住「要带后缀」，也不会得到 `设计.md.md`。
+      //
+      // 失焦即定去留：新建时「有名字就建，空名字就消失」，重命名时「名字变了就
+      // 改，没变就收起」。回车走同一条路（`namingBusyRef` 闸保证连发只提交一次），
+      // Esc 直接取消。
+      const submitName = renameFrom === null ? commitNaming : commitRename
+      const namingRow = h('div', { key: '__naming__', className: 'cw-docs-item cw-docs-item-naming' },
+        h('input', {
+          className: 'cw-docs-nameinput',
+          type: 'text',
+          placeholder: '文档名',
+          value: newName,
+          autoFocus: true,
+          'aria-label': renameFrom === null ? '新文档名' : '重命名文档',
+          'data-docs-new-input': 'open',
+          onChange: event => setNewName(event.target.value),
+          onBlur: () => { submitName() },
+          onKeyDown: event => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              submitName()
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              // 先收掉这一行再让输入框失焦，否则 blur 会接着触发一次提交。
+              cancelNaming()
+              setRenameFrom(null)
+            }
+          },
+        }),
+        // 后缀不是输入框的一部分：它是这一行的固定结尾，和旁边的文件名同一套
+        // 字号颜色。做成输入框里预先填好的文字的话，用户得先删掉它才能改名，
+        // 光标位置也容易落在后缀前面。
+        h('span', { className: 'cw-docs-suffix', 'aria-hidden': 'true' }, '.md'),
+        )
+
+      // 列表行。右键弹菜单，菜单内容由 `openMenu` 记下的名字决定。
+      //
+      // 正在重命名的那一行**就地**换成输入框（不是跳到列表顶上）：改名字的时候
+      // 眼睛盯着的是原来那一行，把它挪走会让人以为自己点错了文件。
+      //
+      // `索引.md` 排在列表末尾并带一个「自动」角标：它不是用户写的文档，是其余
+      // 文档的投影。放最前面会让人以为它是主文档、第一眼就去点它。
+      const sorted = listing.entries.slice().sort((a, b) => {
+        const ai = a.name === DESIGN_INDEX_NAME ? 1 : 0
+        const bi = b.name === DESIGN_INDEX_NAME ? 1 : 0
+        if (ai !== bi) return ai - bi
+        return 0
+      })
+      const items = sorted.map(entry => {
+        if (naming && renameFrom === entry.name) {
+          return h('div', { key: entry.name, className: 'cw-docs-item-slot' }, namingRow)
+        }
+        const generated = entry.name === DESIGN_INDEX_NAME
+        return h('button', {
+          key: entry.name,
+          type: 'button',
+          className: selected === entry.name ? 'cw-docs-item cw-docs-item-on' : 'cw-docs-item',
+          title: generated
+            ? '索引.md —— 由其余文档自动生成，每次保存都会重写'
+            : entry.name,
+          'data-docs-generated': generated ? 'index' : undefined,
+          onClick: () => open(entry.name),
+          onContextMenu: event => openMenu(event, entry.name),
+        },
+        h('span', { className: 'cw-docs-name' }, entry.name),
+        generated ? h('span', { className: 'cw-docs-auto', title: '自动生成' }, '自动') : null,
+        selected === entry.name && dirty ? h('span', { className: 'cw-docs-dot', title: '未保存' }) : null,
+        )
+      })
+
+      const left = h('div', { className: 'cw-docs-list' },
+        h('div', { className: 'cw-docs-list-head' },
+          h('span', { className: 'cw-hint' }, 'game-design/'),
+          h('span', { className: 'cw-spacer' }),
+          // 只留「新建」。列表每 5 秒自己重拉（DOCS_POLL_MS），不需要手动刷新；
+          // 多一个按钮反而让人以为列表不会自己更新。
+          h('button', {
+            className: 'cw-btn cw-btn-sm',
+            type: 'button',
+            title: '新建一份文档',
+            'data-docs-new': 'open',
+            disabled: creating,
+            onClick: () => {
+              setNaming(true)
+              setNewName('')
+              setSaveError(null)
+            },
+          }, '新建'),
+        ),
+        // 空白处右键 = 只有「粘贴」。挂在列表容器上而不是整个左栏：标题栏
+        // （`game-design/` 和「新建」）上右键弹粘贴菜单没有意义。
+        h('div', {
+          className: 'cw-docs-items',
+          onContextMenu: event => openMenu(event, null),
+        },
+          // 新建那一行只在**新建**时出现在列表顶上；重命名是就地换行（见 items）。
+          naming && renameFrom === null ? namingRow : null,
+          items.length === 0
+            ? h('div', { className: 'cw-empty', style: { padding: '10px 6px' } }, '（还没有文档）')
+            : items,
+        ),
+      )
+
+      // 右键菜单。`position: fixed` + 视口坐标：用相对列表的坐标会被列表的
+      // `overflow: auto` 裁掉一半，而菜单是要盖在正文上的。
+      //
+      // 两种内容：点中一行是文件操作，点空白处是「新建」「粘贴」。
+      // 粘贴项在剪贴板为空时禁用——点了没反应比灰着更让人困惑。
+      // 「新建」也放进来：新建是列表级动作，跟空白处右键的心智一致。
+      //
+      // `onMouseDown` 里 `stopPropagation`：外面那个「点别处就关」的监听挂在
+      // document 上，不拦的话菜单会在自己的点击到达之前先被关掉。
+      const menuNode = menu === null ? null : h('div', {
+        className: 'cw-menu',
+        style: { left: menu.x + 'px', top: menu.y + 'px' },
+        onMouseDown: event => event.stopPropagation(),
+        onContextMenu: event => event.preventDefault(),
+      },
+      menu.name === null
+        ? [
+          h('button', {
+            key: 'create',
+            className: 'cw-menu-item',
+            type: 'button',
+            onClick: () => {
+              setMenu(null)
+              setRenameFrom(null)
+              setNaming(true)
+              setNewName('')
+              setSaveError(null)
+            },
+          }, '新建'),
+          h('button', {
+            key: 'paste',
+            className: 'cw-menu-item',
+            type: 'button',
+            disabled: clipboard === null,
+            title: clipboard === null ? '还没有复制任何文档' : `粘贴「${clipboard}」的副本`,
+            onClick: () => pasteOne(),
+          }, '粘贴'),
+        ]
+        : [
+          // 「引用到对话」排在最前面：它是这一行唯一一个**不修改**文件的动作，
+          // 也是右键菜单里最常用的那个（其余三个都是破坏性或低频操作）。
+          h('button', {
+            key: 'quote',
+            className: 'cw-menu-item',
+            type: 'button',
+            title: '把这份文档作为引用放进对话输入框',
+            'data-docs-quote': menu.name,
+            onClick: () => quoteDoc(menu.name),
+          }, '引用到对话'),
+          h('button', {
+            key: 'rename',
+            className: 'cw-menu-item',
+            type: 'button',
+            onClick: () => startRename(menu.name),
+          }, '重命名'),
+          h('button', {
+            key: 'copy',
+            className: 'cw-menu-item',
+            type: 'button',
+            onClick: () => { setClipboard(menu.name); setMenu(null); setNotice(`已复制 ${menu.name}`) },
+          }, '复制'),
+          h('button', {
+            key: 'delete',
+            className: 'cw-menu-item cw-menu-item-danger',
+            type: 'button',
+            onClick: () => {
+              // 删除走已有的确认条，不在这里直接删：右键菜单点歪一格就把文档
+              // 删掉的风险太高，而确认条本来就在工具栏下面。
+              setMenu(null)
+              open(menu.name)
+              setConfirmDelete(true)
+            },
+          }, '删除'),
+        ],
+      )
+
+      // 选中的原文与所在小节。两个按钮都吃这一份，所以在渲染前算一次。
+      //
+      // 块内编辑时用 textarea 的 selectionStart/End；渲染态没有 textarea，改用
+      // 浏览器真实选区（`previewSel` 由 `onMouseUp` 从 DOM Selection 读出来）。
+      // 两种都给 `selText` 和 `selCaret`——后者是「选区末尾在原文里的偏移」，
+      // 只有块内编辑算得出来（渲染态对不上原文下标），所以渲染态下
+      // `selCaret` 为 null，`nearestHeading` 退到全文第一处匹配。
+      const selText = editing !== null
+        ? (selEnd > selStart ? draft.slice(selStart, selEnd) : '')
+        : previewSel.text
+      const selCaret = editing !== null ? selStart : null
+      const hasSelection = selText.trim() !== ''
+      const selectedText = hasSelection ? selText : ''
+      const selHeading = hasSelection ? nearestHeading(draft, selCaret) : ''
+      // 胶囊在有选区、且确实有输入框可交的时候出现。两种形态都算——渲染态是用户
+      // 读文档的地方，恰恰是最想「把这段引用给 agent」的时候。
+      const showPill = hasSelection && prompt !== null
+      // 坐标来源按形态分：块内编辑是 `measurePill` 的行号估算，渲染态是
+      // `readPreviewSelection` 用 Range 量到的真实矩形。两边都是相对正文容器的。
+      const pillPos = editing !== null ? pillAt : previewSel.at
+
+      /**
+       * 把选区交出去：先试引用，不行就退到剪贴板。
+       *
+       * `insertQuote` 只在输入框处于 plain 相位、且没有别的引用块时接受，被拒是常态
+       * 而不是故障。这里刻意**不**降级到 `setDraft`：那会把用户已经写了一半的消息
+       * 整段替换掉，而 `PromptButton` 宁可复制到剪贴板也不覆盖。第二级只有复制。
+       *
+       * 也不用 `prompt.useInput`：那是 `useSyncExternalStore`，只能在组件顶层调用，
+       * 放进事件处理器就违反了 hook 规则。
+       */
+      /**
+       * 把一段引用交出去：先试引用，不行就退到剪贴板。
+       *
+       * `insertQuote` 只在输入框处于 plain 相位、且没有别的引用块时接受，被拒是常态
+       * 而不是故障。这里刻意**不**降级到 `setDraft`：那会把用户已经写了一半的消息
+       * 整段替换掉，而 `PromptButton` 宁可复制到剪贴板也不覆盖。第二级只有复制。
+       *
+       * 也不用 `prompt.useInput`：那是 `useSyncExternalStore`，只能在组件顶层调用，
+       * 放进事件处理器就违反了 hook 规则。
+       *
+       * @param text - 要放进输入框的提示词正文。
+       * @param meta - 引用块在输入框里显示成什么：`{ label, title, detail, body }`。
+       */
+      const quoteInto = async (text, meta) => {
+        const actions = prompt === null ? null : prompt.inputActions
+        if (actions !== null && actions !== undefined && typeof actions.insertQuote === 'function') {
+          try {
+            const inserted = actions.insertQuote(text, meta)
+            if (inserted === true) {
+              setNotice('已放进输入框')
+              return
+            }
+          } catch (error) {
+            /* 落到剪贴板 */
+          }
+        }
+        const copied = await copyText(text)
+        setNotice(copied
+          ? '输入框里有别的内容，引用已复制到剪贴板，请粘贴进输入框'
+          : '没能写进输入框，请手动复制下面的文字')
+      }
+
+      /** 选中一段文字时的引用：元信息全部来自当前选区。 */
+      const handOff = async text => {
+        await quoteInto(text, {
+          label: selected,
+          title: selected,
+          detail: selHeading === '' ? '' : selHeading,
+          body: selectedText,
+        })
+      }
+
+      /**
+       * 右键菜单里的「引用到对话」：把整份文档交给 agent。
+       *
+       * 为什么需要它：胶囊只能引用**选中的一段**，而用户经常想说的是「这份文档你
+       * 整体看一下」。以前他得自己打开文档、全选、再点胶囊，或者干脆在对话里手打
+       * 「去看 game-design/战斗设计.md」——后者让 agent 多花一次读文件的时间，也
+       * 让用户不确定它读的到底是哪一份。
+       *
+       * 正文按需现读：列表里那一行只有文件名和大小，没有内容。已经打开的那一份
+       * 直接用草稿（包含未保存的改动，这才是用户眼前看到的东西）；没打开的才去
+       * 请求。请求失败就退回「只给路径」——让 agent 自己去读，总比什么都不发生强。
+       */
+      const quoteDoc = async name => {
+        setMenu(null)
+        if (project === null) return
+        const isOpen = selected === name && doc !== null
+        let body = isOpen ? draft : ''
+        let where = isOpen ? docLocation(doc, name) : 'game-design/' + name
+        if (!isOpen) {
+          try {
+            const data = await api('/docs/file?project=' + encodeURIComponent(project) + '&name=' + encodeURIComponent(name))
+            body = typeof data.content === 'string' ? data.content : ''
+            where = docLocation(data, name)
+          } catch (error) {
+            setNotice('读不到这份文档，只把路径放进输入框')
+          }
+        }
+        const text = buildDocQuotePrompt({ where, docName: name, heading: '', body })
+        await quoteInto(text, {
+          label: name,
+          title: name,
+          detail: '整份文档',
+          body: body.trim() === '' ? '（空文档）' : body,
+        })
+      }
+
+      /**
+       * 用完就把选区清掉。
+       *
+       * 不清的话胶囊会赖在原处：点击本身不会触发 `onSelect`/`onMouseUp`，
+       * 两种形态的选区状态都还留着，用户会以为「点了没反应」。宿主那个
+       * `@deepseek-ai/dsh-message-quotes` 也是点完就 `clearSelection()`。
+       *
+       * 渲染态还要额外清浏览器选区——否则高亮还在，看着像没点过。
+       */
+      const clearSelection = () => {
+        setSelStart(0)
+        setSelEnd(0)
+        setPillAt(null)
+        setPreviewSel({ text: '', at: null })
+        try {
+          const selection = typeof window === 'undefined' ? null : window.getSelection()
+          if (selection !== null && selection !== undefined && typeof selection.removeAllRanges === 'function') {
+            selection.removeAllRanges()
+          }
+        } catch (error) {
+          /* 清不掉就算了，胶囊已经收起来了 */
+        }
+      }
+
+      let right
+      if (selected === null) {
+        // 空状态：一份文档都没有，或者一份都没打开。给一条正路——让 agent 按 skill 的
+        // 访谈流程写一份，而不是让人对着空白页自己想。目录里已经有文档时这句改成
+        // 「选一份」，免得用户以为必须先让 agent 写。
+        right = h('div', { className: 'cw-docs-empty' },
+          h('div', { style: { maxWidth: '320px' } },
+            h('div', { className: 'cw-empty', style: { marginBottom: '10px' } },
+              listing.entries.length === 0
+                ? 'game-design/ 还是空的。'
+                : '选左边的一份文档看内容，或者新建一份。'),
+            prompt === null
+              ? null
+              : h(PromptButton, Object.assign({}, prompt, {
+                compact: true,
+                label: '让 agent 帮我写设计文档',
+                title: '生成一段提示词放进输入框，不自动发送',
+                marker: { 'data-design-doc-prompt': 'new' },
+                note: listing.entries.length === 0
+                  ? '会让 agent 先问清玩法，再按访谈结果写进一份新文档。'
+                  : null,
+                code: 'design-doc',
+                appliedMessage: '提示词已放进输入框，可以编辑后发送。',
+                build: () => buildDesignDocPrompt({
+                  where: docLocation(null, '设计文档.md'),
+                  docName: '设计文档.md',
+                  hasContent: false,
+                }),
+              })),
+          ))
+      } else if (docError !== null) {
+        right = h('div', { className: 'cw-docs-empty' }, h(ErrorBar, { error: docError }))
+      } else if (doc === null) {
+        right = h('div', { className: 'cw-docs-empty' }, h('div', { className: 'cw-empty' }, '加载中…'))
+      } else {
+        right = h('div', { className: 'cw-docs-main' },
+          h('div', { className: 'cw-docs-toolbar' },
+            h('span', { className: 'cw-docs-title', title: selected }, selected),
+            dirty ? h('span', { className: 'cw-docs-dot', title: '未保存' }) : null,
+            notice !== null ? h('span', { className: 'cw-hint' }, notice) : null,
+            h('span', { className: 'cw-spacer' }),
+            h('button', {
+              className: 'cw-btn cw-btn-sm' + (dirty ? ' cw-btn-run' : ''),
+              type: 'button',
+              disabled: !dirty || saving,
+              title: '保存（Ctrl+S）',
+              onClick: () => save(),
+            }, saving ? '保存中…' : '保存'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              title: '删除这份文档',
+              onClick: () => setConfirmDelete(true),
+            }, '删除'),
+          ),
+          saveError !== null ? h('div', { style: { padding: '0 8px' } }, h(ErrorBar, { error: saveError })) : null,
+          confirmDelete
+            ? h('div', { className: 'cw-row', style: { padding: '6px 8px', gap: '6px' } },
+              h('span', { className: 'cw-hint' }, '确定删除 ' + selected + '？原内容会留在 game-design/.backup/。'),
+              h('span', { className: 'cw-spacer' }),
+              h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: () => setConfirmDelete(false) }, '取消'),
+              h('button', { className: 'cw-btn cw-btn-sm cw-btn-run', type: 'button', onClick: () => remove() }, '确定删除'),
+            )
+            : null,
+          // 正文区：整篇是一个「块级混合编辑器」——默认全部渲染，点哪一块就在
+          // 哪一块里改源码，光标移开就渲染回去。没有编辑/预览两种模式。
+          //
+          // 为什么按块切、而不是整篇一个 contenteditable：整篇可编辑的话，浏览器
+          // 会往 DOM 里塞它自己的标签（`<b>`、`<font>`、`<div>`），Markdown 源码
+          // 一旦被浏览器改写就再也拼不回来。按块切之后，编辑中的块永远是一个纯
+          // textarea，源码就是字符串，完全不经过浏览器的富文本管线。
+          h('div', { className: 'cw-docs-body', ref: bodyRef },
+            h('div', {
+              className: 'cw-docs-flow cw-md',
+              ref: flowRef,
+              // 渲染态下的选区读法与原来的预览一致：渲染出来的是真 DOM，没有
+              // textarea 的 selectionStart 可读，只能现读 window.getSelection()。
+              //
+              // 用 mouseup 而不是 selectionchange：后者在拖动过程中每动一下就触发，
+              // 胶囊会跟着抖。mouseup 是「手松开」那一刻，正是该出现的时候。
+              // keyup 补键盘选择（Shift+方向键）。
+              onMouseUp: () => {
+                if (editing !== null) return
+                setPreviewSel(readPreviewSelection(flowRef.current, bodyRef.current))
+              },
+              onKeyUp: () => {
+                if (editing !== null) return
+                setPreviewSel(readPreviewSelection(flowRef.current, bodyRef.current))
+              },
+              // 面板内的文档互链：`文件.md#小节`、`文件.md`、`#小节`。
+              //
+              // 这三种都不该交给浏览器——`target="_blank"` 会去开一个 404 页，
+              // `#小节` 会去改宿主的 URL hash。所以在这里拦下来，换成「切到那份
+              // 文档、滚到那一节」。索引页的链接全靠这一条才点得动。
+              //
+              // 外链（http/https）不受影响：`isSafeMarkdownUrl` 只放行三种 scheme，
+              // 而这里只处理没有 scheme 的相对地址，剩下的照旧走浏览器。
+              onClickCapture: event => {
+                if (editing !== null) return
+                const target = event.target
+                const anchor = target !== null && target !== undefined && typeof target.closest === 'function'
+                  ? target.closest('a')
+                  : null
+                if (anchor === null || anchor === undefined) return
+                const href = anchor.getAttribute('href')
+                if (href === null || href === undefined || href === '') return
+                if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return
+                event.preventDefault()
+                event.stopPropagation()
+                jumpToDocLink(href)
+              },
+            },
+              // 空文档：整篇没有内容时给一个可点的落点。`docBlocks('')` 会返回
+              // 一个空行块，但那个块只有一行高、还不可见，不如给一块明显的区域。
+              draft.trim() === '' && editing === null
+                ? h('div', {
+                  className: 'cw-docs-placeholder',
+                  onClick: () => startEditing(0, 0),
+                }, '（空文档，点这里开始写）')
+                : null,
+              blocks.map((block, index) => {
+                // 块级渲染也要共享标题去重计数：文档页是逐块渲染的，不共享的话
+                // 两个「核心循环」会拿到同一个 id，索引里的 `#核心循环-2` 就点不到。
+                // 放在 map 外面算一次，见下方 `slugCtx`。
+                // 正在编辑的块：渲染成一个 textarea，样式尽量贴近渲染结果。
+                // 其余块正常渲染，点了就切进来。
+                if (editing !== null && editing.index === index) {
+                  const source = draft.slice(block.charStart, block.charEnd)
+                  // 按这一块**此刻**的 kind 套排版：敲下 `## ` 后重新切块得到的
+                  // kind 立刻是 heading，于是这一块当场变成标题的字号字重。
+                  const kindClass = block.kind === 'heading'
+                    ? ' cw-docs-blockeditor-h' + (/^\s{0,3}(#{1,4})/.exec(source) || ['', '#'])[1].length
+                    : block.kind === 'quote' ? ' cw-docs-blockeditor-quote'
+                      : block.kind === 'code' ? ' cw-docs-blockeditor-code'
+                        : block.kind === 'list' ? ' cw-docs-blockeditor-list'
+                          : ''
+                  return h('div', { key: 'blk-' + index, className: 'cw-docs-slot cw-docs-slot-editing' },
+                    h('textarea', {
+                      className: 'cw-docs-blockeditor' + kindClass,
+                      ref: editorRef,
+                      value: source,
+                      spellCheck: false,
+                      'aria-label': '正在编辑这一段',
+                      // 进编辑态就把光标放到位。`useEffect` 而不是 autoFocus：
+                      // autoFocus 只在挂载时生效，而同一块反复进出编辑态时
+                      // textarea 是复用的，autoFocus 不会再触发。
+                      onChange: event => {
+                        const target = event.currentTarget
+                        commitBlock(index, target.value, target.selectionStart)
+                      },
+                      // 选区变化就记下来：`select` 覆盖键盘选择、鼠标拖选和
+                      // shift+方向键，但不覆盖「光标只是移动」的情况——那时选区
+                      // 塌缩，正好该把胶囊收起来。
+                      //
+                      // 刻意不在 blur 时清空：点胶囊会先让 textarea 失焦，清空
+                      // 就等于「一按按钮选区就没了」。
+                      // 取 `currentTarget` 而不是 `target`：React 的 select 事件
+                      // 会冒泡，`target` 有可能是 document。
+                      onSelect: event => {
+                        const target = event.currentTarget
+                        setSelStart(target.selectionStart)
+                        setSelEnd(target.selectionEnd)
+                        setPillAt(measurePill(target, target.value, target.selectionEnd, bodyRef.current))
+                      },
+                      onScroll: event => {
+                        const target = event.currentTarget
+                        if (selEnd > selStart) {
+                          setPillAt(measurePill(target, target.value, target.selectionEnd, bodyRef.current))
+                        }
+                      },
+                      // 回车在块中间就切开这一块；在块尾就新建一个空块。
+                      // `Shift+Enter` 插软换行（同一块内换行）。
+                      //
+                      // 用 `onKeyDown` 而不是 `onChange` 里检测换行：后者拿不到
+                      // 「用户是想分块还是想换行」，而 Enter 与 Shift+Enter 的
+                      // 区别只有按键事件知道。
+                      onKeyDown: event => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          stopEditing()
+                          return
+                        }
+                        if (event.key !== 'Enter' || event.shiftKey) return
+                        event.preventDefault()
+                        splitBlock(index, event.currentTarget.selectionStart)
+                      },
+                    }),
+                  )
+                }
+                const node = renderBlock(block, slugCtx)
+                if (node === null) {
+                  // 空行块：渲染成一个细的可点条。不给高度的话它既看不见也点不到，
+                  // 用户就没法在段落之间插入新内容。
+                  return h('div', {
+                    key: 'blk-' + index,
+                    className: 'cw-docs-slot cw-docs-slot-blank',
+                    onClick: () => startEditing(index, 0),
+                  })
+                }
+                return h('div', {
+                  key: 'blk-' + index,
+                  className: 'cw-docs-slot',
+                  onClick: event => {
+                    // 点块内任何位置都进编辑态。`offset` 用 0（块首）还是块尾，
+                    // 取决于点的是不是这一块的「空白区域」——但算字符偏移需要
+                    // 把点击位置映射到源码，浏览器只给了渲染后的坐标，做不准。
+                    // 退到块尾：读文档时点一段，最常见的意图是「在这段后面接着写」。
+                    if (typeof window !== 'undefined' && window.getSelection) {
+                      const selection = window.getSelection()
+                      // 用户正在拖选文字时不抢焦点：那是想引用这一段，不是想改它。
+                      if (selection !== null && selection !== undefined
+                        && String(selection.toString()).trim() !== '') return
+                    }
+                    event.preventDefault()
+                    startEditing(index, draft.slice(block.charStart, block.charEnd).length)
+                  },
+                }, node)
+              })),
+            // 胶囊挂在选中文字的下方，两种形态都出现。
+            // 没有输入框可交（prompt 为 null）时不出现——不是禁用：禁用的胶囊
+            // 会让人以为「还没准备好」，而它永远不会准备好。
+            showPill
+              ? h('div', {
+                className: 'cw-quote-anchor' + (pillPos === null ? ' cw-quote-anchor-fallback' : ''),
+                style: pillPos === null ? undefined : { top: pillPos.top + 'px', left: pillPos.left + 'px' },
+              },
+              h('button', {
+                className: 'cw-quote-pill',
+                type: 'button',
+                title: '把选中的这段作为引用放进输入框',
+                'data-quote-doc': selected,
+                onPointerDown: event => { event.preventDefault() },
+                onClick: () => {
+                  handOff(quoteBlock(selectedText))
+                  clearSelection()
+                },
+              }, '引用文本'),
+              h('button', {
+                className: 'cw-quote-pill',
+                type: 'button',
+                title: '引用这段，并让 agent 只补充这一节',
+                'data-quote-doc-supplement': selected,
+                onPointerDown: event => { event.preventDefault() },
+                onClick: () => {
+                  handOff(buildDocSupplementPrompt({
+                    where: docLocation(doc, selected),
+                    heading: selHeading,
+                    excerpt: selectedText,
+                  }))
+                  clearSelection()
+                },
+              }, '让 agent 补充'),
+              )
+              : null,
+          ),
+        )
+      }
+
+      // 菜单挂在最外层而不是列表里：列表有 `overflow: auto`，`position: fixed`
+      // 的子元素在滚动容器里定位仍然是相对视口，但会被裁掉——放到外面最稳。
+      return h('div', { className: 'cw-docs' }, left, right, menuNode)
     }
 
     // -----------------------------------------------------------------------

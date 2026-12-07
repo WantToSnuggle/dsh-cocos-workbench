@@ -239,6 +239,20 @@ try {
       created.text.includes('assets layout:') && SKELETON_COMMON.every((dir) => created.text.includes(dir)),
       created.text.split('\n').find((line) => line.startsWith('assets layout:'))?.slice(0, 160),
     )
+    // 设计文档目录与 assets/ 平级、不在里面：放在 assets/ 里会被资源库接管，每个 .md
+    // 都会生成 .meta，还可能被打进构建包。
+    const designDir = join(freshProject, 'game-design')
+    const designDoc = join(designDir, '设计文档.md')
+    check(
+      'fresh: the design-doc folder sits beside assets/ and holds the template',
+      existsSync(designDir) && existsSync(designDoc) && !existsSync(join(freshProject, 'assets', 'game-design')),
+      `dir=${existsSync(designDir)} doc=${existsSync(designDoc)}`,
+    )
+    check(
+      'fresh: the summary names the design-doc folder',
+      created.text.includes('design docs:') && created.text.includes('game-design'),
+      created.text.split('\n').find((line) => line.startsWith('design docs:'))?.slice(0, 160),
+    )
     check(
       'fresh: the CLI wrote package.json',
       existsSync(join(freshProject, 'package.json'))

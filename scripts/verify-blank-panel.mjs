@@ -59,7 +59,8 @@
  * The bundle cannot be imported: it calls `window.__ModuleLoader__.load` at
  * module scope and `require('react')` only resolves inside a booted page. This
  * script therefore supplies a small React stand-in (the bundle uses only
- * `createElement`, `useState`, `useEffect`, `useCallback`, `useRef` and `Component`) plus
+ * `createElement`, `useState`, `useEffect`, `useCallback`, `useMemo`, `useRef`
+ * and `Component`) plus
  * a `fetch` that answers with the real `/state` envelope. Nothing here touches
  * the network, the filesystem outside the repo, or a GUI.
  *
@@ -128,6 +129,9 @@ function releaseRuntime(runtime) {
 }
 
 /** Release every runtime this script created. */
+/** 每次 `bootPlugin` 的监听表，收尾时断言它们都被摘干净了。 */
+const ALL_LISTENERS = []
+
 function releaseAllRuntimes() {
   for (const runtime of ALL_RUNTIMES.splice(0, ALL_RUNTIMES.length)) releaseRuntime(runtime)
 }
@@ -208,6 +212,19 @@ function useRef(initial) {
   return slot.value
 }
 
+// 文档页用 useMemo 缓存「把整篇切成块」的结果：切块要遍历全文，
+// 几万字的文档每帧切一遍会明显卡。语义与 React 一致——依赖不变就复用上次的值。
+function useMemo(factory, deps) {
+  const instance = currentFunctionInstance('useMemo')
+  const index = instance.hookIndex
+  instance.hookIndex += 1
+  const previous = instance.hooks[index]
+  if (previous !== undefined && depsEqual(previous.deps, deps)) return previous.value
+  const value = factory()
+  instance.hooks[index] = { kind: 'memo', deps: deps === undefined ? undefined : deps.slice(), value }
+  return value
+}
+
 class Component {
   constructor(props) {
     this.props = props
@@ -236,7 +253,7 @@ function createElement(type, props, ...children) {
   return { $$element: true, type, props: next }
 }
 
-const ReactStub = { createElement, useState, useEffect, useCallback, useRef, Component }
+const ReactStub = { createElement, useState, useEffect, useCallback, useMemo, useRef, Component }
 
 /**
  * The real DSH contract, made strict on purpose:
@@ -508,9 +525,14 @@ const alerts = (tree) => matching(tree, (node) => node.props.role === 'alert')
 const stateCalls = (rendered) => rendered.fetchStub.calls
   .filter((call) => call.startsWith(ROUTE_PREFIX + '/state'))
 
-/** 发往某条路由的 POST：方法与请求体。「发了什么」正是开关和运行那几组要证明的东西。 */
+/**
+ * 发往某条路由的 POST：方法与请求体。「发了什么」正是开关和运行那几组要证明的东西。
+ *
+ * 比的是路径而不是整条 URL：面板会给每条请求补上 `sid`（`api()` 里统一加），
+ * 而查询串属于「这条请求属于哪个工作区」，各组要断言的仍是路径与请求体。
+ */
 const postsTo = (rendered, path) => rendered.fetchStub.requests
-  .filter((entry) => entry.url === ROUTE_PREFIX + path && entry.init !== undefined && entry.init.method === 'POST')
+  .filter((entry) => entry.url.split('?')[0] === ROUTE_PREFIX + path && entry.init !== undefined && entry.init.method === 'POST')
   .map((entry) => ({ method: entry.init.method, body: JSON.parse(entry.init.body) }))
 
 // 点击 → 等它落地 → 返回**新的**树：`renderTab` 交出的 `tree` 永远是点击前那一棵，
@@ -538,6 +560,16 @@ function makeFetch(statePayload, options = {}) {
   let toolsOverride = null
   /** 最近一次 `POST /project` 之后的整份状态；没选过项目时就是最初的载荷。 */
   let current = statePayload
+  /**
+   * 文档页列表的可变副本。
+   *
+   * 桩默认回一份固定列表，但 `/docs/copy` 之后页面会重拉列表——真实服务端那时
+   * 已经多了一行。桩若不变，「连续粘贴两次得到两个不同名字」就永远测不出来
+   * （第二次仍按旧列表算，撞在同一个名字上）。
+   */
+  let docsListing = options.docsListing === undefined
+    ? { dir: 'game-design', exists: true, entries: [{ name: '设计文档.md', size: 6, mtimeMs: 0 }] }
+    : options.docsListing
   /** 还要抛掉几次 `/build/status`。 */
   let statusFailuresLeft = options.statusFailures ?? 0
   const answered = (data) => ({
@@ -613,6 +645,61 @@ function makeFetch(statePayload, options = {}) {
       return answered({ readOnly: null, editable: null, envDefaults: null })
     }
     if (target.startsWith(ROUTE_PREFIX + '/assets')) return answered({ path: '', entries: [] })
+    // 文档页：列表回空目录，单文件回空文档。不给这一条的话，切到「文档」页的用例
+    // 会拿到 `{}` 然后对着 `undefined.exists` 崩掉——桩要覆盖页面真会发的每个请求。
+    if (target.startsWith(ROUTE_PREFIX + '/docs/file')) {
+      // 写盘那一路要能自己指定「保存后回什么」，读的那一路用默认正文。
+      if (init !== undefined && init.method === 'POST') {
+        let body = {}
+        try { body = JSON.parse(init.body) || {} } catch { body = {} }
+        return answered({ name: body.name, size: String(body.content ?? '').length, backupPath: null })
+      }
+      // `options.docsContent` 让某一组换成自己造的正文：胶囊坐标是按行号算的，
+      // 默认那 6 个字符只有一行，验不出「跟着选区往下走」。
+      const body = options.docsContent === undefined ? '# 标题\n' : options.docsContent
+      return answered({ name: '设计文档.md', content: body, size: body.length, mtimeMs: 0 })
+    }
+    if (target.startsWith(ROUTE_PREFIX + '/docs/create')
+      || target.startsWith(ROUTE_PREFIX + '/docs/delete')
+      || target.startsWith(ROUTE_PREFIX + '/docs/rename')
+      || target.startsWith(ROUTE_PREFIX + '/docs/copy')) {
+      if (options.docsRefuses === true) {
+        return refused(409, 'docs.exists', '设计文档.md already exists.', 'Pick another name.')
+      }
+      // 写成功的三条都把结果反映到列表里：页面随后会重拉列表，桩不回新行的话
+      // 「粘贴两次得到两个名字」这类断言只能测到旧列表算出来的同一个答案。
+      let body = {}
+      try { body = JSON.parse(init && init.body) || {} } catch { body = {} }
+      if (target.includes('/docs/rename')) {
+        docsListing = Object.assign({}, docsListing, {
+          entries: docsListing.entries.map((entry) => (entry.name === body.from
+            ? Object.assign({}, entry, { name: body.to })
+            : entry)),
+        })
+      } else if (target.includes('/docs/create') || target.includes('/docs/copy')) {
+        docsListing = Object.assign({}, docsListing, {
+          entries: docsListing.entries.concat([{ name: body.to === undefined ? body.name : body.to, size: 6, mtimeMs: 0 }]),
+        })
+      } else {
+        docsListing = Object.assign({}, docsListing, {
+          entries: docsListing.entries.filter((entry) => entry.name !== body.name),
+        })
+      }
+      return answered({})
+    }
+    // 目录自建端点。页面在 `exists:false` 时会自己发这一条，回的是建完之后的列表：
+    // 目录在、但里面还是空的。`options.docsEnsureFails` 让它失败，验兜底那条路。
+    if (target.startsWith(ROUTE_PREFIX + '/docs/ensure')) {
+      if (options.docsEnsureFails === true) {
+        return refused(500, 'docs.write-failed', 'Cannot create game-design/.', 'Check folder permissions for the project root.')
+      }
+      return answered({ dir: 'game-design', exists: true, entries: [] })
+    }
+    if (target.startsWith(ROUTE_PREFIX + '/docs')) {
+      // 默认给一份文档：`exists: true` 且列表非空，页面才会画出左列的条目，
+      // 用例才有东西可点。`options.docsListing` 可以让某一组换掉这个形状。
+      return answered(docsListing)
+    }
     return answered({})
   }
   fetchStub.calls = calls
@@ -635,16 +722,40 @@ const STOP_TEXT = 'Stopped 1 MCP daemon(s) and 0 preview server(s); the next Coc
  */
 function bootPlugin(source, statePayload, options = {}) {
   const loaded = []
-  const windowStub = { __ModuleLoader__: { load(spec) { loaded.push(spec) } } }
-  const documentStub = {
+  // 事件监听也记一笔：文档页会在 `document` 上挂 Ctrl+S、在 `window` 上挂
+  // beforeunload，两者都必须能挂上、也必须能被摘掉，否则「切走标签页」就是
+  // 一次泄漏。真实浏览器里这两个方法本来就在，桩缺了只能算桩不全。
+  const windowListeners = []
+  const documentListeners = []
+  const listenOn = (into) => ({
+    addEventListener(type, handler) { into.push({ type, handler }) },
+    removeEventListener(type, handler) {
+      const at = into.findIndex((entry) => entry.type === type && entry.handler === handler)
+      if (at >= 0) into.splice(at, 1)
+    },
+  })
+  // `options.layout` 提供时给 window 装一个假的 getComputedStyle，返回固定的
+  // 行高/内边距/字号。胶囊的坐标是靠这些值算出来的，桩缺了就只能验证「胶囊在
+  // 不在」，验证不了「在选中文字的下方」。默认不装：没这个选项的用例行为不变。
+  //
+  // `options.selection` 提供时给 window 装 `getSelection()`。预览模式的选区只能
+  // 从真实 DOM Selection 读，桩缺了这条路径就整条走不到（永远返回空选区）。
+  const windowStub = Object.assign(
+    { __ModuleLoader__: { load(spec) { loaded.push(spec) } } },
+    options.layout === undefined ? {} : { getComputedStyle: () => options.layout },
+    options.selection === undefined ? {} : { getSelection: () => options.selection },
+    listenOn(windowListeners),
+  )
+  const documentStub = Object.assign({
     head: { appendChild() {} },
     getElementById() { return null },
     createElement() { return { setAttribute() {}, textContent: '' } },
-  }
+  }, listenOn(documentListeners))
   const requireStub = (id) => {
     if (id === 'react') return ReactStub
     throw new Error(`unexpected require(${id})`)
   }
+  ALL_LISTENERS.push({ window: windowListeners, document: documentListeners })
   const fetchStub = makeFetch(statePayload, options)
 
   const runModule = new Function('window', 'document', 'require', 'fetch', source)
@@ -681,7 +792,7 @@ function bootPlugin(source, statePayload, options = {}) {
   }
   exports.apply(context)
   if (captured.tabBody === null) throw new Error('the plugin registered no tab body')
-  return { captured, fetchStub }
+  return { captured, fetchStub, windowListeners, documentListeners }
 }
 
 /**
@@ -691,7 +802,7 @@ function bootPlugin(source, statePayload, options = {}) {
  */
 async function renderTab(source, statePayload, options) {
   const settings = options === undefined ? {} : options
-  const { captured, fetchStub } = bootPlugin(source, statePayload, settings)
+  const { captured, fetchStub, windowListeners, documentListeners } = bootPlugin(source, statePayload, settings)
   // Case D flips this to a snapshot that throws on read, which is how "a child
   // component throws mid-render" is reproduced without a contrived payload: the
   // payload stays the real deleted-environment `/state`, and the throw comes
@@ -734,7 +845,7 @@ async function renderTab(source, statePayload, options) {
   } finally {
     CURRENT_RUNTIME = null
   }
-  return { tree, failure, runtime, fetchStub, inputState }
+  return { tree, failure, runtime, fetchStub, inputState, windowListeners, documentListeners }
 }
 
 // ---------------------------------------------------------------------------
@@ -929,6 +1040,34 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     `create buttons=${createButtons(result.tree).length}`)
   check('B.4 no install offer when nothing is missing', installButtons(result.tree).length === 0,
     'buttons=' + installButtons(result.tree).length)
+  // 「创建项目」和「▶ 运行」必须是同一档主 CTA（品牌色 `cw-btn-run`），
+  // 「选择文件夹…」退到次要档（`cw-btn-secondary`）。两个都实底就分不出主次，
+  // 所以这里按类名逐条钉住，而不是只看文字在不在。
+  const createBtn = createButtons(result.tree)[0]
+  const pickBtn = matching(result.tree, (node) => node.tag === 'button'
+    && typeof node.props.className === 'string'
+    && node.props.className.split(/\s+/).includes('cw-btn-secondary'))[0]
+  check('B.3a 创建项目 carries the same primary CTA class as 运行',
+    createBtn !== undefined
+      && JSON.stringify(createBtn.props.className.split(/\s+/).sort())
+        === JSON.stringify(['cw-btn', 'cw-btn-primary', 'cw-btn-run']),
+    `class=${createBtn === undefined ? 'none' : JSON.stringify(createBtn.props.className)}`)
+  check('B.3b 选择文件夹… uses the secondary button style',
+    pickBtn !== undefined
+      && pickBtn.props.className.split(/\s+/).includes('cw-btn')
+      && !pickBtn.props.className.split(/\s+/).includes('cw-btn-primary')
+      && !pickBtn.props.className.split(/\s+/).includes('cw-btn-run'),
+    `class=${pickBtn === undefined ? 'none' : JSON.stringify(pickBtn.props.className)}`)
+  // 次要按钮必须是「同色描边 + 同色文字 + 同色淡底」，与 `.cw-btn-run` 的形态对称、只换语义色。
+  // 之前写成 `border-l1` 灰色描边，深色下 rgba(255,255,255,.06) 几乎不可见，等于没有次要档。
+  const secRule = srcSource.match(/\.cw-btn-secondary \{([^}]*)\}/)
+  const secCss = secRule === null ? '' : secRule[1]
+  check('B.3c .cw-btn-secondary paints border, text and fill from one semantic colour',
+    secCss.includes('--cw-secondary-color: var(--dsw-alias-state-idle-primary')
+      && /border-color: color-mix\(in srgb, var\(--cw-secondary-color\)/.test(secCss)
+      && /color: var\(--cw-secondary-color\)/.test(secCss)
+      && /background: color-mix\(in srgb, var\(--cw-secondary-color\)/.test(secCss),
+    secCss === '' ? 'rule not found' : secCss.trim().slice(0, 200))
   check('B.5 no 未检测到 wording on the healthy path', !text.includes('未检测到'))
   check('B.6 the resolved versions are shown, and the environment card is not repeated',
     text.includes('3.8.6') && text.includes('1.0.2') && !hasClass(result.tree, 'cw-envbody'))
@@ -1375,8 +1514,8 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   const tabLabels = matching(tree, (node) => propIs(node, 'className', 'cw-tabs'))
     .flatMap((row) => row.children)
     .map((node) => collectText(node.children, []).join(''))
-  check('J.5 the tabs are 游戏, 资源 and 参数 in that order — only now, because a project is selected',
-    tabLabels.join(',') === '游戏,资源,参数', tabLabels.join(','))
+  check('J.5 the tabs are 游戏, 文档, 资源 and 参数 in that order — only now, because a project is selected',
+    tabLabels.join(',') === '游戏,文档,资源,参数', tabLabels.join(','))
   const activeTab = matching(tree, (node) => typeof node.props.className === 'string'
     && node.props.className.split(/\s+/).includes('cw-tab-on'))[0]
   check('J.5b 游戏 is the tab in front: the body is the idle phone shell and nothing else',
@@ -1635,6 +1774,1104 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       && !textOf(failedAway).includes('build.failed') && hasClass(gameTab, 'cw-dot-failed')
       && gameTab.props.title === '构建失败，点开查看原因' && textOf(failedBack).includes('build.failed'),
     `away=${textOf(failedAway).slice(0, 60)}`)
+}
+
+// ---------------------------------------------------------------------------
+// K. 文档页：第四页要能打开、编辑、保存，切走再回来草稿还在。
+//
+// 每条用例自己开一份渲染：面板的状态全在组件内部，共用一棵树时前一条的副作用
+// （保存后清缓存、新建后改选中）会把后一条的前提悄悄换掉——这正是第一版 K.6
+// 与 K.10 假失败的原因。
+// ---------------------------------------------------------------------------
+{
+  console.log('\nK. the 文档 tab')
+
+  /** 标签栏里的某页按钮。按 className 认，避免和页内的「创建文档目录」撞名。 */
+  const tabButton = (tree, label) => matching(tree, (node) => node.tag === 'button'
+    && typeof node.props.className === 'string' && node.props.className.split(/\s+/).includes('cw-tab')
+    && collectText(node.children, []).join('').includes(label))[0]
+
+  const docItems = (tree) => matching(tree, (node) => node.tag === 'button'
+    && typeof node.props.className === 'string' && node.props.className.split(/\s+/).includes('cw-docs-item'))
+
+  const buttonText = (tree, text) => matching(tree, (node) => node.tag === 'button'
+    && collectText(node.children, []).join('') === text)[0]
+
+  /** 渲染 → 切到文档页 → 点开第一份文档。返回这一整套现场。 */
+  async function openDocs(state, options) {
+    const rendered = await renderTab(srcSource, state, options)
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '文档'), rendered)
+    const first = docItems(onTab)[0]
+    const withDoc = first === undefined ? onTab : await clickAndSettle(first, rendered)
+    return { rendered, onTab, withDoc }
+  }
+
+  const editorOf = (tree) => matching(tree, (node) => node.tag === 'textarea')[0]
+
+  /** 文档正文里的块槽位（含空行块），按文档顺序。 */
+  const docSlots = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-docs-slot')
+  })
+
+  /**
+   * 点某个块进编辑态。
+   *
+   * 块槽位的 `onClick` 会调 `event.preventDefault()`（阻止浏览器把这次点击
+   * 变成文字选区），桩里得给它一个能调的事件对象。返回点完之后的树和
+   * 那块里的 textarea——textarea 现在只存在于「正在编辑的那一块」里。
+   */
+  const editBlockAt = async (tree, rendered, index) => {
+    const slot = docSlots(tree)[index]
+    if (slot === undefined) return { tree, editor: undefined }
+    await slot.props.onClick({ preventDefault() {} })
+    const edited = await settle(rendered.runtime)
+    return { tree: edited, editor: editorOf(edited) }
+  }
+
+  /**
+   * 在块编辑器里打字。
+   *
+   * 块编辑器的 `onChange` 读 `event.currentTarget`（不是 `target`）：React 的
+   * change 事件会冒泡，`target` 有可能是别的节点。`selectionStart` 也一起给，
+   * 实现要靠它把光标放回原处。
+   */
+  const typeInto = async (editor, rendered, value, caret) => {
+    if (editor === undefined) return undefined
+    await editor.props.onChange({
+      currentTarget: {
+        value,
+        selectionStart: caret === undefined ? value.length : caret,
+      },
+    })
+    return settle(rendered.runtime)
+  }
+
+  // --- K.1 / K.2 打开与加载 ---
+  {
+    const { onTab, withDoc, rendered } = await openDocs(projectState())
+    check('K.1 the 文档 tab renders without throwing and shows the left list',
+      onTab !== null && hasClass(onTab, 'cw-docs') && textOf(onTab).includes('设计文档.md'),
+      `docs=${hasClass(onTab, 'cw-docs')} text=${textOf(onTab).slice(0, 80)}`)
+    // 打开一份文档时默认是**全部渲染**，不是全篇一个 textarea——这就是
+    // 「只开预览」那一条要求：读文档看到的是成品，不是源码。
+    const rendered_ = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-flow')
+    })[0]
+    const heading = matching(withDoc, (node) => node.tag === 'h1')[0]
+    check('K.2 opening a document renders it instead of dropping the raw source into one big editor',
+      rendered_ !== undefined && editorOf(withDoc) === undefined
+        && heading !== undefined && collectText(heading.children, []).join('') === '标题'
+        && docSlots(withDoc).length >= 1,
+      `flow=${rendered_ === undefined ? 'none' : 'yes'} textarea=${editorOf(withDoc) === undefined ? 'none' : 'yes'}`
+        + ` h1=${heading === undefined ? 'none' : collectText(heading.children, []).join('')}`
+        + ` slots=${docSlots(withDoc).length}`)
+  }
+
+  // --- K.3 / K.4 编辑与保存 ---
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    // 敲进去的是「一个标题块 + 一个空行 + 一个段落块」。正文末尾那个换行不算
+    // 内容：`docBlocks` 切到最后一行是空行块，`charEnd` 停在最后一个非空字符后，
+    // 所以草稿会多出一个尾随 `\n`——这是正确的（用户确实敲了它），断言按实际值写。
+    await typeInto(editor, rendered, '# 标题改过\n\n新增一段\n')
+    const edited = await settle(rendered.runtime)
+    const saveButton = buttonText(edited, '保存')
+    check('K.3 editing marks the document unsaved and enables 保存',
+      hasClass(edited, 'cw-docs-dot') && saveButton !== undefined && saveButton.props.disabled !== true,
+      `dot=${hasClass(edited, 'cw-docs-dot')} disabled=${saveButton === undefined ? 'no button' : String(saveButton.props.disabled)}`)
+
+    await saveButton.props.onClick()
+    const saved = await settle(rendered.runtime)
+    check('K.4 保存 posts the edited text to /docs/file and clears the unsaved mark',
+      JSON.stringify(postsTo(rendered, '/docs/file')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', name: '设计文档.md', content: '# 标题改过\n\n新增一段\n\n' } },
+      ]) && !hasClass(saved, 'cw-docs-dot'),
+      `posts=${JSON.stringify(postsTo(rendered, '/docs/file'))} dot=${hasClass(saved, 'cw-docs-dot')}`)
+  }
+
+  // --- K.5 markdown 渲染成真元素，而不是原样吐源码 ---
+  {
+    const { withDoc } = await openDocs(projectState())
+    // 这一条现在是 K.2 的一部分（打开即渲染），保留一条独立的断言来钉住
+    // 「标题里的 `#` 不能原样出现在正文里」——它是最容易回归的那一处。
+    const flow = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-flow')
+    })[0]
+    check('K.5 the rendered body shows the heading text without its `#` marker',
+      flow !== undefined && textOf(flow).includes('标题') && !textOf(flow).includes('# 标题'),
+      flow === undefined ? 'no flow' : textOf(flow).slice(0, 80))
+  }
+
+  // --- K.6 切走再回来，未保存的草稿还在 ---
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    await typeInto(editor, rendered, '# 标题\n\n没保存的一段\n')
+    await settle(rendered.runtime)
+    const onGame = await clickAndSettle(tabButton(await settle(rendered.runtime), '游戏'), rendered)
+    const backOnDocs = await clickAndSettle(tabButton(onGame, '文档'), rendered)
+    const first = docItems(backOnDocs)[0]
+    const reopened = first === undefined ? backOnDocs : await clickAndSettle(first, rendered)
+    // 草稿在缓存里，回来时仍然是渲染态；点第一块才看得到它，值必须是改过的。
+    const again = await editBlockAt(reopened, rendered, 0)
+    check('K.6 leaving and returning to the 文档 tab keeps the unsaved draft',
+      again.editor !== undefined && again.editor.props.value === '# 标题',
+      again.editor === undefined ? 'no textarea' : JSON.stringify(again.editor.props.value))
+  }
+
+  // --- K.7 目录不存在时自己建，不劳用户点按钮 ---
+  {
+    const rendered = await renderTab(srcSource, projectState(), {
+      docsListing: { dir: 'game-design', exists: false, entries: [] },
+    })
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '文档'), rendered)
+    // 只发一次：`ensured` ref 记住试过的项目，重画不该再发一遍。
+    check('K.7 a project without game-design/ creates it on its own, exactly once',
+      onTab !== null && postsTo(rendered, '/docs/ensure').length === 1
+        && textOf(onTab).includes('game-design/ 还是空的'),
+      `posts=${JSON.stringify(postsTo(rendered, '/docs/ensure'))} text=${textOf(onTab).slice(0, 90)}`)
+    check('K.7b the empty directory offers the design-doc prompt instead of a create button',
+      onTab !== null && textOf(onTab).includes('让 agent 帮我写设计文档')
+        && postsTo(rendered, '/docs/create').length === 0,
+      `text=${textOf(onTab).slice(0, 90)} create=${postsTo(rendered, '/docs/create').length}`)
+  }
+
+  // --- K.7c 自建失败时留重试，且不装作成功 ---
+  {
+    const rendered = await renderTab(srcSource, projectState(), {
+      docsListing: { dir: 'game-design', exists: false, entries: [] },
+      docsEnsureFails: true,
+    })
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '文档'), rendered)
+    check('K.7c a failed mkdir says so and leaves a retry button',
+      onTab !== null && textOf(onTab).includes('没能创建 game-design/ 目录') && buttonText(onTab, '重试') !== undefined,
+      textOf(onTab).slice(0, 90))
+  }
+
+  // --- K.8 / K.9 删除要二次确认 ---
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    const asked = await clickAndSettle(buttonText(withDoc, '删除'), rendered)
+    const beforeConfirm = postsTo(rendered, '/docs/delete').length
+    const confirmButton = buttonText(asked, '确定删除')
+    check('K.8 删除 asks first and posts nothing until the second click',
+      asked !== null && textOf(asked).includes('确定删除') && confirmButton !== undefined && beforeConfirm === 0,
+      `confirm=${confirmButton !== undefined} posts=${beforeConfirm}`)
+    // 没有确认条时（负控：直接删）不能在这里崩掉——那条已经由 K.8 报过了，
+    // K.9 只需要老实说「没得点」。
+    if (confirmButton !== undefined) await clickAndSettle(confirmButton, rendered)
+    check('K.9 the second click posts the deletion',
+      JSON.stringify(postsTo(rendered, '/docs/delete')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', name: '设计文档.md' } },
+      ]),
+      JSON.stringify(postsTo(rendered, '/docs/delete')))
+  }
+
+  // --- K.10 新建：点按钮直接在列表里长出一行空输入框 ---
+  //
+  // 用户原话：「新建文档按钮，直接在目录下新建，并且文件名是全选状态，可以改名，
+  // 鼠标点击其他地方即失焦则新建完成」+「新建后是空名，有名字后失焦新建成功，
+  // 没名字后失焦则取消新建」。
+  //
+  // 所以要点是三条：
+  //  ① 不弹命名框，输入框直接长在列表里（和普通列表项同一套外观）；
+  //  ② 打开时内容是**空**的，光标已经在里面（autoFocus），直接打字就是名字；
+  //  ③ 失焦才定去留——有名字就 POST，没名字就当作取消，不落盘。
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    // 默认必须是收起的：常驻一个空输入框会让人以为「随时在等你填」。
+    const idleInput = matching(onTab, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '新文档名'))[0]
+    check('K.10a the naming row is closed until 新建 is clicked',
+      idleInput === undefined,
+      idleInput === undefined ? 'closed' : 'an input is already on screen')
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const createInput = matching(opened, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '新文档名'))[0]
+    check('K.10b clicking 新建 opens an empty naming row right in the list',
+      createInput !== undefined && createInput.props.value === '' && createInput.props.autoFocus === true,
+      createInput === undefined
+        ? 'still closed'
+        : `value=${JSON.stringify(createInput.props.value)} autoFocus=${String(createInput.props.autoFocus)}`)
+    // 这一行必须是列表里的一行（`cw-docs-item` 那套），不是列表外面的表单区。
+    const namingRow = matching(opened, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-item-naming')
+    })[0]
+    const inItems = namingRow !== undefined && matching(opened, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-items')
+    }).some((box) => box.children.includes(namingRow))
+    check('K.10b′ the naming row sits inside the document list, shaped like a list item',
+      namingRow !== undefined && inItems,
+      `row=${namingRow === undefined ? 'none' : 'yes'} inList=${inItems}`)
+    // 没有「创建」「取消」两个按钮了——失焦就是提交。
+    check('K.10b″ there is no 创建 / 取消 button next to the naming row',
+      buttonText(opened, '创建') === undefined && buttonText(opened, '取消') === undefined,
+      `创建=${buttonText(opened, '创建') !== undefined} 取消=${buttonText(opened, '取消') !== undefined}`)
+
+    // `.md` 后缀常驻，且**不在输入框的值里**——用户只填名字，后缀永远在、删不掉。
+    const suffix = matching(opened, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-suffix')
+    })[0]
+    check('K.10b‴ a fixed .md suffix sits outside the input, so the name never needs it',
+      suffix !== undefined && textOf(suffix) === '.md'
+        && createInput !== undefined && !String(createInput.props.value).includes('.md'),
+      suffix === undefined
+        ? 'no suffix'
+        : `suffix=${JSON.stringify(textOf(suffix))} value=${JSON.stringify(createInput === undefined ? null : createInput.props.value)}`)
+
+    // 打字之后失焦 = 新建完成。这里只打名字，后缀由 UI 补上。
+    if (createInput !== undefined) await createInput.props.onChange({ target: { value: '战斗设计' } })
+    const typed = await settle(rendered.runtime)
+    const liveInput = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (liveInput !== undefined) await liveInput.props.onBlur()
+    await settle(rendered.runtime)
+    check('K.10c blurring with a name posts it to /docs/create, with .md appended',
+      JSON.stringify(postsTo(rendered, '/docs/create')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', name: '战斗设计.md' } },
+      ]),
+      JSON.stringify(postsTo(rendered, '/docs/create')))
+  }
+
+  // --- K.10c′ 用户自己打了 .md 也不会变成 .md.md ---
+  //
+  // 粘贴一个完整的文件名是常见动作（从别处复制 `战斗设计.md` 过来）。后缀是
+  // 固定的话，直接拼会得到 `战斗设计.md.md`——服务端会接受（它只检查结尾是
+  // .md），但名字丑，而且和列表里其他文件对不上。
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const input = matching(opened, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (input !== undefined) await input.props.onChange({ target: { value: '战斗设计.md' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (live !== undefined) await live.props.onBlur()
+    await settle(rendered.runtime)
+    check('K.10c′ typing a name that already ends in .md does not double the suffix',
+      JSON.stringify(postsTo(rendered, '/docs/create')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', name: '战斗设计.md' } },
+      ]),
+      JSON.stringify(postsTo(rendered, '/docs/create')))
+  }
+
+  // --- K.10c″ 只打后缀（或只打空格）等于没填名字 ---
+  //
+  // 后缀固定之后，「只输入 `.md`」这个动作等价于空名字：剥掉后缀什么都不剩。
+  // 如果这里放过去，会去 POST 一个空名字，服务端报错，用户看到莫名其妙的失败。
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const input = matching(opened, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (input !== undefined) await input.props.onChange({ target: { value: '.md' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (live !== undefined) await live.props.onBlur()
+    const closed = await settle(rendered.runtime)
+    check('K.10c″ typing only ".md" counts as no name: the row closes, nothing is posted',
+      matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名')).length === 0
+        && postsTo(rendered, '/docs/create').length === 0,
+      `posts=${JSON.stringify(postsTo(rendered, '/docs/create'))}`)
+  }
+
+  // --- K.10d 空名字失焦 = 取消，且不发任何请求 ---
+  //
+  // 这条是这个交互的安全网：点了新建又不想建，直接点别处就走，盘上不该多出文件。
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const input = matching(opened, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (input !== undefined) await input.props.onBlur()
+    const closed = await settle(rendered.runtime)
+    check('K.10d blurring with an empty name cancels without creating anything',
+      matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名')).length === 0
+        && postsTo(rendered, '/docs/create').length === 0,
+      `inputs=${matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名')).length}`
+      + ` posts=${postsTo(rendered, '/docs/create').length}`)
+  }
+
+  // --- K.10e 回车也是提交（不必非要失焦） ---
+  //
+  // 失焦是主要路径，但用户改完名字顺手按回车是极常见的动作。回车和失焦
+  // 常常连着发生（按完回车再点别处），所以还得验「只建一次」。
+  //
+  // 关键在于**两次触发之间不能 settle**：`commitNaming` 是 async 的，settle
+  // 会等它跑完、那一行已经收掉了，第二次触发就永远到不了。真实浏览器里按完
+  // 回车再点别处，两次事件本来就是同一瞬间连着来的，所以这里也必须连着调。
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const input = matching(opened, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (input !== undefined) await input.props.onChange({ target: { value: '回车建的.md' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    let prevented = false
+    if (live !== undefined) {
+      // 不 await：onKeyDown 里的 `commitNaming()` 本来就是发出去不等（fire-and-forget）。
+      live.props.onKeyDown({ key: 'Enter', preventDefault() { prevented = true } })
+      // 紧接着失焦——同一个节点、同一个 tick，正是真实用户按完回车再点别处。
+      live.props.onBlur()
+    }
+    await settle(rendered.runtime)
+    check('K.10e Enter submits the new document, and the following blur does not post a second time',
+      prevented && JSON.stringify(postsTo(rendered, '/docs/create')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', name: '回车建的.md' } },
+      ]),
+      `prevented=${prevented} posts=${JSON.stringify(postsTo(rendered, '/docs/create'))}`)
+  }
+
+  // --- K.10f Esc 取消，不管有没有填名字 ---
+  {
+    const { rendered, onTab } = await openDocs(projectState())
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const input = matching(opened, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (input !== undefined) await input.props.onChange({ target: { value: '不想建了.md' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (live !== undefined) await live.props.onKeyDown({ key: 'Escape', preventDefault() {} })
+    const closed = await settle(rendered.runtime)
+    check('K.10f Esc closes the row even with a name typed, posting nothing',
+      matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名')).length === 0
+        && postsTo(rendered, '/docs/create').length === 0,
+      `inputs=${matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名')).length}`
+      + ` posts=${postsTo(rendered, '/docs/create').length}`)
+  }
+
+  // --- K.11 重名新建被拒时错误条要画出来 ---
+  {
+    const { rendered, onTab } = await openDocs(projectState(), { docsRefuses: true })
+    const opened = await clickAndSettle(buttonText(onTab, '新建'), rendered)
+    const createInput = matching(opened, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '新文档名'))[0]
+    if (createInput !== undefined) await createInput.props.onChange({ target: { value: '设计文档.md' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '新文档名'))[0]
+    if (live !== undefined) await live.props.onBlur()
+    const refused = await settle(rendered.runtime)
+    check('K.11 a refused 新建 shows the Host error instead of failing silently',
+      refused !== null && matching(refused, (node) => node.props.role === 'alert').length >= 1
+        && textOf(refused).includes('already exists'),
+      textOf(refused).slice(0, 120))
+  }
+
+  // --- K.12 列表每 5 秒自己重拉，不用手点刷新 ---
+  {
+    // 用一个能抓住 interval 回调的假 timer：真等 5 秒会把测试拖成龟速，
+    // 而且我们真正要验的是「挂了一个 5 秒的 interval、回调里重拉列表」，
+    // 不是「5 秒这个数字准不准」。
+    const seen = []
+    const fakeTimer = {
+      timeout(fn, ms) { return () => {} },
+      interval(fn, ms) { seen.push({ fn, ms }); return () => {} },
+    }
+    const rendered = await renderTab(srcSource, projectState(), { hostTimer: fakeTimer })
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '文档'), rendered)
+    const poll = seen.find((entry) => entry.ms === 5000)
+    check('K.12a the 文档 tab schedules a 5s list poll',
+      onTab !== null && poll !== undefined,
+      `intervals=${JSON.stringify(seen.map((entry) => entry.ms))}`)
+    const before = rendered.fetchStub.calls.filter((call) => call.startsWith(ROUTE_PREFIX + '/docs?')).length
+    if (poll !== undefined) await poll.fn()
+    const after = rendered.fetchStub.calls.filter((call) => call.startsWith(ROUTE_PREFIX + '/docs?')).length
+    check('K.12b firing the poll re-reads the list',
+      after === before + 1,
+      `before=${before} after=${after}`)
+    // 「刷新」按钮已经被轮询替掉：它还在的话，用户会以为列表不会自己更新。
+    check('K.12c the manual 刷新 button is gone',
+      buttonText(onTab, '刷新') === undefined && buttonText(onTab, '刷新列表') === undefined,
+      `refresh=${buttonText(onTab, '刷新') !== undefined}`)
+  }
+
+  // --- K.13 轮询不碰正在编辑的草稿 ---
+  {
+    const seen = []
+    const fakeTimer = {
+      timeout(fn, ms) { return () => {} },
+      interval(fn, ms) { seen.push({ fn, ms }); return () => {} },
+    }
+    const { rendered, withDoc } = await openDocs(projectState(), { hostTimer: fakeTimer })
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    await typeInto(editor, rendered, '# 改了一半')
+    const typed = await settle(rendered.runtime)
+    const poll = seen.find((entry) => entry.ms === 5000)
+    if (poll !== undefined) await poll.fn()
+    const afterPoll = await settle(rendered.runtime)
+    const still = editorOf(afterPoll)
+    check('K.13 a poll tick leaves the unsaved draft untouched',
+      still !== undefined && still.props.value === '# 改了一半',
+      still === undefined ? 'no textarea' : JSON.stringify(still.props.value))
+    void typed
+  }
+
+  // --- K.14 选区操作做成悬浮胶囊，不再占工具栏 ---
+  //
+  // 宿主会话区那个「引用文本」是 `conversation.chat.text-interaction` 槽位里的
+  // 悬浮胶囊（@deepseek-ai/dsh-message-quotes）。这里抄它的形态：选中才出现、
+  // 就地浮在选区上方、不占工具栏一行。原来那两个常驻按钮挤在工具栏里，
+  // 没选中时还得灰着占位。
+  const pillAnchors = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-quote-anchor')
+  })
+  const pills = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-quote-pill')
+  })
+  /**
+   * 在块编辑器上模拟一次拖选。DOM 桩没有真实选区，只能把 selectionStart/End 喂进去。
+   *
+   * `box` 提供时给 currentTarget 补上量尺寸的三个成员（getBoundingClientRect /
+   * offsetWidth / clientWidth），否则 `measurePill` 拿不到尺寸会直接返回 null，
+   * 胶囊退回底部居中，坐标就无从验证。
+   *
+   * 实现读的是 `event.currentTarget`（React 的 select 事件会冒泡，`target` 可能是
+   * document），桩里必须按这个形状给。
+   */
+  const selectIn = async (editor, rendered, from, to, box) => {
+    if (editor === undefined) return undefined
+    const target = { selectionStart: from, selectionEnd: to, value: editor.props.value }
+    if (box !== undefined) {
+      Object.assign(target, {
+        getBoundingClientRect: () => box.rect,
+        offsetWidth: box.rect.width,
+        clientWidth: box.rect.width,
+        // 真实 textarea 一定有 scrollTop，桩缺了会让 `top` 算成 NaN——
+        // 那种 NaN 是桩不全，不是实现有问题。
+        scrollTop: box.scrollTop === undefined ? 0 : box.scrollTop,
+      })
+    }
+    await editor.props.onSelect({ currentTarget: target })
+    return settle(rendered.runtime)
+  }
+
+  /** 打开文档 → 点第一块进编辑态。K.14 之后的用例都要先走到这一步。 */
+  const openAndEditFirst = async (state, options) => {
+    const { rendered, withDoc } = await openDocs(state, options)
+    const { tree, editor } = await editBlockAt(withDoc, rendered, 0)
+    return { rendered, tree, editor }
+  }
+
+  {
+    const { rendered, tree, editor } = await openAndEditFirst(projectState())
+    // 没选中时胶囊不出现：它是对「你选中的东西」做事的控件，
+    // 没选中就画出来只会让人以为可以点。
+    check('K.14a no selection means no floating pill',
+      pillAnchors(tree).length === 0,
+      `anchors=${pillAnchors(tree).length}`)
+    // 选中之后才浮出来，而且就一个锚点（两个按钮共用它）。
+    const picked = await selectIn(editor, rendered, 0, 4)
+    check('K.14b selecting text floats the pill into view',
+      pillAnchors(picked).length === 1 && pills(picked).length === 2,
+      `anchors=${pillAnchors(picked).length} pills=${pills(picked).length}`)
+    // 胶囊在正文区里，不在工具栏里——这正是「不占工具栏」的判据。
+    const inToolbar = matching(picked, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-toolbar')
+    }).some((bar) => pills(bar).length > 0)
+    check('K.14c the pill lives inside the editor area, not the toolbar',
+      !inToolbar && pills(picked).length > 0,
+      `inToolbar=${inToolbar} pills=${pills(picked).length}`)
+    // 文案就是宿主那个「引用文本」。
+    check('K.14d the pill is labelled 引用文本, matching the host conversation quote button',
+      pills(picked).some((node) => collectText(node.children, []).join('') === '引用文本'),
+      `labels=${pills(picked).map((node) => collectText(node.children, []).join('')).join('|')}`)
+    // 光标塌缩（只是点了一下，没拖）要把胶囊收回去。
+    const collapsed = await selectIn(editorOf(picked), rendered, 2, 2)
+    check('K.14e collapsing the caret hides the pill again',
+      pillAnchors(collapsed).length === 0,
+      `anchors=${pillAnchors(collapsed).length}`)
+  }
+  // --- K.17 胶囊挂在选中文字的**下方**，横向跟着光标走 ---
+  //
+  // 这两条是上一版的实际缺陷：位置算成「选区起点那一行的上方」，而且横向没有
+  // 内联 left，absolute 退回静态位置，胶囊就钉在编辑区左边。
+  //
+  // 桩里没有真实布局，所以给 window 装一个固定的 getComputedStyle、给 textarea
+  // 补上 getBoundingClientRect，让 measurePill 真的算出一组可预期的数字：
+  //   lineHeight 18、paddingTop 8、paddingLeft/Right 10、fontSize 12
+  //   charWidth = 12 * 0.6 = 7.2；usable = 400 - 10 - 10 = 380
+  //   perLine = floor(380 / 7.2) = 52 个单位（中文 2 个单位、其余 1 个）
+  //
+  // 正文刻意造成三行、行长差别很大，这样「往下走」和「横向跟着走」才都验得出来。
+  {
+    const LAYOUT = {
+      lineHeight: '18px', paddingTop: '8px', paddingLeft: '10px', paddingRight: '10px', fontSize: '12px',
+    }
+    const BOX = { width: 400, height: 300 }
+    const LONG = '一二三四五六七八九十'.repeat(2) + '一二三四五' // 25 个汉字 = 50 单位
+    // 一整段（段落块会把三行合成一块），行与行之间用软换行——块编辑器里
+    // `Shift+Enter` 插的就是这种换行。
+    const DOC = LONG + '\n短\n这一行明显更长一些吧\n'
+    const { rendered, editor } = await openAndEditFirst(projectState(), { layout: LAYOUT, docsContent: DOC })
+
+    /** 读胶囊锚点的内联坐标，按 px 解析成数字（浮点误差在半像素内都算对）。 */
+    const anchorAt = (tree) => {
+      const anchor = pillAnchors(tree)[0]
+      const style = anchor === undefined ? undefined : anchor.props.style
+      if (style === undefined) return null
+      return { top: parseFloat(style.top), left: parseFloat(style.left) }
+    }
+    const near = (actual, expected) => Math.abs(actual - expected) < 0.5
+
+    // 选中第一整行（25 个汉字）：行底 = 8 + 1*18 = 26，胶囊 top = 26 + 6 = 32。
+    // 26 是选中文字的底边——top 必须比它大才叫「在下方」；上一版给的是 22（在上方）。
+    // 横向：50 单位 × 7.2 = 360，加 padLeft 10 是 370，超过右界 400-100=300，夹到 300。
+    const first = anchorAt(await selectIn(editor, rendered, 0, 25, { rect: BOX }))
+    check('K.17a the pill hangs below the selected line, not above it',
+      first !== null && near(first.top, 32),
+      `top=${first === null ? 'none' : String(first.top)} (line bottom is 26px, the old above-the-line value was 22px)`)
+
+    // 同一次选区靠右，必须夹进编辑区，不能溢出到面板外。
+    check('K.17b a selection at the far right keeps the pill inside the editor',
+      first !== null && near(first.left, 300),
+      `left=${first === null ? 'none' : String(first.left)}`)
+
+    // 再选到第二行（多一个「短」，2 单位）：行底 = 8 + 2*18 = 44，top = 50。
+    // 比上一条大 18，正好是一行的高度。
+    const second = anchorAt(await selectIn(editor, rendered, 0, 26, { rect: BOX }))
+    check('K.17c a later selection pushes the pill further down',
+      second !== null && near(second.top, 50),
+      `top=${second === null ? 'none' : String(second.top)}`)
+
+    // 第二行只有 2 单位，横向落到左界 100；与上一条的 300 差得很远，
+    // 说明 left 真的按光标算，不是钉在某个固定位置。
+    check('K.17d the pill follows the caret horizontally instead of pinning to one edge',
+      second !== null && near(second.left, 100) && first !== null && !near(first.left, second.left),
+      `first=${first === null ? 'none' : String(first.left)} second=${second === null ? 'none' : String(second.left)}`)
+
+    // 再往下到第三行（10 个汉字 = 20 单位）：行底 = 8 + 3*18 = 62，top = 68；
+    // 横向 20 × 7.2 + 10 = 154，落在 [100, 300] 中间，两头都没被夹。
+    // caret 传 38 而不是 39：索引 38 才是那行最后一个字之后，39 已经跨到换行符，
+    // `split('\n')` 会多出一个空段、把行数算成 4。
+    const third = anchorAt(await selectIn(editor, rendered, 0, 38, { rect: BOX }))
+    check('K.17e a mid-line selection lands between the two clamps, not snapped to an edge',
+      third !== null && near(third.top, 68) && near(third.left, 154),
+      `top=${third === null ? 'none' : String(third.top)} left=${third === null ? 'none' : String(third.left)}`)
+  }
+
+  // --- K.18 渲染态（不在编辑）也能选中并弹胶囊 ---
+  //
+  // 渲染出来的是真 DOM，没有 textarea 的 selectionStart 可读，所以实现在
+  // mouseup/keyup 时从 window.getSelection() 现读一次。这条路径以前整段走不到
+  // （`hasSelection` 里写着 `mode === 'edit'`），渲染态下选文字毫无反应。
+  //
+  // 桩里给 window 装一个假 Selection，`getRangeAt` 返回的 Range 带 getClientRects，
+  // 这样连坐标都能验——坐标必须相对**正文定位容器**算，不是相对正文滚动区。
+  {
+    const BODY = { top: 100, left: 20, width: 400, height: 300 }
+    // 正文滚动区在正文容器内部，还带着 padding（10px 12px）——所以它的视口原点比
+    // 容器右下移、右移了一截。两者**必须不同**：一样的话「坐标相对谁算」就测
+    // 不出来了，把 bodyEl 换成 flowEl 当原点也不会变红。
+    const FLOW = { top: 110, left: 32, width: 376, height: 280 }
+    // 选区的最后一个矩形：视口坐标，bottom=260 right=180。
+    // 相对 BODY：top = 260-100+6 = 166，left = 180-20 = 160。
+    // 若错用 FLOW 当原点：top = 156、left = 148，两个都差 10/12，能被区分开。
+    const RECT = { bottom: 260, right: 180, width: 40, height: 16 }
+    const FLOW_NODE = { nodeType: 1 }
+    const selectionStub = {
+      rangeCount: 1,
+      toString: () => '选中的一段正文',
+      removeAllRanges() { selectionStub.rangeCount = 0 },
+      getRangeAt: () => ({
+        commonAncestorContainer: FLOW_NODE,
+        getClientRects: () => [RECT],
+      }),
+    }
+    const { rendered, withDoc } = await openDocs(projectState(), { selection: selectionStub })
+    // 打开就是渲染态，不需要切模式。
+    const flowEl = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-flow')
+    })[0]
+    const bodyEl = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-body')
+    })[0]
+    check('K.18a the rendered flow and its positioning container both exist',
+      flowEl !== undefined && bodyEl !== undefined,
+      `flow=${flowEl === undefined ? 'none' : 'yes'} body=${bodyEl === undefined ? 'none' : 'yes'}`)
+    check('K.18b no pill is drawn before anything is selected',
+      pillAnchors(withDoc).length === 0,
+      `anchors=${pillAnchors(withDoc).length}`)
+
+    // 把正文区和定位容器补上量尺寸的能力——真实 DOM 上它们本来就有。
+    // `ref` 原样留在 props 上（桩不过滤未知属性），直接取 props.ref.current 即可。
+    const refOf = (node) => {
+      const ref = node === undefined ? undefined : node.props.ref
+      return ref === undefined || ref === null ? undefined : ref
+    }
+    const flowRef = refOf(flowEl)
+    const bodyRef = refOf(bodyEl)
+    check('K.18c the flow and body elements are wired to refs the test can fill in',
+      flowRef !== undefined && bodyRef !== undefined,
+      `flowRef=${flowRef === undefined ? 'none' : 'yes'} bodyRef=${bodyRef === undefined ? 'none' : 'yes'}`)
+
+    const fakeFlow = Object.assign(FLOW_NODE, {
+      getBoundingClientRect: () => ({ top: FLOW.top, left: FLOW.left, width: FLOW.width, height: FLOW.height }),
+      contains: (other) => other === FLOW_NODE,
+      scrollTop: 0,
+      scrollLeft: 0,
+    })
+    const fakeBody = {
+      getBoundingClientRect: () => ({ top: BODY.top, left: BODY.left, width: BODY.width, height: BODY.height }),
+      scrollTop: 0,
+      scrollLeft: 0,
+    }
+    if (flowRef !== undefined) flowRef.current = fakeFlow
+    if (bodyRef !== undefined) bodyRef.current = fakeBody
+    // 触发一次正文区的 mouseup——这正是用户在渲染态里松开鼠标时走的路径。
+    await flowEl.props.onMouseUp()
+    const selected = await settle(rendered.runtime)
+    const after = pillAnchors(selected)[0]
+    const style = after === undefined ? undefined : after.props.style
+    check('K.18d selecting text in the rendered body floats the pill',
+      after !== undefined && pills(selected).length === 2,
+      `anchors=${pillAnchors(selected).length} pills=${pills(selected).length}`)
+    check('K.18e the pill is positioned from the real selection rect, relative to the body container',
+      style !== undefined && Math.abs(parseFloat(style.top) - 166) < 0.5 && Math.abs(parseFloat(style.left) - 160) < 0.5,
+      style === undefined ? 'no inline style' : `top=${style.top} left=${style.left} (expected 166 / 160)`)
+
+    // 点胶囊之后选区必须清掉，否则胶囊赖着不走，看起来像没点上。
+    const quote = matching(selected, (node) => node.tag === 'button'
+      && node.props !== null && node.props !== undefined && node.props['data-quote-doc'] !== undefined)[0]
+    const cleared = await clickAndSettle(quote, rendered)
+    check('K.18f using the pill clears the selection so it does not linger',
+      pillAnchors(cleared).length === 0 && selectionStub.rangeCount === 0,
+      `anchors=${pillAnchors(cleared).length} rangeCount=${selectionStub.rangeCount}`)
+  }
+
+  // --- K.15 胶囊点下去确实把引用交出去 ---
+  {
+    const inserts = []
+    const { rendered, editor } = await openAndEditFirst(projectState(), {
+      inputActions: {
+        setDraft() { return true },
+        insertText() { return true },
+        async requestDraftInitialization() { return true },
+        insertQuote(text) { inserts.push(text); return true },
+      },
+    })
+    const picked = await selectIn(editor, rendered, 0, 4)
+    const quote = pills(picked).find((node) => collectText(node.children, []).join('') === '引用文本')
+    if (quote !== undefined) await quote.props.onClick()
+    const done = await settle(rendered.runtime)
+    check('K.15 clicking the pill hands the selection over as a quote block',
+      // 选中 0..4 正好是 `# 标题`（`#`、空格、`标`、`题` 四个字符），
+      // 交出去的是这段原文加上 `> ` 前缀，不是整行。
+      inserts.length === 1 && inserts[0] === '> # 标题',
+      `inserts=${JSON.stringify(inserts)} notice=${textOf(done).slice(0, 80)}`)
+  }
+
+  // --- K.16 进编辑态再退出，胶囊必须跟着收起来 ---
+  //
+  // 原来这条验的是「切到预览把胶囊藏起来」。现在没有模式可切，等价的性质是：
+  // 退出编辑态（Escape）后胶囊不能残留——残留的胶囊指向一段已经渲染回去、
+  // 没法再引用的选区。
+  {
+    const { rendered, editor } = await openAndEditFirst(projectState())
+    const picked = await selectIn(editor, rendered, 0, 4)
+    const beforeEscape = pillAnchors(picked).length
+    const blockEditor = editorOf(picked)
+    if (blockEditor !== undefined) await blockEditor.props.onKeyDown({ key: 'Escape', preventDefault() {} })
+    const left = await settle(rendered.runtime)
+    check('K.16 leaving the block editor hides the pill entirely',
+      beforeEscape === 1 && pillAnchors(left).length === 0 && editorOf(left) === undefined,
+      `before=${beforeEscape} after=${pillAnchors(left).length} editor=${editorOf(left) === undefined ? 'none' : 'still there'}`)
+  }
+
+  // --- K.19 敲 `## ` 把段落提升成标题（这是这次改造的核心要求） ---
+  //
+  // 用户原话：「如果用户敲“## 标题”就默认提升为标题」。
+  //
+  // 实现是「块内容变了就重新切块」，而编辑中的块是 textarea，DOM 里不会出现
+  // `<h2>`——所以不能靠找 h2 来验。要验的是两件能观察到的事：
+  // ① 这一块的 textarea 换上了标题那一套排版类（`cw-docs-blockeditor-h2`），
+  //    也就是它当场长得像标题了；
+  // ② 编辑态没退出，光标还在这一块里——否则敲完就要重新点一次，那就不是
+  //    「逐字实时」。
+  // 再加一条 ③：退出编辑后，同一段内容渲染出来确实是 `<h2>`。
+  {
+    const { rendered, withDoc } = await openDocs(projectState(), { docsContent: '普通一段文字\n' })
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    const beforeClass = editor === undefined ? '' : String(editor.props.className)
+    // 光标停在最前面，模拟用户在第一行开头敲 `## `。
+    const promoted = await typeInto(editor, rendered, '## 普通一段文字', 3)
+    const live = editorOf(promoted)
+    const liveClass = live === undefined ? '' : String(live.props.className)
+    check('K.19a typing `## ` restyles the block as a heading without leaving the editor',
+      beforeClass.includes('cw-docs-blockeditor') && !beforeClass.includes('-h')
+        && live !== undefined && liveClass.includes('cw-docs-blockeditor-h2'),
+      `before=${JSON.stringify(beforeClass)} after=${JSON.stringify(liveClass)}`)
+    // 退出编辑，看渲染结果——标记真的被当成标题了，不是只在编辑框里改了字号。
+    if (live !== undefined) await live.props.onKeyDown({ key: 'Escape', preventDefault() {} })
+    const settled = await settle(rendered.runtime)
+    const heading = matching(settled, (node) => node.tag === 'h2')[0]
+    check('K.19a′ after leaving the editor the same text renders as a real h2',
+      heading !== undefined && collectText(heading.children, []).join('') === '普通一段文字',
+      heading === undefined ? 'no h2' : collectText(heading.children, []).join(''))
+  }
+
+  // --- K.19b 删掉 `## ` 又退回段落 ---
+  //
+  // 反方向同样要成立，否则「提升」是不可逆的，用户改错了没法退回来。
+  {
+    const { rendered, withDoc } = await openDocs(projectState(), { docsContent: '## 本来是个标题\n' })
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    const beforeClass = editor === undefined ? '' : String(editor.props.className)
+    const demoted = await typeInto(editor, rendered, '本来是个标题', 0)
+    const live = editorOf(demoted)
+    const liveClass = live === undefined ? '' : String(live.props.className)
+    check('K.19b deleting the `## ` marker drops the block back to plain body styling',
+      beforeClass.includes('cw-docs-blockeditor-h2')
+        && live !== undefined && !liveClass.includes('cw-docs-blockeditor-h'),
+      `before=${JSON.stringify(beforeClass)} after=${JSON.stringify(liveClass)}`)
+    if (live !== undefined) await live.props.onKeyDown({ key: 'Escape', preventDefault() {} })
+    const settled = await settle(rendered.runtime)
+    check('K.19b′ after leaving the editor the same text renders as a paragraph again',
+      matching(settled, (node) => node.tag === 'h2').length === 0
+        && matching(settled, (node) => node.tag === 'p').length === 1,
+      `h2=${matching(settled, (node) => node.tag === 'h2').length} p=${matching(settled, (node) => node.tag === 'p').length}`)
+  }
+
+  // --- K.19c 回车在块中间切开，光标落到新块开头 ---
+  //
+  // 这是「在段落中间按回车」最自然的语义。桩里验的是：块数 +1、内容分成了
+  // 两半、编辑态还在（光标在新块里）。
+  {
+    const { rendered, withDoc } = await openDocs(projectState(), { docsContent: '前半后半\n' })
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    if (editor !== undefined) {
+      await editor.props.onKeyDown({
+        key: 'Enter',
+        shiftKey: false,
+        preventDefault() {},
+        currentTarget: { selectionStart: 2 },
+      })
+    }
+    const split = await settle(rendered.runtime)
+    const still = editorOf(split)
+    check('K.19c Enter in the middle of a block splits it and keeps the caret in the new block',
+      still !== undefined && still.props.value === '后半',
+      still === undefined ? 'editor closed' : JSON.stringify(still.props.value))
+  }
+
+  // --- K.19d Shift+Enter 是软换行，不切块 ---
+  //
+  // 这条是 K.19c 的负控式对照：同一个按键处理里，带 shift 必须直接放行，
+  // 否则用户在段落里想换行却把段落切成了两段。
+  {
+    const { rendered, withDoc } = await openDocs(projectState(), { docsContent: '一段文字\n' })
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    let prevented = false
+    if (editor !== undefined) {
+      await editor.props.onKeyDown({
+        key: 'Enter',
+        shiftKey: true,
+        preventDefault() { prevented = true },
+        currentTarget: { selectionStart: 2 },
+      })
+    }
+    const after = await settle(rendered.runtime)
+    check('K.19d Shift+Enter is left to the browser as a soft line break',
+      !prevented && editorOf(after) !== undefined && editorOf(after).props.value === '一段文字',
+      `prevented=${prevented} value=${editorOf(after) === undefined ? 'closed' : JSON.stringify(editorOf(after).props.value)}`)
+  }
+
+  // --- K.19e 点空行块能插进两段之间 ---
+  //
+  // 空行也是块（kind='blank'）。它必须可点、点了能进编辑态，否则用户想在
+  // 两段之间加一段时无处可点——这是块级编辑器最容易漏掉的一处。
+  {
+    const { rendered, withDoc } = await openDocs(projectState(), { docsContent: '第一段\n\n第三段\n' })
+    const blanks = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-slot-blank')
+    })
+    const clicked = blanks.length === 0 ? undefined : await clickAndSettle(blanks[0], rendered)
+    check('K.19e the blank line between two paragraphs is clickable and opens an empty block editor',
+      blanks.length >= 1 && clicked !== undefined && editorOf(clicked) !== undefined
+        && editorOf(clicked).props.value === '',
+      `blanks=${blanks.length} editor=${clicked === undefined ? 'none' : (editorOf(clicked) === undefined ? 'none' : JSON.stringify(editorOf(clicked).props.value))}`)
+  }
+  // --- K.20 点正文外面就退出编辑态 ---
+  //
+  // 用户原话：「鼠标点一下文档外面要失焦」。
+  //
+  // 判据是 `.cw-docs-body`（正文流 + 胶囊）而不是 `.cw-docs-flow`：胶囊挂在
+  // body 下、不在 flow 里，按 flow 判会让「点胶囊引用这段」先失焦，胶囊当场
+  // 消失，用户点了个空。
+  //
+  // 用 mousedown 而不是 click：失焦要在手指按下的那一刻发生。等 click 就晚了，
+  // 如果目标元素本身会因为退出编辑而变样，click 可能根本发不出来。
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    const bodyEl = matching(withDoc, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-body')
+    })[0]
+    const inside = { nodeType: 1 }
+    const outside = { nodeType: 1 }
+    const ref = bodyEl === undefined ? undefined : bodyEl.props.ref
+    if (ref !== undefined && ref !== null) {
+      ref.current = {
+        getBoundingClientRect: () => ({ top: 0, left: 0, width: 400, height: 300 }),
+        contains: (other) => other === inside,
+        scrollTop: 0,
+        scrollLeft: 0,
+      }
+    }
+    const { editor } = await editBlockAt(withDoc, rendered, 0)
+    const editing = await settle(rendered.runtime)
+    // 挂上之后 document 上必须真有这个监听，否则「点了没反应」就是必然的。
+    const handlers = rendered.documentListeners
+      .filter((entry) => entry.type === 'mousedown')
+      .map((entry) => entry.handler)
+    check('K.20a entering a block editor registers a document-level mousedown listener',
+      editor !== undefined && handlers.length === 1,
+      `editor=${editor === undefined ? 'none' : 'yes'} mousedown=${handlers.length}`)
+
+    // 正文里面按下：继续编辑。这是负控——没有它，「点了就失焦」也能全绿，
+    // 但那样用户点自己正在写的那一段都会被打断。
+    if (handlers.length === 1) handlers[0]({ target: inside })
+    const stillInside = await settle(rendered.runtime)
+    check('K.20b pressing inside the document body keeps the editor open',
+      editorOf(stillInside) !== undefined,
+      `editor=${editorOf(stillInside) === undefined ? 'closed' : 'kept'}`)
+
+    // 正文外面按下：立刻退回渲染态。
+    if (handlers.length === 1) handlers[0]({ target: outside })
+    const left = await settle(rendered.runtime)
+    check('K.20c pressing outside the document body closes the block editor',
+      editorOf(left) === undefined && docSlots(left).length >= 1,
+      `editor=${editorOf(left) === undefined ? 'closed' : 'still open'} slots=${docSlots(left).length}`)
+
+    // 退出编辑后监听必须摘掉：留在 document 上就是一次泄漏，而且下次渲染态
+    // 下随便点哪里都会触发一次无意义的 stopEditing。
+    const afterLeft = rendered.documentListeners.filter((entry) => entry.type === 'mousedown')
+    check('K.20d leaving the editor removes the listener again',
+      afterLeft.length === 0,
+      `mousedown=${afterLeft.length}`)
+    void editing
+  }
+
+  // --- K.21 左列右键菜单：点中一行是文件操作，点空白处只有粘贴 ---
+  //
+  // 用户原话：「左侧文档列表，选中文档右键，需要弹出重命名、删除、复制这些选项。
+  // 右键空白处就是粘贴选项」，并确认复制/粘贴是**文件管理器式**的：复制记下这份
+  // 文档的名字，粘贴生成它的副本（不是把正文写进系统剪贴板）。
+  const menuNodes = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-menu')
+  })
+  const menuLabels = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-menu-item')
+  }).map((node) => collectText(node.children, []).join(''))
+  const menuItem = (tree, label) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-menu-item')
+      && collectText(node.children, []).join('') === label
+  })[0]
+  /** 模拟一次右键：实现会调 preventDefault / stopPropagation，读 clientX / clientY。 */
+  const rightClick = async (node, rendered, x, y) => {
+    // 节点上没有 onContextMenu（实现被改坏了）时不能抛：一抛整个用例文件就崩，
+    // 后面每条断言都跑不到，负控会误以为「没变红」。返回空结果，让断言去报。
+    if (node === undefined || node === null || node.props.onContextMenu === undefined) {
+      return { tree: await settle(rendered.runtime), prevented: false, stopped: false }
+    }
+    let prevented = false
+    let stopped = false
+    await node.props.onContextMenu({
+      clientX: x === undefined ? 120 : x,
+      clientY: y === undefined ? 90 : y,
+      preventDefault() { prevented = true },
+      stopPropagation() { stopped = true },
+    })
+    return { tree: await settle(rendered.runtime), prevented, stopped }
+  }
+  /** 点一个可能不存在的节点：缺了就原样返回，同样是为了不把用例文件打断。 */
+  const clickMaybe = async (node, rendered) => {
+    if (node === undefined || node === null || node.props.onClick === undefined) {
+      return settle(rendered.runtime)
+    }
+    await node.props.onClick()
+    return settle(rendered.runtime)
+  }
+  const itemsBox = (tree) => matching(tree, (node) => {
+    const props = node.props
+    return props !== null && props !== undefined && typeof props.className === 'string'
+      && props.className.split(/\s+/).includes('cw-docs-items')
+  })[0]
+
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    // 没右键之前不该有菜单。
+    check('K.21a no menu is drawn before anything is right-clicked',
+      menuNodes(withDoc).length === 0,
+      `menus=${menuNodes(withDoc).length}`)
+
+    const first = docItems(withDoc)[0]
+    const opened = await rightClick(first, rendered, 120, 90)
+    check('K.21b right-clicking a document offers 引用到对话 / 重命名 / 复制 / 删除, in that order',
+      JSON.stringify(menuLabels(opened.tree)) === JSON.stringify(['引用到对话', '重命名', '复制', '删除']),
+      JSON.stringify(menuLabels(opened.tree)))
+    // 菜单必须是 fixed + 视口坐标，否则会被列表的 overflow 裁掉一半。
+    const menu = menuNodes(opened.tree)[0]
+    const menuStyle = menu === undefined ? undefined : menu.props.style
+    check('K.21c the menu is positioned at the click point in viewport coordinates',
+      menuStyle !== undefined && menuStyle.left === '120px' && menuStyle.top === '90px'
+        && opened.prevented && opened.stopped,
+      menuStyle === undefined ? 'no inline style' : `left=${menuStyle.left} top=${menuStyle.top}`
+        + ` prevented=${opened.prevented} stopped=${opened.stopped}`)
+
+    // 空白处右键：只有粘贴，而且剪贴板还空着，所以禁用。
+    const blankMenu = await rightClick(itemsBox(opened.tree), rendered, 40, 200)
+    check('K.21d right-clicking the empty area offers 新建 and 粘贴, 粘贴 disabled until something is copied',
+      JSON.stringify(menuLabels(blankMenu.tree)) === JSON.stringify(['新建', '粘贴'])
+        && menuItem(blankMenu.tree, '粘贴') !== undefined
+        && menuItem(blankMenu.tree, '粘贴').props.disabled === true
+        && menuItem(blankMenu.tree, '新建').props.disabled !== true,
+      `labels=${JSON.stringify(menuLabels(blankMenu.tree))}`
+        + ` disabled=${String(menuItem(blankMenu.tree, '粘贴') && menuItem(blankMenu.tree, '粘贴').props.disabled)}`)
+
+    // 点「复制」：记下名字、关菜单、给一句提示。
+    const reopened = await rightClick(docItems(blankMenu.tree)[0], rendered)
+    const copied = await clickMaybe(menuItem(reopened.tree, '复制'), rendered)
+    check('K.21e 复制 remembers the document name, closes the menu and says so',
+      menuNodes(copied).length === 0 && textOf(copied).includes('已复制 设计文档.md'),
+      `menus=${menuNodes(copied).length} text=${textOf(copied).slice(0, 80)}`)
+
+    // 再右键空白处：粘贴现在可用，点下去是**复制一份**（POST /docs/copy）。
+    const pasteMenu = await rightClick(itemsBox(copied), rendered)
+    check('K.21f after a copy the 粘贴 item becomes available',
+      menuItem(pasteMenu.tree, '粘贴') !== undefined && menuItem(pasteMenu.tree, '粘贴').props.disabled !== true,
+      `disabled=${String(menuItem(pasteMenu.tree, '粘贴') && menuItem(pasteMenu.tree, '粘贴').props.disabled)}`)
+    const pasted = await clickMaybe(menuItem(pasteMenu.tree, '粘贴'), rendered)
+    check('K.21g 粘贴 duplicates the remembered document under a 副本 name',
+      JSON.stringify(postsTo(rendered, '/docs/copy')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', from: '设计文档.md', to: '设计文档 副本.md' } },
+      ]),
+      JSON.stringify(postsTo(rendered, '/docs/copy')))
+
+    // 粘贴第二次要拿到另一个名字，否则第二次必然撞重名。列表桩没变（还是那一份），
+    // 所以这里验的是「同一个剪贴板连续粘两次得到两个不同的目标名」。
+    const again = await rightClick(itemsBox(pasted), rendered)
+    await clickMaybe(menuItem(again.tree, '粘贴'), rendered)
+    const copyPosts = postsTo(rendered, '/docs/copy')
+    check('K.21h pasting twice produces two different names instead of colliding',
+      copyPosts.length === 2 && copyPosts[1].body.to === '设计文档 副本 2.md',
+      JSON.stringify(copyPosts.map((entry) => entry.body.to)))
+  }
+
+  // --- K.21i 重命名是就地换行，走 /docs/rename，且名字没变就不发请求 ---
+  {
+    const { rendered, withDoc } = await openDocs(projectState())
+    const opened = await rightClick(docItems(withDoc)[0], rendered)
+    const renaming = await clickMaybe(menuItem(opened.tree, '重命名'), rendered)
+    const input = matching(renaming, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '重命名文档'))[0]
+    check('K.21i 重命名 turns that row into an input prefilled with the name, without the .md suffix',
+      input !== undefined && input.props.value === '设计文档'
+        && menuNodes(renaming).length === 0,
+      input === undefined
+        ? 'no input'
+        : `value=${JSON.stringify(input.props.value)} menus=${menuNodes(renaming).length}`)
+
+    if (input !== undefined) await input.props.onChange({ target: { value: '战斗设计' } })
+    const typed = await settle(rendered.runtime)
+    const live = matching(typed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '重命名文档'))[0]
+    if (live !== undefined) await live.props.onBlur()
+    await settle(rendered.runtime)
+    check('K.21j blurring a changed name posts it to /docs/rename, with .md re-appended',
+      JSON.stringify(postsTo(rendered, '/docs/rename')) === JSON.stringify([
+        { method: 'POST', body: { project: 'E:/work/game-a/MyGame', from: '设计文档.md', to: '战斗设计.md' } },
+      ]),
+      JSON.stringify(postsTo(rendered, '/docs/rename')))
+  }
+
+  {
+    // 名字一个字都没改：收起即可，不要发一个把文件改成自己名字的请求。
+    const { rendered, withDoc } = await openDocs(projectState())
+    const opened = await rightClick(docItems(withDoc)[0], rendered)
+    const renaming = await clickMaybe(menuItem(opened.tree, '重命名'), rendered)
+    const input = matching(renaming, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '重命名文档'))[0]
+    if (input !== undefined) await input.props.onBlur()
+    const closed = await settle(rendered.runtime)
+    check('K.21k blurring an unchanged name just closes the row and posts nothing',
+      postsTo(rendered, '/docs/rename').length === 0
+        && matching(closed, (node) => node.tag === 'input' && propIs(node, 'aria-label', '重命名文档')).length === 0,
+      `posts=${JSON.stringify(postsTo(rendered, '/docs/rename'))}`)
+  }
+
+  {
+    // 菜单里的「删除」走已有的确认条，不是直接删——右键菜单点歪一格的代价太大。
+    const { rendered, withDoc } = await openDocs(projectState())
+    const opened = await rightClick(docItems(withDoc)[0], rendered)
+    const asked = await clickMaybe(menuItem(opened.tree, '删除'), rendered)
+    check('K.21l 删除 from the menu still asks for confirmation instead of deleting outright',
+      menuNodes(asked).length === 0 && buttonText(asked, '确定删除') !== undefined
+        && postsTo(rendered, '/docs/delete').length === 0,
+      `confirm=${buttonText(asked, '确定删除') !== undefined} posts=${postsTo(rendered, '/docs/delete').length}`)
+  }
+
+  {
+    // 点菜单外面 / 按 Esc 都要收起。监听挂在 document 上，因为点击可能落在
+    // 列表和菜单之外（正文区）。
+    const { rendered, withDoc } = await openDocs(projectState())
+    const opened = await rightClick(docItems(withDoc)[0], rendered)
+    const handlers = rendered.documentListeners
+    const downHandlers = handlers.filter((entry) => entry.type === 'mousedown').map((entry) => entry.handler)
+    check('K.21m an open menu registers a document-level mousedown listener',
+      menuNodes(opened.tree).length === 1 && downHandlers.length === 1,
+      `menus=${menuNodes(opened.tree).length} mousedown=${downHandlers.length}`)
+    if (downHandlers.length === 1) downHandlers[0]({ target: { nodeType: 1 } })
+    const closed = await settle(rendered.runtime)
+    check('K.21n pressing anywhere else closes the menu',
+      menuNodes(closed).length === 0,
+      `menus=${menuNodes(closed).length}`)
+
+    // --- K.21o 空白处菜单的「新建」直接长出一行输入框，和工具栏按钮同一套 ---
+    // 两条路径必须落到同一个 state（`naming=true` + 空名字），否则用户会看到
+    // 两种不同的新建手感。
+    const createMenu = await rightClick(itemsBox(closed), rendered)
+    const afterNew = await clickMaybe(menuItem(createMenu.tree, '新建'), rendered)
+    const newInput = matching(afterNew, (node) => node.tag === 'input'
+      && propIs(node, 'aria-label', '新文档名'))[0]
+    const newRow = matching(afterNew, (node) => {
+      const props = node.props
+      return props !== null && props !== undefined && typeof props.className === 'string'
+        && props.className.split(/\s+/).includes('cw-docs-item-naming')
+    })[0]
+    check('K.21o 新建 in the empty-area menu opens the same inline naming row as the toolbar button',
+      menuNodes(afterNew).length === 0
+        && newInput !== undefined
+        && newInput.props.value === ''
+        && newInput.props.autoFocus === true
+        && newRow !== undefined,
+      `menus=${menuNodes(afterNew).length} input=${newInput === undefined ? 'none' : JSON.stringify(newInput.props.value)} row=${newRow === undefined ? 'none' : 'yes'}`)
+  }
 }
 
 // ---------------------------------------------------------------------------

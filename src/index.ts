@@ -12,7 +12,9 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { setBuildLogger, resetBuildLogger } from './build/logger.js'
 import { disposeActivity, installActivity } from './activity.js'
@@ -50,8 +52,21 @@ export const name = 'dsh-cocos-workbench'
  * to be registered while `apply` runs, so a missing service is a load-time
  * failure (a pending plugin) instead of a session that silently lacks the
  * pipeline guidance.
+ *
+ * `skills` 刻意**不在**这里：技能是加分项，宿主没有 `@deepseek-ai/dsh-skill`
+ * 时应该少一个技能，而不是让整行插件挂起、15 个工具一起消失。它在 `apply` 里用
+ * `ctx.inject(['skills'], …)` 做软依赖，和下面 `webServer` 同一套路。
  */
 export const inject = ['tools', 'systemPrompt']
+
+/**
+ * 随包发布的技能目录。
+ *
+ * `lib/index.js` 在包根下一层，所以 `../skills` 从模块 URL 出发正好落在
+ * `<包>/skills`，不管装在哪里。写死相对路径是有意的：用 `process.cwd()` 会随
+ * 会话工作区漂移，用绝对路径会让包不可移动。
+ */
+const SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url))
 
 /** Plugin config as written in the `cordis.patch.yml` row. */
 export interface Config {
@@ -165,6 +180,37 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const logger = ctx.logger('dsh-cocos-workbench')
+
+  // 随包发布的技能走宿主自己的技能注册表，而不是让用户手动拷到 `~/.dsh/skills/`。
+  // 复用标准文件系统 provider，所以发现、frontmatter 解析、SKILL.md 加载都跟项目级
+  // 技能完全一样，插件却仍然自带内容。
+  //
+  // 走 `ctx.inject` 而不是插件的 `inject` 列表：`skills` 是宿主服务，缺失时应该只是
+  // 少一个技能，而不是整行插件挂起——那样 15 个工具会一起消失。
+  //
+  // 注册落在**全局层**：这一行挂在 profile 根，`ctx` 就是根上下文，每个 agent preset
+  // 都看得到。`includeDefaultRoots: false` 是关键——否则这个 provider 会把自己的名字
+  // 挂到 `~/.dsh/skills/`、项目 `.dsh/skills/` 等默认根上，跟宿主内置的 `filesystem`
+  // provider 重复发现同一批技能，日志里刷一片「higher-priority skill already exists」。
+  //
+  // 同一层里重名由 rank 决出：本目录是 `custom`（rank 300），高于用户级
+  // `~/.dsh/skills/`（rank 400）。所以用户自己那份 game-design 不会打架——装了插件
+  // 就以插件版为准。
+  try {
+    ctx.inject(['skills'], (skillsCtx) => {
+      skillsCtx.skills.registerProvider((control) => {
+        return new FileSystemSkillProvider(skillsCtx, control, {
+          providerName: 'cocos-workbench',
+          includeDefaultRoots: false,
+          customSkillDirs: [SKILLS_DIR],
+        })
+      })
+      logger.info('bundled skills registered from %s', SKILLS_DIR)
+    })
+  } catch (error) {
+    // 宿主没有 `inject`，或者技能服务缺席：工具链照旧。
+    logger.warn('bundled skills unavailable: %s', error instanceof Error ? error.message : String(error))
+  }
 
   // The workspace switch. Built before the prompt section and before the tools:
   // the section asks it whether to stay quiet, and the gate has to exist before

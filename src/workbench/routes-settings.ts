@@ -31,6 +31,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { peekEnvironment, resolveEnvironment } from '../env/resolver.js'
 import type { EnvironmentSnapshot } from '../env/types.js'
 import { NO_PROJECT_REASON, resolveProjectPath } from '../tools/project.js'
+import { workspaceKeyOfSession } from './project-selection.js'
+import { sidFromQuery } from './routes-project.js'
 import {
   ROUTE_PREFIX,
   WorkbenchHttpError,
@@ -168,15 +170,17 @@ function noProject(): never {
 // GET /settings
 // ---------------------------------------------------------------------------
 
-async function readSettings(req: IncomingMessage): Promise<SettingsView> {
-  const project = resolveProjectPath(projectFromQuery(req))
+async function readSettings(ctx: WebServerContext, req: IncomingMessage): Promise<SettingsView> {
+  // 工作区键：项目、平台、调试开关都按它取，和 `/state` 同一套判据。
+  const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+  const project = resolveProjectPath(projectFromQuery(req), workspace)
   if (project === undefined) noProject()
 
   // `readProjectSettings` throws `settings.no-file` / `settings.invalid`; the
   // route wrapper turns those into the documented envelopes, so the real path
   // and the real reason reach the user unchanged.
   const settings = readProjectSettings(project)
-  const session = getSessionState()
+  const session = getSessionState(workspace)
 
   return {
     project,
@@ -202,7 +206,7 @@ function resolutionFrom(value: unknown): { width?: unknown; height?: unknown } |
   return { width: record['width'], height: record['height'] }
 }
 
-async function saveSettings(req: IncomingMessage): Promise<SettingsSaved> {
+async function saveSettings(ctx: WebServerContext, req: IncomingMessage): Promise<SettingsSaved> {
   const body = await readBody(req)
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new WorkbenchHttpError(WB_CODES.bodyInvalid, 'The request body must be a JSON object.', {
@@ -213,7 +217,9 @@ async function saveSettings(req: IncomingMessage): Promise<SettingsSaved> {
   const fields = body as Record<string, unknown>
 
   const requestedProject = typeof fields['project'] === 'string' ? fields['project'] : undefined
-  const project = resolveProjectPath(requestedProject)
+  // 平台/调试是**这个工作区**的选择：A 工作区保存 android 不该让 B 工作区也变成 android。
+  const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+  const project = resolveProjectPath(requestedProject, workspace)
   if (project === undefined) noProject()
 
   const resolution = resolutionFrom(fields['designResolution'])
@@ -273,7 +279,7 @@ async function saveSettings(req: IncomingMessage): Promise<SettingsSaved> {
     const next = setSessionState({
       ...(platform === undefined ? {} : { platform }),
       ...(debug === undefined ? {} : { debug }),
-    })
+    }, workspace)
     if (platform !== undefined) {
       saved.platform = next.platform
       // The design doc (section 6.7) passes unknown platform ids through to
@@ -387,11 +393,11 @@ export function registerSettingsRoutes(ctx: WebServerContext): () => void {
       if (!requireAdmitted(ctx, req, res)) return
       const method = methodOf(req)
       if (method === 'GET') {
-        await respond(req, res, readSettings)
+        await respond(req, res, inner => readSettings(ctx, inner))
         return
       }
       if (method === 'POST') {
-        await respond(req, res, saveSettings)
+        await respond(req, res, inner => saveSettings(ctx, inner))
         return
       }
       json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${method} is not allowed on /settings.`,

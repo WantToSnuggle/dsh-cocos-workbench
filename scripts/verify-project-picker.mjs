@@ -683,13 +683,12 @@ makeProject(DEFAULT_PROJECT, 'DefaultGame')
     check('4.5d the answer names the project', accepted.body?.data?.projectName === 'SessionGame',
       String(accepted.body?.data?.projectName))
 
-    // The second truth source. Without this line, deleting the
-    // `setDefaultProjectPath()` call in POST /project leaves every check green
-    // while `cocos_build` keeps building the *old* project — the exact failure
-    // mode negative control A2 exists to rule out.
+    // 隔离的负控：不带 `sid` 的这次切换只落到进程级保留键上，**不能**改写 MCP 的
+    // 进程默认值。改造前这里断言的是相反的事（"默认值跟着动"），而那条约定正是
+    // 「A 工作区打开项目，B 工作区跟着变」的成因。现在反过来断言：它不动。
     const mcpAfter = hasMcpService() ? getMcpService().defaultProjectPath : undefined
-    check('4.5e the MCP service default moved to the accepted path', samePath(mcpAfter, SESSION_PROJECT),
-      String(mcpAfter))
+    check('4.5e POST /project leaves the process-wide MCP default alone',
+      samePath(mcpAfter, mcpBefore), `${String(mcpBefore)} -> ${String(mcpAfter)}`)
 
     const stateAfter = await pickerRequest(picker.port, `${ROUTE_PREFIX}/state`)
     check('4.6 the switch is visible on the next GET /state',
@@ -709,8 +708,9 @@ makeProject(DEFAULT_PROJECT, 'DefaultGame')
     const lost = Object.keys(saved).filter((key) => key !== 'projectPath' && after[key] !== saved[key])
     check('4.7 every other environment default survives the switch', lost.length === 0,
       `lost: ${JSON.stringify(lost.map((key) => [key, saved[key], after[key]]))}`)
-    check('4.8 the project default is the accepted path', samePath(after.projectPath, SESSION_PROJECT),
-      String(after.projectPath))
+    // 同上：进程级配置里的 `projectPath` 是**配置文件**的那一份，切换项目不该改它。
+    check('4.8 the configured project default is left untouched', samePath(after.projectPath, saved.projectPath),
+      `${String(saved.projectPath)} -> ${String(after.projectPath)}`)
 
     const plainDir = join(FIXTURE_ROOT, 'plain-post-target')
     writeJson(join(plainDir, 'package.json'), { name: 'plain-npm-package', version: '1.0.0' })
@@ -753,6 +753,124 @@ makeProject(DEFAULT_PROJECT, 'DefaultGame')
     check('4.13a a foreign Host is refused on /projects', foreign.status === 403, String(foreign.status))
     checkEqual('4.13b the loopback gate answers request.not-loopback',
       foreign.body?.code, WB_CODES.notLoopback)
+  } finally {
+    await picker.dispose()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 工作区隔离（用户报的那个 bug 的回归）
+// ---------------------------------------------------------------------------
+//
+// 用户原话：「我在 game 工作区会话下打开了 cocos ai 工具，并打开了项目，我换其他工作区的
+// 会话打开 cocos 工作台的 cocos AI 工具，却还是打开显示 game 工作区的项目，并没有看到
+// 新建项目页面。」
+//
+// 成因是三处**进程级单例**：`/state` 不认会话、`McpService.#defaultProjectPath` 全进程
+// 一份、`environmentDefaults().projectPath` 全进程一份。这一组逐条钉住修好后的行为，
+// 每一条都设计成「改造前必然失败」：
+//
+// - 5.1 在 A 工作区打开项目后，A 自己看得到（否则 5.2 是空过）。
+// - 5.2 B 工作区看不到 A 的项目——**这就是用户报的那一条**。
+// - 5.3 B 工作区看到的是「没有项目」，不是 A 的路径。
+// - 5.4 反向：在 B 工作区打开项目后，A 仍然看得到自己那个（隔离是双向的）。
+// - 5.5 平台选择也按工作区：A 选 android，B 还是 web-mobile。
+// - 5.6 不带 sid 的老调用方仍然落到进程级保留键，行为与改造前一致（不能把老壳弄坏）。
+{
+  const workspaceA = join(FIXTURE_ROOT, 'ws-a')
+  const workspaceB = join(FIXTURE_ROOT, 'ws-b')
+  const projectA = join(workspaceA, 'GameA')
+  const projectB = join(workspaceB, 'GameB')
+  makeProject(projectA, 'GameA')
+  makeProject(projectB, 'GameB')
+  // POST /settings 要写 settings/v2/packages/project.json，缺它就直接 409 settings.no-file，
+  // 那样这一组测的就不是「平台按工作区隔离」而是「没有 settings 文件」。
+  for (const dir of [projectA, projectB]) {
+    writeJson(join(dir, 'settings', 'v2', 'packages', 'project.json'), {
+      __version__: '1.0.0',
+      general: { designResolution: { width: 960, height: 640, fitWidth: false, fitHeight: true } },
+    })
+  }
+
+  const picker = await bootPicker({
+    sessions: {
+      knownSid: 'sid-a',
+      sessionRoot: workspaceA,
+      live: [
+        { id: 'sid-a', cwd: workspaceA },
+        { id: 'sid-b', cwd: workspaceB },
+      ],
+    },
+    workingDirectory: { defaultDirectory: DEFAULT_ROOT },
+  })
+  try {
+    const stateOf = async (sid) => {
+      const answer = await pickerRequest(picker.port,
+        `${ROUTE_PREFIX}/state${sid === undefined ? '' : '?sid=' + encodeURIComponent(sid)}`)
+      return answer.body?.data ?? {}
+    }
+    const openIn = async (sid, projectPath) => pickerRequest(picker.port,
+      `${ROUTE_PREFIX}/project${sid === undefined ? '' : '?sid=' + encodeURIComponent(sid)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: projectPath }),
+      })
+
+    // A 打开自己的项目。
+    const opened = await openIn('sid-a', projectA)
+    check('5.0 the workspace A switch is accepted', opened.status === 200,
+      `${opened.status} ${opened.text.slice(0, 200)}`)
+
+    const stateA = await stateOf('sid-a')
+    check('5.1 workspace A sees the project it opened', samePath(stateA.project, projectA),
+      String(stateA.project))
+
+    // ★ 用户报的那一条。
+    const stateB = await stateOf('sid-b')
+    check('5.2 workspace B does not inherit the project opened in workspace A',
+      !samePath(stateB.project, projectA), String(stateB.project))
+    // B 自己没选过项目时，回退的是插件配置里的全局默认项目（`config.projectPath`，
+    // 也就是 `environmentDefaults().projectPath`）——而不是 A 的选择。这是有意的：
+    // 全局默认是用户给插件设的，不属于任何工作区。
+    check('5.3 workspace B falls back to the configured default, not to workspace A',
+      samePath(stateB.project, REAL_PROJECT), String(stateB.project))
+
+    // 隔离是双向的：B 打开项目之后，A 不该被顶掉。
+    await openIn('sid-b', projectB)
+    const afterB = await stateOf('sid-b')
+    check('5.4a workspace B sees the project it opened', samePath(afterB.project, projectB),
+      String(afterB.project))
+    const afterAB = await stateOf('sid-a')
+    check('5.4b workspace A keeps its own project after B switches', samePath(afterAB.project, projectA),
+      String(afterAB.project))
+
+    // 平台是同一个存储里的另一个字段，走同一套判据。
+    const settingsAnswer = await pickerRequest(picker.port,
+      `${ROUTE_PREFIX}/settings?sid=sid-a`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project: projectA, platform: 'android' }),
+      })
+    check('5.5a workspace A stores its platform', settingsAnswer.status === 200,
+      `${settingsAnswer.status} ${settingsAnswer.text.slice(0, 200)}`)
+    const platformB = (await stateOf('sid-b')).platform
+    check('5.5 the platform chosen in workspace A does not leak into workspace B',
+      platformB === 'web-mobile', String(platformB))
+    const platformA = (await stateOf('sid-a')).platform
+    check('5.5b workspace A really did store its platform', platformA === 'android', String(platformA))
+
+    // 不带 sid 的调用方：落到进程级保留键，与改造前一致。
+    const legacy = await openIn(undefined, DEFAULT_PROJECT)
+    check('5.6a a request without sid is still accepted', legacy.status === 200, String(legacy.status))
+    const legacyState = await stateOf(undefined)
+    check('5.6b a request without sid lands on the process-wide scope',
+      samePath(legacyState.project, DEFAULT_PROJECT), String(legacyState.project))
+    const stillA = await stateOf('sid-a')
+    check('5.6c the process-wide scope does not disturb workspace A',
+      samePath(stillA.project, projectA), String(stillA.project))
+    const stillB = await stateOf('sid-b')
+    check('5.6d the process-wide scope does not disturb workspace B',
+      samePath(stillB.project, projectB), String(stillB.project))
   } finally {
     await picker.dispose()
   }

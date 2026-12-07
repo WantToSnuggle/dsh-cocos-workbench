@@ -22,9 +22,41 @@ import type { JsonValue } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { DaemonError, McpRpcError } from '../daemon/errors.js'
 import type { McpToolInfo, McpToolOutcome } from '../daemon/types.js'
+import type { DaemonStatus } from '../daemon/types.js'
 import { getMcpService, hasMcpService } from '../mcp.js'
 import { COCOS_MCP_CALL, COCOS_MCP_LIST, COCOS_MCP_STATUS } from '../gating/names.js'
 import { failureHint } from '../prompt.js'
+import { selectionOf } from '../workbench/project-selection.js'
+import { NO_PROJECT_REASON, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
+
+/**
+ * 这个调用能看见哪些 daemon。
+ *
+ * daemon 注册表是进程级的（`McpService.statuses()` 返回全部），而「哪些是我的」按工作区算：
+ *
+ * - 给了 `project`：只那一个；
+ * - 有工作区且记着项目：只那一个；
+ * - 有工作区但没记着项目：**一个都没有**。早先这里退化成「全部」，于是 B 工作区
+ *   还没打开项目时，`cocos_mcp_status` 会列出 A 工作区的 daemon，`stop` 还能把它停掉；
+ * - 拿不到工作区（旧壳、脚本）：全部，与改造前一致。
+ *
+ * @returns 可见的 daemon 状态；`undefined` 表示「要的是全部」。
+ */
+export function visibleDaemons(
+  service: { statuses(): DaemonStatus[]; status(projectPath: string): DaemonStatus | undefined },
+  requested: string | undefined,
+  workspace: string | undefined,
+): DaemonStatus[] {
+  if (requested !== undefined) {
+    const one = service.status(requested)
+    return one === undefined ? [] : [one]
+  }
+  if (workspace === undefined) return service.statuses()
+  const own = selectionOf(workspace)
+  if (own === undefined || own === null) return []
+  const one = service.status(own)
+  return one === undefined ? [] : [one]
+}
 
 /** Shape of one status row as exposed to the model. */
 interface StatusView {
@@ -134,7 +166,7 @@ const statusTool = defineTool({
       return [{ type: 'text', text: lines.join('\n') }]
     },
   },
-  async execute(args) {
+  async execute(args, exec) {
     if (!hasMcpService()) {
       return {
         ok: false,
@@ -144,29 +176,32 @@ const statusTool = defineTool({
     }
     const service = getMcpService()
     const action = args.action ?? 'status'
+    // 工作区隔离：不带 `project` 时，只认本工作区记着的那个项目，绝不落到进程级默认值。
+    const workspace = workspaceKeyOfAgent(exec.agent)
+    const target = args.project ?? (workspace === undefined ? undefined : selectionOf(workspace) ?? undefined)
 
     try {
       if (action === 'stop') {
-        await service.stop(args.project)
+        await service.stop(target)
       } else if (action === 'restart') {
-        await service.restart(args.project)
+        if (target === undefined) {
+          return { ok: false, message: `restart failed: ${NO_PROJECT_REASON}`, daemons: [] }
+        }
+        await service.restart(target)
       } else if (action === 'start') {
-        await service.healthCheck(args.project)
+        if (target === undefined) {
+          return { ok: false, message: `start failed: ${NO_PROJECT_REASON}`, daemons: [] }
+        }
+        await service.healthCheck(target)
       }
-      const daemons = (args.project === undefined
-        ? service.statuses()
-        : [service.status(args.project)].filter((entry) => entry !== undefined)
-      ).map(statusView)
+      const daemons = visibleDaemons(service, target, workspace).map(statusView)
       return {
         ok: true,
         message: `${action}: ${daemons.length} daemon(s) known`,
         daemons,
       }
     } catch (error) {
-      const daemons = (args.project === undefined
-        ? service.statuses()
-        : [service.status(args.project)].filter((entry) => entry !== undefined)
-      ).map(statusView)
+      const daemons = visibleDaemons(service, target, workspace).map(statusView)
       return {
         ok: false,
         message: `${action} failed: ${describeError(error)}`,
@@ -312,11 +347,14 @@ const listTool = defineTool({
       return [{ type: 'text', text: lines.join('\n') }]
     },
   },
-  async execute(args) {
+  async execute(args, exec) {
     const service = getMcpService()
-    const all = await service.mcpListTools({
-      ...(args.project === undefined ? {} : { projectPath: args.project }),
-    })
+    // 工作区隔离：不带 `project` 时按本工作区的记录解析，不落到进程级默认值。
+    const projectPath = resolveProjectPath(args.project, workspaceKeyOfAgent(exec.agent))
+    if (projectPath === undefined) {
+      throw new Error(NO_PROJECT_REASON)
+    }
+    const all = await service.mcpListTools({ projectPath })
     const keyword = args.keyword?.trim().toLowerCase()
     const groups = groupCounts(all)
     const includeSchema = args.includeSchema === true
@@ -438,10 +476,16 @@ const callTool = defineTool({
   },
   async execute(args, exec) {
     const service = getMcpService()
-    const callOptions: { projectPath?: string; timeoutMs?: number; signal?: AbortSignal } = {
+    // 工作区隔离：`cocos_mcp_call` 是 105 个工具的总入口，它要是落到进程级默认项目，
+    // A 工作区选的项目就会被 B 工作区的调用静默用掉。
+    const projectPath = resolveProjectPath(args.project, workspaceKeyOfAgent(exec.agent))
+    if (projectPath === undefined) {
+      throw new Error(NO_PROJECT_REASON)
+    }
+    const callOptions: { projectPath: string; timeoutMs?: number; signal?: AbortSignal } = {
+      projectPath,
       signal: exec.signal,
     }
-    if (args.project !== undefined) callOptions.projectPath = args.project
     if (args.timeoutMs !== undefined) callOptions.timeoutMs = args.timeoutMs
 
     const outcome = await service.mcpCall(

@@ -74,6 +74,35 @@ export const WB_CODES = {
   assetsNotFound: 'assets.not-found',
   /** A file is larger than the route is willing to serve. */
   assetsTooLarge: 'assets.too-large',
+  /**
+   * A document name is not a single, ordinary `.md` file name.
+   *
+   * Answers 400. The message names the offending character or the missing
+   * extension, because "invalid name" alone leaves the user guessing which rule
+   * they broke.
+   */
+  docsInvalidName: 'docs.invalid-name',
+  /** A document name resolved outside `game-design/`. */
+  docsOutsideProject: 'docs.outside-project',
+  /** The named document does not exist. */
+  docsNotFound: 'docs.not-found',
+  /** The project has no `game-design/` directory yet. */
+  docsNoDir: 'docs.no-dir',
+  /** A document is larger than the route will read or write. */
+  docsTooLarge: 'docs.too-large',
+  /** Creating a document whose name is already taken. */
+  docsExists: 'docs.exists',
+  /** A document could not be written, created or deleted. */
+  docsWriteFailed: 'docs.write-failed',
+  /**
+   * The document is generated from the others and cannot be edited.
+   *
+   * Answers 409, not 400: the request was well-formed and the file exists, but
+   * writing it would be undone by the next save of any other document. Saying so
+   * is the difference between a rule the user can act on and an edit that
+   * silently disappears.
+   */
+  docsIndexGenerated: 'docs.index-generated',
   /** The build the run button started ended in a failure. */
   runBuildFailed: 'run.build-failed',
   /** The build the run button started exceeded its time budget. */

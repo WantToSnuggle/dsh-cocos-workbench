@@ -27,6 +27,8 @@ import {
   type AssetsListing,
 } from './assets.js'
 import { defineRawRoute, defineRoute, WorkbenchHttpError, type WebServerContext } from './routes.js'
+import { workspaceKeyOfSession } from './project-selection.js'
+import { sidFromQuery } from './routes-project.js'
 import { WB_CODES } from './types.js'
 
 /** The query parameters both routes read. */
@@ -67,8 +69,10 @@ function queryOf(req: IncomingMessage): AssetQuery {
  * because a panel that shows one wording for the settings page and another for
  * the resource page reads as two different bugs.
  */
-function requireProject(requested: string | undefined): string {
-  const project = resolveProjectPath(requested)
+function requireProject(ctx: WebServerContext, req: IncomingMessage, requested: string | undefined): string {
+  // 按会话所属工作区解析：A 工作区选中的项目不能被 B 工作区的资源面板读到。
+  const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+  const project = resolveProjectPath(requested, workspace)
   if (project === undefined) {
     // No explicit `status`: `statusFor` in `routes.ts` already maps `noProject`
     // to 409, and keeping the one table authoritative is why this module
@@ -104,7 +108,7 @@ function registerListRoute(ctx: WebServerContext): () => void {
     run: (req) => {
       const query = queryOf(req)
       try {
-        return { ok: true as const, data: listAssets({ projectRoot: requireProject(query.project), path: query.path }) }
+        return { ok: true as const, data: listAssets({ projectRoot: requireProject(ctx, req, query.project), path: query.path }) }
       } catch (error) {
         asHttpError(error)
       }
@@ -132,7 +136,7 @@ function registerRawRoute(ctx: WebServerContext): () => void {
       const query = queryOf(req)
       let file
       try {
-        file = readAsset({ projectRoot: requireProject(query.project), path: query.path })
+        file = readAsset({ projectRoot: requireProject(ctx, req, query.project), path: query.path })
       } catch (error) {
         asHttpError(error)
       }

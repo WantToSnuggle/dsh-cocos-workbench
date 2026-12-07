@@ -10,7 +10,7 @@ DeepSeek Harness 插件：把 Cocos Creator 项目的创建、构建、预览与
 目标是「一句话到可运行产物」。
 
 **当前状态：骨架 + 环境探测层 + 从零建项目 + 常驻 MCP 桥 + 工具分层 + 异步构建 + 本地预览 + 系统提示 + 工作区级开关 + Web 工作台 + 环境安装通道。**
-已注册 **14 个工具**：`cocos_doctor`（第零层环境检查）、`cocos_find_env`（校验用户给的候选目录）、
+已注册 **15 个工具**：`cocos_doctor`（第零层环境检查）、`cocos_find_env`（校验用户给的候选目录）、
 `cocos_configure_env`（把路径写进配置并立刻复探）、`cocos_fetch`（从 GitHub 下载并逐字节校验；可执行/归档类文件
 经镜像下载必须带 `expectedSha256`，子目录模式按清单里的 git blob SHA-1 校验）、
 `cocos_create`（从零建一个**可构建**的项目）、
@@ -77,6 +77,17 @@ schema 塞进常驻上下文，而一次任务通常只用到两三个。插件�
 
 `skipScene: true` 只建骨架，此时 `ok`/`buildable` 都是 `false`，并明确告诉你「现在 build 会
 以 exit 34 失败」——这个开关是给「场景另外生成」的流程用的，不是省时间的捷径。
+
+**新建项目时还会写三样工程约定**（只在项目原本不存在时会写，已有项目一律不碰）：
+
+| 产物 | 内容 | 为什么要有 |
+| --- | --- | --- |
+| `AGENTS.md` | 10 条硬约束：构建不查类型、脚本三处名字必须一致、`@property` 不加就不生效、生命周期方法名、资源加载、别手工编辑场景和预制体、类型检查怎么跑、验证的边界 | 这些约束是「代码看起来对、游戏里却没生效」的全部来源。写进项目根，任何读 AGENTS.md 的 AI 工具都能拿到，不依赖本插件是否装着。**文件名必须是复数** `AGENTS.md`：DSH、Cursor、Copilot、Claude Code 都只按这个精确名查找，写成单数 `AGENT.md` 会静默不被加载 |
+| `.gitignore` | `library/`、`temp/`、`local/`、`build/`、`profiles/`、`node_modules/` 等 | 前四个是 Cocos 生成物，体积大且可由 `assets/` 重建。**必须早于 `git init` 落盘**，否则首次 `add` 会把 `library/` 一起收进去 |
+| `.git` 仓库 | `git init`（超时 5s） | 新项目直接可提交。已有 `.git` 时跳过，不会覆盖用户自己的提交历史 |
+
+`git` 没装、不在 PATH、或目录只读时**不失败**——只记一条 warning，项目本身仍然可构建。
+「有版本控制」和「能构建」是两件事，不该互相拖累。
 
 **第一层：直接注册的场景工具**（模型最常伸手的三个，已把 `options` 包裹与 `db://` 语义抹平）
 
@@ -204,6 +215,32 @@ cocos_create  →  cocos_build  →  cocos_preview
 `inject` 因此是 `['tools', 'systemPrompt']`——两者都在 apply 之前必须就绪，
 `systemPrompt` 不能等到第一次用时再惰性取。
 
+### 随包发布的技能（`skills/`）
+
+插件自带两个技能（`game-design` 与 `cocos-game-code`），装在包里而不是要求用户手动拷到 `~/.dsh/skills/`。
+`apply` 里用标准文件系统 provider 把它注册进宿主的 `ctx.skills`：
+
+```ts
+ctx.inject(['skills'], (skillsCtx) => {
+  skillsCtx.skills.registerProvider((control) => new FileSystemSkillProvider(skillsCtx, control, {
+    providerName: 'cocos-workbench',
+    includeDefaultRoots: false,
+    customSkillDirs: [SKILLS_DIR],   // = fileURLToPath(new URL('../skills', import.meta.url))
+  }))
+})
+```
+
+三处容易做错的地方：
+
+| 坑 | 后果 | 正确做法 |
+| --- | --- | --- |
+| 把 `skills` 写进插件的 `inject` 数组 | 宿主没装 `@deepseek-ai/dsh-skill` 时**整行插件挂起**，15 个工具一起消失 | 用 `ctx.inject(['skills'], …)` 做软依赖，缺了只是少一个技能 |
+| `includeDefaultRoots: true` | 这个 provider 会连 `~/.dsh/skills/`、项目 `.dsh/skills/` 一起扫，和宿主的 `filesystem` provider 重复发现，日志刷「higher-priority skill already exists」 | 传 `false`，只扫自己的目录 |
+| `package.json` 的 `files` 漏了 `"skills"` | 本地 `file:` 装能用，发到 npm 后技能目录不进 tarball，装完没技能 | 加进 `files` 白名单 |
+
+重名时按 rank 决出：本目录是 `custom`（rank 300），高于用户级 `~/.dsh/skills/`（rank 400），
+所以用户自己那份同名技能装了插件后会被插件版盖住。
+
 ### 失败模式与修复（`FAILURE_PLAYBOOK`）
 
 `src/prompt.ts` 的 `FAILURE_PLAYBOOK` 把设计文档 §9 的十种失败模式写成结构化数据
@@ -234,7 +271,7 @@ cocos_create  →  cocos_build  →  cocos_preview
 
 ### 工作区级开关（工作台里的「Cocos AI 工具」）
 
-14 个工具的 schema 约 9–10 KB/步（`cocos_doctor` 一个就约 900 字符），28 行系统提示也只在
+15 个工具的 schema 约 9–10 KB/步（`cocos_doctor` 一个就约 900 字符），28 行系统提示也只在
 真做 Cocos 任务的会话里有意义。所以工具**默认关闭**，开关的粒度是**工作区**而不是会话：
 不需要时不改 profile、不换 agent preset——只在**每个 agent 自己的 scope** 上叠一层 restriction。
 
@@ -499,8 +536,15 @@ anti-goal 2）：每个候选要么由使用者显式指定（工具参数 / 插
 
 ```
 dsh-cocos-workbench/
-├── package.json          # type=module，main/types 指向 lib/，dsh.bundle.patch 声明为 bundle，files 含 locale
+├── package.json          # type=module，main/types 指向 lib/，dsh.bundle.patch 声明为 bundle，files 含 locale 与 skills
 ├── cordis.patch.yml      # 插件自己的 bundle patch：一行 insert，id=cocos4
+├── skills/               # 随包发布的技能（apply 时注册进 ctx.skills，装完即用，无需手动拷贝）
+│   ├── game-design/      # 游戏设计文档：引导式访谈 → 带数值与决策理由的 GDD
+│   │   ├── SKILL.md      # 核心规则「问完再写」+ 四问 + 必写章节
+│   │   └── references/   # interview.md（13 品类默认值 + 提问脚本）、document.md（骨架 + 完整示例）
+│   └── cocos-game-code/  # 写游戏逻辑代码：脚本 → 挂载 → 构建 → 试玩验证的闭环
+│       ├── SKILL.md      # 四条硬约束：构建不查类型 / 三处名字一致 / @property 声明 / 生命周期方法名
+│       └── references/   # api.md（引擎 API 速查）、verify.md（类型检查）、workflow.md（完整调用序列）
 ├── locale/               # 插件页显示名与描述（en.json / zh.json，被 exports 通配导出）
 │   ├── en.json           # { meta: { title, description } }
 │   └── zh.json           # 中文界面读这份；缺键回落 en
@@ -508,7 +552,7 @@ dsh-cocos-workbench/
 ├── src/index.ts          # 插件入口：name / inject / Config / apply(ctx)
 ├── src/prompt.ts         # 系统提示 section + FAILURE_PLAYBOOK（10 条失败模式）+ failureHint
 ├── src/gating/           # 工作区级开关（每个 agent 一层 deny mask，决策读会话头上的 cwd）
-│   ├── names.ts          # 14 个工具名的单一真相来源（9 个注册点都从此导入）
+│   ├── names.ts          # 15 个工具名的单一真相来源（10 个注册点都从此导入）
 │   ├── types.ts          # GateMode / GateSource / GateDecision / AppliedGate
 │   ├── store.ts          # <profile>/cocos-switch.json 的读写（按规范化工作区路径分键，原子写）
 │   └── gate.ts           # 四个钩子 + 每 agent 一层 restrict + applying 防重入
@@ -539,7 +583,7 @@ dsh-cocos-workbench/
 ├── src/tools/mcp-tools.ts   # 第二层：cocos_mcp_status / cocos_mcp_list / cocos_mcp_call
 ├── src/create/           # 建项目域（cocos_create 的全部实现）
 │   ├── creator.ts        # 编排：环境 → scaffold → 场景 → session 默认项目
-│   ├── scaffold.ts       # `cocos create`（--engine-path 必须放在子命令之前）
+│   ├── scaffold.ts       # `cocos create` + assets 骨架 + 设计文档 + AGENTS.md/.gitignore/git init
 │   ├── scene.ts          # MCP scene-create + 磁盘校验 + 幂等复用
 │   └── types.ts          # CreateRequest / CreateOutcome / ScaffoldResult / SceneResult
 ├── src/preview/          # 预览域（cocos_preview 的全部实现）
@@ -585,6 +629,7 @@ dsh-cocos-workbench/
     ├── verify-install-root.mjs # 验证 1d：安装根选盘（纯函数穷举 / 真实主机 / 虚拟盘树 / D 组负控）
     ├── verify-doctor.mjs # 验证 2：cocos_doctor 的 21 组场景（健康 / 半装 / 修复建议 / 固定安装根 / 两个环境工具）
     ├── verify-create.mjs # 验证 3：cocos_create 的 6 组场景（真建项目 + 真构建 / 重复调用 / skipScene / 坏工具链 / 本地校验 / daemon 起不来）
+    ├── verify-scaffold.mjs # 验证 3b：工程约定脚手架（AGENTS.md / .gitignore / git init 幂等与容错，含 G 组负控）
     ├── verify-dsh-boot.mjs # 验证 4：真实 DSH Loader 级 boot，验证整棵插件树能激活
     ├── verify-daemon.mjs # 验证 5：真实拉起 MCP server，跑状态机 / 工具分层 / 场景工具全生命周期 / 清理
     ├── verify-build.mjs  # 验证 6：真实构建（成功 / 空项目失败 / 冷路径降级 / 卸载清理）
@@ -632,15 +677,16 @@ DSH 启动时会因为找不到入口模块而加载失败。
 | `DSH_WEB_LOG` | DSH Web 日志（取 GUI token） | `verify-client-ui` |
 
 ```bash
-npm run verify        # build + 上面七条基础（load / prompt / gating / install-root / doctor / create / dsh）+ verify:workbench + verify:blank-panel + verify:locale + verify:project-picker + verify:wb-settings + verify:wb-assets + verify:wb-run
+npm run verify        # build + 全部「起一次就能跑完」的验证段（load / prompt / gating / install-root / install-prompt / fetch / doctor / create / scaffold / dsh / workbench / blank-panel / locale / skills / project-picker / workspace-isolation / wb-settings / wb-assets / wb-run）。完整顺序以 package.json 的 verify 脚本为准
 # 同一台机器上若有 GUI 宿主常驻的 Cocos daemon，务必用隔离项目跑 verify:all，避免机器级进程过滤假红：
-RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # 上面十一条里的前七条 + verify:daemon + verify:build + verify:preview + verify:reclaim（真拉 MCP server、真构建、真伺服、真杀进程）
+RECLAIM_PROJECT=<你的工作区>/test-projects/Probe29 npm run verify:all    # verify 的全部内容 + verify:daemon + verify:build + verify:preview + verify:reclaim + 试玩/直播/文档等重资产段（真拉 MCP server、真构建、真伺服、真杀进程）
 npm run verify:load   # 只跑 Cordis 上下文级验证
 npm run verify:prompt # 只跑系统提示 / 失败模式验证
 npm run verify:gating # 只跑工作区级开关验证（restrict 遮挡 / 持久化 / 工作区隔离 / 父子一致 / 路由）
 npm run verify:install-root # 只跑安装根选盘验证（纯函数穷举 + 真实主机 + 虚拟盘树 + D 组负控）
 npm run verify:doctor # 只跑 cocos_doctor 场景验证
 npm run verify:create # 只跑 cocos_create 验证（真建项目 + 真构建，约 1 分钟）
+npm run verify:scaffold # 只跑工程约定脚手架验证（AGENTS.md / .gitignore / git init，纯本地，秒级）
 npm run verify:dsh    # 只跑真实 DSH boot 验证
 npm run verify:workbench # 只跑工作台路由基座验证（信封 / loopback / 405 / 状态码全量表）
 npm run verify:blank-panel # 只跑「环境被删 → 面板空白」回归（严格 selector stub + 真实 client.js + G 组负控）
@@ -1031,11 +1077,11 @@ npm publish --dry-run 2>&1 | grep locale   # 必须看到 locale/en.json 与 loc
 
 ## Web 工作台（对话右侧栏 `Cocos` tab）
 
-除了 14 个工具，插件还给 DSH Web GUI 装了一个**图形工作台**：打开**对话右侧栏**，在「开始」面板
+除了 15 个工具，插件还给 DSH Web GUI 装了一个**图形工作台**：打开**对话右侧栏**，在「开始」面板
 点「Cocos 工作台」guide 卡片（立方体图标），就会打开 `Cocos` tab；它不再常驻左上角
 sidebar 列表，**也不在会话标题栏放图标**。工具给模型用，工作台给人用，同一个项目、
 同一套引擎探测结果；两者由面板最上面那条「Cocos AI 工具」开关连起来——它是
-**工作区级**的，既是「模型在这个工作区里看不看得到那 14 个工具」的开关，也是工作台的总闸。
+**工作区级**的，既是「模型在这个工作区里看不看得到那 15 个工具」的开关，也是工作台的总闸。
 
 ```
 对话右侧栏「开始」面板  [Cocos 工作台]  ← 点这张 guide 卡片
@@ -1778,7 +1824,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（`latest` 是 0.1.0，含 14 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
+从 npm（`latest` 是 0.2.0，含 15 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
@@ -2101,7 +2147,7 @@ dsh plugin --profile web add "file:E:/A08_AIGC/game/OpenCocos/dsh-cocos-workbenc
 
 `remove` + `add` 只改 `node_modules` 和 profile 的 `package.json`。**宿主是在自己启动时建立
 entry 集的**，如果它没有重新对账，就会出现「配置里明明有 `- id: cocos4`、`--dump-config` 也认得，
-但 14 个工具和工作台里的开关全都不存在」的状态。本机实测过一次（当时开关还是 `/cocos` 命令）：
+但 15 个工具和工作台里的开关全都不存在」的状态。本机实测过一次（当时开关还是 `/cocos` 命令）：
 宿主 09:16 启动、插件 10:28 重装，此后 `/cocos` 一直被当成普通聊天，直到手工逼它重新对账（见下）。
 
 **判定方法**：
@@ -2184,10 +2230,10 @@ dsh --profile web --dump-config | grep -A3 cocos4
 | 系统提示段也热挂上了 | 同一会话的系统提示里直接读 | 出现 `## Cocos Creator 4 (dsh-cocos-workbench)` 段（28 行），`Project:` 与 `Engine:` 已填上真实路径与 `v4.0.0-beta.2` |
 | 配置层没被污染 | `diff cordis.patch.yml.before cordis.patch.yml` | 逐字节相同（3557 行） |
 
-14 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_find_env`、
+15 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_find_env`、
 `cocos_configure_env`、`cocos_create`、`cocos_scene_create`、`cocos_scene_node`、
 `cocos_scene_query`、`cocos_build`、`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、
-`cocos_mcp_call`、`cocos_fetch`。
+`cocos_mcp_call`、`cocos_fetch`、`cocos_game`。
 ### 临时挂载（不改 profile）
 
 不想动 profile 的话，可以用 overlay patch 直接 boot：
@@ -2303,7 +2349,7 @@ diff -u "$BASELINE/cordis.patch.yml.before" cordis.patch.yml   # 应该没有差
   `decisionFor()` 只在子 agent 没有 `cwd` 时才沿 session lineage 去借父的。详见「scope 拓扑真相」。
 - **可选服务走 `ctx.inject([...])` 子 fiber，不要写进插件级 `inject`。** `webServer` /
   `connection` 就是例子：写进 `export const inject` 后，没有它们的宿主会让整个插件永久
-  pending，`apply` 根本不跑。子 fiber pending 则只影响工作台路由，14 个工具照常注册。
+  pending，`apply` 根本不跑。子 fiber pending 则只影响工作台路由，15 个工具照常注册。
 - **不传空数组、不传未注册名。** `restrict({})` 与 `restrict({ deny: [] })` 都会抛；
   未注册名同样抛。名字的单一真相来源是 `src/gating/names.ts`，9 个注册点都从那里导入，
   所以「注册名」与「遮挡名」不可能漂移。
@@ -2654,7 +2700,7 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
 | 面板上「已探测到的环境」里写着缺一半，但不知道路径填哪 | 插件只知道自己试过哪些候选，不知道你的 checkout 在哪 | 点那个「让 agent 安装环境」按钮（缺 CLI 时文案是「让 agent 补装 cocos-cli」，缺引擎时是「让 agent 补装 Engine SDK」）——它把一段带位置、硬约束、分步命令与复验项的提示词**填进输入框**（不发送），发出去之后 agent 会调 `cocos_find_env` 校验、`cocos_configure_env` 落盘、`cocos_doctor` 复验。输入框已有内容时不覆盖，只把提示词复制到剪贴板；正在发送（`phase !== 'plain'`）时也不写，同样走剪贴板 |
 | 工具说 `ok: true`，但 `requiredFilesPass: false`（装了没构建） | 探测层只认 `dist/cli.js` 与 `package.json.version`，**编译状态不参与判定**——一个没跑过 `npm run build` 的 checkout 也算「找到了」 | 缺的是构建产物：CLI 侧 `dist/cli.js`（`npm run build`），引擎侧 `bin/.dev-cli/editor/loader.js`、`bin/.editor/web-adapter.js`、`bin/.editor/engine-adapter.js`、`bin/.declarations/cc.d.ts`、`bin/.declarations/cc.editor.d.ts`。`cocos_doctor` 的 `required files` 行会逐项列出缺哪个；修复建议里会给出 `compiler:engine` / `build:declaration` 这两条可执行命令（带 `cwd`） |
 | 改了源码、`npm run build` 通过，但插件行为没变 | `file:` 装进 profile 的是**快照**，源目录改了它不会跟着变（跨盘时连已有文件也不同步） | `dsh plugin remove dsh-cocos-workbench` → `dsh plugin add "file:<绝对路径>"` 重装；见「重新安装」一节 |
-| `dsh plugin remove` + `add` 之后，14 个工具和工作台里的开关 **一起消失**，而 `dsh --profile web --dump-config` 里明明有 `- id: cocos4` | 合成配置正确，但**运行时 Loader 里没有这个 entry**：宿主启动时建立 entry 集，那次 `remove`/`add` 改的是 `node_modules`，宿主没有重新对账就还是只认启动快照。实测：宿主 09:16 启动、插件 10:28 重装，此后 `/cocos`（当时还是命令）二十多分钟一直当普通聊天 | 先判定：`cordis_inspect_query` host `Config/listConfigs { name: "dsh-cocos-workbench" }` 返回 **`total: 0` = 根本没加载**。`total: 1` 才算在 Loader 里；`status: "absent"` 只表示「没有可投影的 Config schema」，不代表没加载（`windows-mcp-plugin` 也是 `absent` 而工具正常）。修法：`touch` profile 的 `cordis.patch.yml`（追加一个换行再立刻撤回，净字节不变、只更新 mtime）逼 watcher 重新对账，数秒后 `total` 变 1；仍不行就重启 DSH |
+| `dsh plugin remove` + `add` 之后，15 个工具和工作台里的开关 **一起消失**，而 `dsh --profile web --dump-config` 里明明有 `- id: cocos4` | 合成配置正确，但**运行时 Loader 里没有这个 entry**：宿主启动时建立 entry 集，那次 `remove`/`add` 改的是 `node_modules`，宿主没有重新对账就还是只认启动快照。实测：宿主 09:16 启动、插件 10:28 重装，此后 `/cocos`（当时还是命令）二十多分钟一直当普通聊天 | 先判定：`cordis_inspect_query` host `Config/listConfigs { name: "dsh-cocos-workbench" }` 返回 **`total: 0` = 根本没加载**。`total: 1` 才算在 Loader 里；`status: "absent"` 只表示「没有可投影的 Config schema」，不代表没加载（`windows-mcp-plugin` 也是 `absent` 而工具正常）。修法：`touch` profile 的 `cordis.patch.yml`（追加一个换行再立刻撤回，净字节不变、只更新 mtime）逼 watcher 重新对账，数秒后 `total` 变 1；仍不行就重启 DSH |
 | 工作区的开关关了，但队员（子 agent）还能调 `cocos_*` | 只给父 scope 加了 mask，没给子 scope 加——子 scope 与父是**兄弟**（`bindScopeParent(agentKey, standing.key)`），父的 restriction 到不了子 | 每个 agent 都要在自己的 `agent.ctx` 上加 mask（`src/gating/gate.ts` 的 `applyToAgent`）；每个 agent 读自己会话头上的 `cwd`，别指望 scope 链；见「scope 拓扑真相」 |
 | 在工作台里关掉开关之后再打开，拿不回工具 | 叠了孤儿 mask：`restrict()` 同步触发 `tools/change`，监听器重入 `reapply()` 时每层多叠一个、丢了 disposer | 新版用 `applying` 断递归；确认没有别的插件也在该 scope 上 `restrict` 同一批名字 |
 | 输入 `/cocos on` 没反应，被当成普通聊天 | 0.1.0 起 `/cocos` 命令已移除；开关在「Cocos 工作台」tab 里 | 打开对话右侧栏 → 「Cocos 工作台」→ 面板**最上面**那条「Cocos AI 工具」开关；见「工作区级开关」 |

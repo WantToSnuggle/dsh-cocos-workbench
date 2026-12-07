@@ -35,6 +35,11 @@ export interface CreateRequest {
   sceneTimeoutMs: number
   /** Cancels both child processes. */
   signal?: AbortSignal
+  /**
+   * 工作区键（`workspaceKey`）。新项目只记到这个工作区名下，别的会话的工作台
+   * 打开时仍然是「新建项目」页。
+   */
+  workspace?: string
 }
 
 /** Outcome of the `cocos create` scaffold step. */

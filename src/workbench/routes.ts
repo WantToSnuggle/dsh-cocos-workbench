@@ -45,7 +45,9 @@ import { getPreviewManager, isPlatformId, previewRootOf } from '../preview/manag
 import type { AgentSessionView } from '../preview/server.js'
 import type { PreviewStatus } from '../preview/types.js'
 import { resolveProjectPath } from '../tools/project.js'
+import { workspaceKeyOfSession } from './project-selection.js'
 import { registerAssetsRoutes } from './routes-assets.js'
+import { registerDocsRoutes } from './routes-docs.js'
 import { registerProjectRoutes, sidFromQuery } from './routes-project.js'
 import { registerRunRoutes } from './routes-run.js'
 import { registerSettingsRoutes } from './routes-settings.js'
@@ -119,18 +121,31 @@ export interface RawRouteSpec {
 // ---------------------------------------------------------------------------
 
 /**
- * What the user picked in the panel this run.
+ * What the user picked in the panel this run — **per workspace**.
  *
- * Module-level rather than per-context on purpose: the panel is a single surface
- * over a single plugin instance, and every route resolves the same project
- * through `resolveProjectPath`. A per-request copy would forget the selection
- * between polls.
+ * 这份状态曾经是模块级的单个对象。那意味着「在 A 工作区选了 android」会让 B 工作区的
+ * 面板也显示 android，和项目选择串成同一个问题。现在按工作区分开存，键是
+ * `workspaceKey(session.header.cwd)`；解析不出工作区（没有 sid、会话已失效）时用
+ * {@link PROCESS_SCOPE} 这一格，所以没有 sid 的老调用点行为不变。
+ *
+ * 仍然不落盘：这是「这一轮在面板里选了什么」，重启后回到默认值才是对的。
  */
-const sessionState: WorkbenchSessionState = { platform: 'web-mobile', debug: false }
+const DEFAULT_SESSION_STATE: WorkbenchSessionState = { platform: 'web-mobile', debug: false }
 
-/** The current session selection (a copy: callers must not mutate it). */
-export function getSessionState(): WorkbenchSessionState {
-  return { platform: sessionState.platform, debug: sessionState.debug }
+/** 解析不出工作区时的那格键。与真实工作区键不会撞：归一化后不会是空串。 */
+const PROCESS_SCOPE = ''
+
+/** 工作区 → 面板选择。 */
+const sessionStateByWorkspace = new Map<string, WorkbenchSessionState>()
+
+/**
+ * 读面板选择。
+ *
+ * @param workspace — 归一化后的工作区键；不传则读进程那一格（老行为）。
+ */
+export function getSessionState(workspace?: string): WorkbenchSessionState {
+  const source = sessionStateByWorkspace.get(workspace ?? PROCESS_SCOPE) ?? DEFAULT_SESSION_STATE
+  return { platform: source.platform, debug: source.debug }
 }
 
 /**
@@ -139,8 +154,14 @@ export function getSessionState(): WorkbenchSessionState {
  * Both fields are optional so a settings save can change the platform without
  * touching `debug`. An empty string is rejected rather than stored: a blank
  * platform would reach `cocos_build` as `-p ''`.
+ *
+ * @param workspace — 归一化后的工作区键；不传则写进程那一格（老行为）。
  */
-export function setSessionState(patch: Partial<WorkbenchSessionState>): WorkbenchSessionState {
+export function setSessionState(patch: Partial<WorkbenchSessionState>, workspace?: string): WorkbenchSessionState {
+  const key = workspace ?? PROCESS_SCOPE
+  // 首次写入时以默认值为底，这样只改 platform 的保存不会把 debug 冲掉。
+  const sessionState = sessionStateByWorkspace.get(key) ?? { ...DEFAULT_SESSION_STATE }
+  sessionStateByWorkspace.set(key, sessionState)
   if (patch.platform !== undefined && patch.platform.trim() !== '') {
     const platform = patch.platform.trim()
     // 平台会被直接拼成 build/<platform>，并且每次 /state 都对那个目录做同步统计：
@@ -155,7 +176,7 @@ export function setSessionState(patch: Partial<WorkbenchSessionState>): Workbenc
     sessionState.platform = platform
   }
   if (patch.debug !== undefined) sessionState.debug = patch.debug
-  return getSessionState()
+  return { platform: sessionState.platform, debug: sessionState.debug }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,15 +358,26 @@ const STATUS_BY_CODE: Record<WorkbenchCode, number> = {
   [WB_CODES.bodyInvalid]: 400,
   [WB_CODES.settingsInvalid]: 400,
   [WB_CODES.assetsOutsideProject]: 400,
+  [WB_CODES.docsInvalidName]: 400,
+  [WB_CODES.docsOutsideProject]: 400,
   [WB_CODES.projectInvalid]: 400,
   [WB_CODES.bodyTooLarge]: 413,
   [WB_CODES.assetsTooLarge]: 413,
+  [WB_CODES.docsTooLarge]: 413,
   [WB_CODES.assetsNotFound]: 404,
+  [WB_CODES.docsNotFound]: 404,
+  // The project has no `game-design/` yet — "nothing to edit", like settings.
+  [WB_CODES.docsNoDir]: 409,
+  // The name is taken; the request was fine, the target was not free.
+  [WB_CODES.docsExists]: 409,
+  // 索引是别的文档派生出来的，写它会被下一次保存覆盖掉。
+  [WB_CODES.docsIndexGenerated]: 409,
   [WB_CODES.methodNotAllowed]: 405,
   [WB_CODES.notLoopback]: 403,
   // The host could not do what was asked.
   [WB_CODES.internal]: 500,
   [WB_CODES.settingsWriteFailed]: 500,
+  [WB_CODES.docsWriteFailed]: 500,
   // Domain outcomes: the request worked, the build did not.
   [WB_CODES.runBuildFailed]: 200,
   [WB_CODES.runBuildTimeout]: 200,
@@ -623,8 +655,13 @@ async function environmentFor(): Promise<EnvironmentSnapshot | null> {
  * @param sid - 会话 id。带了才解析得出工作区；没带时 `tools` 为 `null`。
  */
 export async function statePayload(ctx: WebServerContext, gate: Gate, sid?: string): Promise<WorkbenchState> {
-  const project = projectOnDisk(resolveProjectPath(undefined) ?? null)
-  const session = getSessionState()
+  // 工作区键是这个 payload 的分水岭：解析得出来，项目、平台、调试开关、工具开关全都按
+  // 它取；解析不出来（没有 sid、会话已失效）才退回进程级默认值。以前这里固定写
+  // `resolveProjectPath(undefined)`，于是每个会话都看到同一个项目——A 工作区打开的项目
+  // 在 B 工作区显示成「当前项目」，B 连新建项目页都进不去。
+  const workspace = workspaceKeyOfSession(ctx, sid)
+  const project = projectOnDisk(resolveProjectPath(undefined, workspace) ?? null)
+  const session = getSessionState(workspace)
   const snapshot = await environmentFor()
   // `describeInstallRoot`, never `resolveInstallRoot`: this runs on every poll of
   // a rendered panel, and the resolving form searches every drive's install root
@@ -747,6 +784,7 @@ export function installWorkbenchRoutes(ctx: WebServerContext, gate: Gate): void 
     ['run', registerRunRoutes],
     ['settings', registerSettingsRoutes],
     ['assets', registerAssetsRoutes],
+    ['docs', registerDocsRoutes],
     ['tools', registerToolsRoutes],
   ]
 

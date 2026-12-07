@@ -19,11 +19,12 @@
  * @module dsh-cocos-workbench/create/scaffold
  */
 
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { runProcess } from '../env/process.js'
 import { isDirectory, isFile } from '../env/fs-util.js'
+import { DESIGN_INDEX_NAME, refreshIndex } from '../workbench/docs.js'
 import type { ProjectType, ScaffoldResult } from './types.js'
 
 /** The `package.json` every Cocos project must carry. */
@@ -230,4 +231,290 @@ export function ensureAssetSkeleton(projectPath: string, type: ProjectType): str
     }
   }
   return missing
+}
+
+// ---------------------------------------------------------------------------
+// `game-design/` 骨架。
+// ---------------------------------------------------------------------------
+
+/**
+ * 设计文档目录名，项目根下、与 `assets/` 平级。
+ *
+ * 不放进 `assets/`：那里归 Cocos 资源库管，每个文件都要生成 `.meta`、被导入
+ * `library/`、还可能被打进构建包。设计文档这三件事都不需要，放进去只是让引擎
+ * 去跟踪一份它用不上的文件。
+ */
+export const DESIGN_DIR = 'game-design'
+
+/** 新项目里预置的模板文档名。 */
+export const DESIGN_TEMPLATE_NAME = '设计文档.md'
+
+/**
+ * 模板文档的内容。
+ *
+ * 刻意留成骨架而不是范文：用户点开就看到一个可以直接往上写的结构，而不是
+ * 一段需要先删掉的示例文字。
+ */
+export const DESIGN_TEMPLATE_BODY = `# 设计文档
+
+## 玩法
+
+## 操作
+
+## 数值
+
+## 待办
+`
+
+/**
+ * 给刚建好的项目补 `game-design/` 与一份模板文档。
+ *
+ * @returns 没建出来的东西（目录名或文件名）；全部成功时为空。
+ *
+ * 已存在的文件不覆盖：重建一个旧项目时，用户自己写的文档必须原样留着，
+ * 所以模板只在文件不存在时才写。
+ */
+export function ensureDesignDocs(projectPath: string): string[] {
+  const missing: string[] = []
+  const dir = join(projectPath, DESIGN_DIR)
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch {
+    return [DESIGN_DIR]
+  }
+  const template = join(dir, DESIGN_TEMPLATE_NAME)
+  try {
+    if (!existsSync(template)) writeFileSync(template, DESIGN_TEMPLATE_BODY, 'utf8')
+  } catch {
+    missing.push(DESIGN_TEMPLATE_NAME)
+  }
+  // 索引要等模板落盘之后再生成，否则新建的项目第一次打开时索引是空的，
+  // 得等用户动一次文档才出现——那正是最需要它的时候。
+  if (!refreshIndex(projectPath)) missing.push(DESIGN_INDEX_NAME)
+  return missing
+}
+
+// ---------------------------------------------------------------------------
+// `AGENTS.md`：给人和别的 AI 工具看的项目约定。
+// ---------------------------------------------------------------------------
+
+/**
+ * 项目根下的协作说明文件名。
+ *
+ * 必须是复数 `AGENTS.md`：DSH、Cursor、Copilot、Claude Code 都只按这个精确
+ * 文件名查找，单数 `AGENT.md` 谁都不会读，而且**不会报错**——文件明明在那儿，
+ * 助手就是看不见。
+ */
+export const AGENTS_DOC_NAME = 'AGENTS.md'
+
+/**
+ * 项目约定文档的内容。
+ *
+ * 刻意不提任何 DSH 插件工具：这份文件是给「只有编辑器、没有插件」的助手
+ * （Cursor、Copilot 之类）读的，写进 `cocos_build` 之类的工具名只会让它们
+ * 以为自己能调用。同理也不写构建命令——那依赖本机引擎路径，写死必过期。
+ *
+ * 用数组拼接而不是模板字符串：正文里全是行内代码和围栏代码块，模板字符串
+ * 每一处反引号都要转义，改一次错一次。
+ */
+export const AGENTS_DOC_BODY = [
+  '# 项目约定',
+  '',
+  'Cocos Creator 4 项目。以下是任何人或 AI 在这个项目里动手前必须先知道的事。',
+  '',
+  '## 先读这里',
+  '',
+  '- `game-design/设计文档.md` —— 玩法、操作、数值。改玩法前先看，改完同步更新。',
+  '- `assets/` —— Cocos 资源库，目录结构和文件名都受引擎管理。',
+  '',
+  '## 不要碰这些目录',
+  '',
+  '`library/` `temp/` `build/` `profiles/` `local/` 由编辑器生成或维护。手改会在下次打开时',
+  '被覆盖；`library/` 改坏了编辑器要重建全部索引。这些目录已写进 `.gitignore`，不该入库。',
+  '',
+  '## 硬约束一：构建不查类型',
+  '',
+  'Cocos 构建器用 Babel 转译，**不做类型检查**。类型写错、方法名拼错、组件没挂上，',
+  '构建一律成功，产物照样打进去，只有运行时才炸。',
+  '',
+  '实测过：一个故意写 `const x: number = \'not a number\'` 加 `this.doesNotExist()` 的组件，',
+  '构建日志写着 `✓ No assets-related TypeScript errors found!`，产物里错误调用原样保留。',
+  '',
+  '所以写完代码必须自己跑类型检查，不能以「构建通过」作为完成的证据。',
+  '',
+  '## 硬约束二：脚本三处名字必须一致',
+  '',
+  '`@ccclass(\'X\')` 的字符串、`export class X`、文件名 `X.ts`，三者必须完全一致。',
+  '不一致时不一定立刻报错，但组件会挂不上，且**没有任何错误提示**。',
+  '',
+  '## 硬约束三：@property 不加就不生效',
+  '',
+  '字段不加 `@property` 装饰器，在编辑器属性检查器里看不见、存不进场景、运行时永远',
+  '是默认值。这类问题肉眼看不出来。',
+  '',
+  '## 硬约束四：生命周期方法名',
+  '',
+  '`onLoad` / `start` / `update` / `onDestroy` 必须小写且拼对。写成 `Start()` 不报错，',
+  '但永远不会执行。',
+  '',
+  '## 资源加载',
+  '',
+  '`resources.load` 的路径**不带扩展名**，且只有 `assets/resources/` 下的文件能这样加载：',
+  '',
+  '```ts',
+  "resources.load('textures/hero/spriteFrame', SpriteFrame, (err, sf) => { /* ... */ });",
+  '```',
+  '',
+  '## 不要手工编辑场景和预制体',
+  '',
+  '`*.scene` 和 `*.prefab` 是 JSON，里面靠 UUID 互相引用。手工改极易断引用，而且断了之后',
+  '编辑器不报错，只是场景里少了个东西。改场景请在编辑器里操作。',
+  '',
+  '## 类型检查怎么跑',
+  '',
+  '编辑器生成的 `temp/tsconfig.cocos.json` 有 bug：`types` 写的是 `./temp/declarations/cc`，',
+  '但文件就在同目录，相对解析变成 `temp/temp/...`，直接跑必然报 `TS2688`。',
+  '',
+  '不要改那个文件（编辑器会重写）。另建 `temp/tsconfig.probe.json`：',
+  '',
+  '```json',
+  '{',
+  '  "compilerOptions": {',
+  '    "target": "ES2015",',
+  '    "module": "ES2015",',
+  '    "strict": true,',
+  '    "strictNullChecks": false,',
+  '    "noImplicitAny": false,',
+  '    "strictPropertyInitialization": false,',
+  '    "types": ["cc", "jsb", "cc.custom-macro", "cc.env"],',
+  '    "typeRoots": ["./declarations"],',
+  '    "skipLibCheck": true,',
+  '    "experimentalDecorators": true,',
+  '    "isolatedModules": true,',
+  '    "moduleResolution": "node",',
+  '    "noEmit": true',
+  '  },',
+  '  "include": ["../assets/**/*"],',
+  '  "exclude": ["../node_modules", "../library", "../local", "../build", "../profiles"]',
+  '}',
+  '```',
+  '',
+  '```bash',
+  'npx tsc --noEmit -p temp/tsconfig.probe.json',
+  '```',
+  '',
+  '**只认退出码**：0 = 通过，2 = 有错。没有错误时 tsc 一行都不打印，不要误判成命令没执行。',
+  '',
+  '`skipLibCheck` 是必须的——引擎自带的 `cc.d.ts` 与新版 TypeScript 不兼容，不开会淹在',
+  '几十条引擎自身的报错里。',
+  '',
+  '## 验证的边界',
+  '',
+  '只写代码的话，到这里为止：类型检查能保证类型对，**不能保证跑起来对**。',
+  '',
+  '运行时行为（组件有没有挂上、`start()` 有没有执行、点了有没有反应）无法靠读代码或跑',
+  '类型检查确认，必须在 Cocos Creator 编辑器里打开项目预览才能看到。',
+  '',
+  '所以交付时必须说清楚自己验证到哪一步：**类型检查通过不等于功能可用**。需要用户在',
+  '编辑器里确认的事，要明确列出来，不要用「已完成」「可以用了」掩盖没验证的部分。',
+  '',
+].join('\n')
+
+/**
+ * 给刚建好的项目写 `AGENTS.md`。
+ *
+ * @returns 没写出来的文件名；成功时为空。
+ *
+ * 已存在的文件不覆盖：用户可能已经自己写过约定，重建项目时必须原样留着。
+ */
+export function ensureAgentsDoc(projectPath: string): string[] {
+  const target = join(projectPath, AGENTS_DOC_NAME)
+  try {
+    if (!existsSync(target)) writeFileSync(target, AGENTS_DOC_BODY, 'utf8')
+  } catch {
+    return [AGENTS_DOC_NAME]
+  }
+  return []
+}
+
+// ---------------------------------------------------------------------------
+// `.gitignore` 与 git 仓库。
+// ---------------------------------------------------------------------------
+
+/** 项目根下的忽略规则文件名。 */
+export const GITIGNORE_NAME = '.gitignore'
+
+/**
+ * 新项目的忽略规则。
+ *
+ * 只列 Cocos 自己生成、或明显不该入库的东西：`library/` 是资源库索引（可由
+ * `assets/` 重建），`temp/` 是编辑器缓存，`build/` 是构建产物，`profiles/`
+ * 是编辑器窗口布局之类的本机状态，`local/` 是本地配置。`assets/` 与
+ * `settings/` 必须入库，否则换机器 clone 下来项目是空的。
+ */
+export const GITIGNORE_BODY = [
+  '# Cocos Creator 生成或维护的目录，可由 assets/ 重建',
+  'library/',
+  'temp/',
+  'local/',
+  'build/',
+  'profiles/',
+  '',
+  '# 依赖',
+  'node_modules/',
+  '',
+  '# 编辑器与系统文件',
+  '.DS_Store',
+  'Thumbs.db',
+  '*.log',
+  '',
+].join('\n')
+
+/**
+ * 给刚建好的项目写 `.gitignore`。
+ *
+ * @returns 没写出来的文件名；成功时为空。
+ *
+ * 已存在的文件不覆盖，理由同 {@link ensureAgentsDoc}。
+ */
+export function ensureGitignore(projectPath: string): string[] {
+  const target = join(projectPath, GITIGNORE_NAME)
+  try {
+    if (!existsSync(target)) writeFileSync(target, GITIGNORE_BODY, 'utf8')
+  } catch {
+    return [GITIGNORE_NAME]
+  }
+  return []
+}
+
+/** `git init` 的预算：本机实测远低于 1 秒，5 秒足够判定卡死。 */
+export const GIT_INIT_TIMEOUT_MS = 5_000
+
+/**
+ * 在项目根初始化 git 仓库。
+ *
+ * 已有的 `.git` 不动：重建旧项目时不能覆盖用户自己的仓库（那里可能有提交历史）。
+ *
+ * @returns 失败原因；成功或无需操作时为空。
+ *
+ * 不抛错：git 没装、PATH 里没有、或项目目录只读，都只是「这个项目没有版本控制」，
+ * 项目本身仍然可构建。调用方把它记成一条 warning 就够了。
+ */
+export async function ensureGitRepo(projectPath: string): Promise<string | undefined> {
+  if (existsSync(join(projectPath, '.git'))) return undefined
+  let run
+  try {
+    run = await runProcess('git', ['init'], { cwd: projectPath, timeoutMs: GIT_INIT_TIMEOUT_MS })
+  } catch (error) {
+    return `git init could not run: ${error instanceof Error ? error.message : String(error)}`
+  }
+  if (run.spawnError !== undefined) {
+    return `git is not available (${run.spawnError}); the project was created without version control`
+  }
+  if (run.timedOut) return `git init timed out after ${GIT_INIT_TIMEOUT_MS} ms`
+  if (run.exitCode !== 0) {
+    const detail = [...tailLines(run.stdout, 3), ...tailLines(run.stderr, 3)].join(' ').trim()
+    return `git init failed with exit code ${run.exitCode}${detail === '' ? '' : `: ${detail}`}`
+  }
+  return undefined
 }

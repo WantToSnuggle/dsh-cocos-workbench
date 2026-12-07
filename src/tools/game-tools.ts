@@ -24,7 +24,7 @@ import { AGENT_MESSAGES, AgentRequestError } from '../preview/server.js'
 import type { AgentObserve, AgentResult, AgentShellInfo, AgentStep, PreviewServer } from '../preview/server.js'
 import { runProject, RunRejectedError, resolveRunPlatform } from '../workbench/run.js'
 import type { RunView } from '../workbench/run.js'
-import { NO_PROJECT_REASON, resolveProjectPath } from './project.js'
+import { NO_PROJECT_REASON, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
 
 /** 截图落盘的位置：项目 `temp/` 下。绝不能是 `assets/`，那会触发一次重建。 */
 const PLAYTEST_DIR = ['temp', 'playtest']
@@ -615,13 +615,14 @@ const gameTool = defineTool({
     // 会话身份：同一个项目的两个会话共用一台预览服务器，试玩指令必须认人。
     // 没有会话上下文时退化成空串，与老壳（不带 sid）同组，保持旧行为。
     const owner = exec.agent === undefined ? '' : String(exec.agent.id)
-    const projectPath = resolveProjectPath(args.project)
+    const workspace = workspaceKeyOfAgent(exec.agent)
+    const projectPath = resolveProjectPath(args.project, workspace)
     if (projectPath === undefined) {
       return { ok: false, action, status: 'failed', code: 'no-project', reason: NO_PROJECT_REASON, text: NO_PROJECT_REASON }
     }
     let platform: string
     try {
-      platform = resolveRunPlatform(args.platform)
+      platform = resolveRunPlatform(args.platform, workspace)
     } catch (error) {
       return failed(action, 'platform.invalid', error instanceof Error ? error.message : String(error), { project: projectPath })
     }
@@ -646,7 +647,7 @@ const gameTool = defineTool({
     if (action === 'run') {
       let outcome: RunView
       try {
-        outcome = await runProject({ project: projectPath, platform, force: args.force === true })
+        outcome = await runProject({ project: projectPath, platform, force: args.force === true, ...(workspace === undefined ? {} : { workspace }) })
       } catch (error) {
         if (error instanceof RunRejectedError || error instanceof PreviewRejectedError) {
           return failed(action, error instanceof RunRejectedError ? error.code : 'preview.failed', error.message, {

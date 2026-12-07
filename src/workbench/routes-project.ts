@@ -39,9 +39,8 @@ import { statSync } from 'node:fs'
 import { normalize, resolve } from 'node:path'
 
 import type { Gate } from '../gating/gate.js'
-import { configureEnvironmentDefaults, environmentDefaults } from '../env/resolver.js'
-import { getMcpService, hasMcpService } from '../mcp.js'
-import { getPreviewManager } from '../preview/manager.js'
+import { stopUnusedPreviews } from './preview-lifecycle.js'
+import { PROCESS_SCOPE, rememberSelection, workspaceKeyOfSession } from './project-selection.js'
 import { scanWorkspaceProjects, isCocosProjectDir, type ProjectCandidate } from './project-scan.js'
 import {
   defineRoute,
@@ -413,27 +412,19 @@ export function registerProjectRoutes(ctx: WebServerContext, gate: Gate): () => 
           })
       }
 
-      // Two writes, both in memory. The MCP service is the tools' view of the
-      // active project; the environment defaults are the resolver's view. They
-      // are separate stores, so a switch has to touch both or the tools and the
-      // build disagree about which project is open.
-      if (hasMcpService()) {
-        try {
-          getMcpService().setDefaultProjectPath(absolute)
-        } catch {
-          // Disposed between the check and the call: the environment default
-          // below is still written, so the switch is not lost.
-        }
-      }
-      // The spread is load-bearing: `configureEnvironmentDefaults` *replaces*
-      // the object, so passing only `projectPath` would erase `nodePath`,
-      // `cliPath` and `enginePath` and every later tool call would fail to find
-      // the interpreter. `verify-project-picker.mjs` (4.7) asserts this.
-      configureEnvironmentDefaults({ ...environmentDefaults(), projectPath: absolute })
+      // 只写这个工作区的记录。
+      //
+      // 以前这里写的是两处进程级默认值（`McpService.#defaultProjectPath` 和
+      // `environmentDefaults().projectPath`），于是「在 A 工作区打开了一个项目」等于
+      // 「整个进程都打开了那个项目」：B 工作区打开工作台看到的是 A 的项目，连新建项目页
+      // 都进不去。现在选择按工作区存，工具侧通过 `resolveProjectPath(…, workspace)` 读它。
+      const workspace = workspaceKeyOfSession(ctx, sidFromQuery(req))
+      rememberSelection(workspace ?? PROCESS_SCOPE, absolute)
 
-      // 换了项目，旧项目的预览就没人看了：不在这里收掉，它会一直监听，资源一变还自动
-      // 重建。放在服务端而不是只靠面板：面板刷新后不记得有这个预览，就不会去停它。
-      await getPreviewManager()?.stopExcept(absolute)
+      // 换了项目，这个工作区原来那个项目的预览就没人看了——但**只**收掉「没有任何工作区
+      // 记着」的那些。别的工作区还在用的预览必须留着，否则 B 工作区切一次项目就把
+      // A 工作区的预览关了。规则与 `cocos_create` 共用一份，见 `stopUnusedPreviews()`。
+      await stopUnusedPreviews()
 
       return { ok: true as const, data: await statePayload(ctx, gate, sidFromQuery(req)) }
     },

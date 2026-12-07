@@ -33,6 +33,7 @@ import type { McpToolOutcome } from '../daemon/types.js'
 import { getMcpService } from '../mcp.js'
 import { COCOS_SCENE_CREATE, COCOS_SCENE_NODE, COCOS_SCENE_QUERY } from '../gating/names.js'
 import { describeError } from './mcp-tools.js'
+import { NO_PROJECT_REASON, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
 
 /**
  * `NodeType` values accepted by `scene-create-node-by-type`.
@@ -155,10 +156,15 @@ function renderSceneOutcome(_args: unknown, value: SceneOutcome) {
 async function callScene(
   tool: string,
   args: Record<string, unknown>,
-  options: { project?: string; timeoutMs?: number; signal?: AbortSignal },
+  options: { project?: string; workspace?: string; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<SceneOutcome> {
-  const callOptions: { projectPath?: string; timeoutMs?: number; signal?: AbortSignal } = {}
-  if (options.project !== undefined) callOptions.projectPath = options.project
+  // 项目在这里解析，不在 `McpService` 里：`#defaultProjectPath` 是**全进程一份**的，
+  // 让场景工具落到它上面，A 工作区选的项目会被 B 工作区的 `cocos_scene_*` 静默用掉。
+  // `resolveProjectPath()` 会先看本工作区的记录，再退回配置默认值。
+  const projectPath = resolveProjectPath(options.project, options.workspace)
+  if (projectPath === undefined) return failure(tool, NO_PROJECT_REASON)
+
+  const callOptions: { projectPath: string; timeoutMs?: number; signal?: AbortSignal } = { projectPath }
   if (options.timeoutMs !== undefined) callOptions.timeoutMs = options.timeoutMs
   if (options.signal !== undefined) callOptions.signal = options.signal
   try {
@@ -225,7 +231,7 @@ const sceneCreateTool = defineTool({
     return callScene(
       'scene-create',
       { options: compact({ dbURL, baseName: args.baseName, templateType: args.templateType }) },
-      { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal },
+      { project: args.project, workspace: workspaceKeyOfAgent(exec.agent), timeoutMs: args.timeoutMs, signal: exec.signal },
     )
   },
   presentCall(args) {
@@ -334,7 +340,12 @@ const sceneNodeTool = defineTool({
     render: renderSceneOutcome,
   },
   async execute(args, exec) {
-    const options = { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal }
+    const options = {
+      project: args.project,
+      workspace: workspaceKeyOfAgent(exec.agent),
+      timeoutMs: args.timeoutMs,
+      signal: exec.signal,
+    }
 
     if (args.action === 'create') {
       if (args.nodeType === undefined) {
@@ -425,7 +436,12 @@ const sceneQueryTool = defineTool({
     render: renderSceneOutcome,
   },
   async execute(args, exec) {
-    const options = { project: args.project, timeoutMs: args.timeoutMs, signal: exec.signal }
+    const options = {
+      project: args.project,
+      workspace: workspaceKeyOfAgent(exec.agent),
+      timeoutMs: args.timeoutMs,
+      signal: exec.signal,
+    }
     if ((args.target ?? 'current') === 'current') {
       return callScene('scene-query-current', {}, options)
     }

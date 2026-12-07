@@ -1,6 +1,6 @@
 {
   "name": "dsh-cocos-workbench",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "DeepSeek Harness plugin that drives Cocos Creator 4 projects: project scaffold, build, preview and MCP scene tools.",
   "keywords": [
     "dsh",
@@ -35,6 +35,7 @@
   "files": [
     "lib",
     "src",
+    "skills",
     "cordis.patch.yml",
     "locale",
     "README.md",
@@ -53,11 +54,15 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-skill-filesystem": ">=0.1.0-rc.7 <0.3.0",
     "@deepseek-ai/dsh-system-prompt": ">=0.1.0-rc.7 <0.3.0",
     "@deepseek-ai/dsh-tools": ">=0.1.0-rc.7 <0.3.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
+      "optional": false
+    },
+    "@deepseek-ai/dsh-skill-filesystem": {
       "optional": false
     },
     "@deepseek-ai/dsh-system-prompt": {
@@ -70,6 +75,7 @@
   "devDependencies": {
     "@deepseek-ai/dsh-commands": "^0.1.0-rc.7",
     "@deepseek-ai/dsh-session": ">=0.1.0-rc.7 <0.3.0",
+    "@deepseek-ai/dsh-skill-filesystem": "^0.1.0-rc.8",
     "@types/node": "^24",
     "typescript": "^5.9.3"
   },
@@ -84,11 +90,13 @@
     "verify:gating": "node scripts/verify-gating.mjs",
     "verify:doctor": "node scripts/verify-doctor.mjs",
     "verify:create": "node scripts/verify-create.mjs",
+    "verify:scaffold": "node scripts/verify-scaffold.mjs",
     "verify:dsh": "node scripts/verify-dsh-boot.mjs",
     "verify:daemon": "node scripts/verify-daemon.mjs",
     "verify:workbench": "node scripts/verify-workbench.mjs",
     "verify:blank-panel": "node scripts/verify-blank-panel.mjs",
     "verify:locale": "node scripts/verify-locale.mjs",
+    "verify:skills": "node scripts/verify-skills.mjs",
     "verify:install-root": "node scripts/verify-install-root.mjs",
     "verify:install-prompt": "node scripts/verify-install-prompt.mjs",
     "verify:fetch": "node scripts/verify-fetch.mjs",
@@ -96,8 +104,9 @@
     "verify:wb-settings": "node scripts/verify-wb-settings.mjs",
     "verify:wb-assets": "node scripts/verify-wb-assets.mjs",
     "verify:project-picker": "node scripts/verify-project-picker.mjs",
-    "verify": "npm run build && npm run verify:harness && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:install-root && npm run verify:install-prompt && npm run verify:fetch && npm run verify:doctor && npm run verify:create && npm run verify:dsh && npm run verify:workbench && npm run verify:blank-panel && npm run verify:locale && npm run verify:project-picker && npm run verify:wb-settings && npm run verify:wb-assets && npm run verify:wb-run",
-    "verify:all": "npm run verify && npm run verify:daemon && npm run verify:build && npm run verify:preview && npm run verify:reclaim && npm run verify:agent-play && npm run verify:background-play && npm run verify:fill-mode && npm run verify:chrome && npm run verify:profile-sweep",
+    "verify:workspace-isolation": "node scripts/verify-workspace-isolation.mjs",
+    "verify": "npm run build && npm run verify:harness && npm run verify:load && npm run verify:prompt && npm run verify:gating && npm run verify:install-root && npm run verify:install-prompt && npm run verify:fetch && npm run verify:doctor && npm run verify:create && npm run verify:scaffold && npm run verify:dsh && npm run verify:workbench && npm run verify:blank-panel && npm run verify:locale && npm run verify:skills && npm run verify:project-picker && npm run verify:workspace-isolation && npm run verify:wb-settings && npm run verify:wb-assets && npm run verify:wb-run",
+    "verify:all": "npm run verify && npm run verify:daemon && npm run verify:build && npm run verify:preview && npm run verify:reclaim && npm run verify:agent-play && npm run verify:background-play && npm run verify:fill-mode && npm run verify:chrome && npm run verify:profile-sweep && npm run verify:docs && npm run verify:docs-prompt && npm run verify:markdown-table",
     "verify:build": "node scripts/verify-build.mjs",
     "verify:preview": "node scripts/verify-preview.mjs",
     "verify:reclaim": "node scripts/verify-reclaim.mjs",
@@ -107,11 +116,14 @@
     "verify:fill-mode": "node scripts/verify-fill-mode.mjs",
     "verify:chrome": "node scripts/verify-chrome.mjs",
     "verify:profile-sweep": "node scripts/verify-profile-sweep.mjs",
+    "verify:docs": "node scripts/verify-docs.mjs",
+    "verify:docs-prompt": "node scripts/verify-docs-prompt.mjs",
     "verify:agent-play": "node scripts/verify-agent-play.mjs",
     "verify:background-play": "node scripts/verify-background-play.mjs",
     "verify:live:watcher": "node scripts/verify-live-watcher.mjs",
     "verify:live:lan": "node scripts/verify-lan-qr.mjs",
-    "verify:live": "node scripts/verify-live-preview.mjs && npm run verify:live:inject && npm run verify:live:watcher && npm run verify:live:lan && npm run verify:live:device"
+    "verify:live": "node scripts/verify-live-preview.mjs && npm run verify:live:inject && npm run verify:live:watcher && npm run verify:live:lan && npm run verify:live:device",
+    "verify:markdown-table": "node scripts/verify-markdown-table.mjs"
   },
   "engines": {
     "node": ">=22"

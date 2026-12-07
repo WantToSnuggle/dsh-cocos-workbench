@@ -178,9 +178,15 @@ try {
       utimesSync(dir, past, past)
       sweepStaleProfiles()
       const after = count(dir)
+      // 判据是「不许删」，所以只要求条目数**不减少**。
+      //
+      // 原来写的是 `after === before`，会偶发报红：浏览器还活着，sweep 跑的那
+      // 几十毫秒里它随时可能再落一个文件，`before=440 after=441` 就红了——那
+      // 不是缺陷，正是「它还在用这个 profile」的证据。删掉条目才会让数字变小，
+      // 所以 `after >= before` 才是这条回归真正要钉的性质。
       check(
         'A10 运行中的 profile 不许删',
-        existsSync(dir) && after === before,
+        existsSync(dir) && after >= before,
         `before=${before} after=${after} exists=${existsSync(dir)}`,
       )
     } finally {
