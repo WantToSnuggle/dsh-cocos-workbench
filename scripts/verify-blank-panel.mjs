@@ -1955,6 +1955,38 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       textOf(onTab).slice(0, 90))
   }
 
+  // --- K.7d 索引.md 钉在列表第一行 ---
+  // 它是其余文档的投影，也是这个目录的入口：先看到「有哪些文档、各讲了什么小节」
+  // 再决定点开哪份。位置错了这一行就白给，所以直接钉死行序，不只钉「存在」。
+  {
+    const rendered = await renderTab(srcSource, projectState(), {
+      docsListing: {
+        dir: 'game-design',
+        exists: true,
+        entries: [
+          { name: '战斗设计.md', size: 6, mtimeMs: 0 },
+          { name: '索引.md', size: 6, mtimeMs: 0 },
+          { name: '设计文档.md', size: 6, mtimeMs: 0 },
+        ],
+      },
+    })
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '文档'), rendered)
+    const names = docItems(onTab).map((node) => {
+      const name = matching(node, (child) => child.tag === 'span'
+        && typeof child.props.className === 'string'
+        && child.props.className.split(/\s+/).includes('cw-docs-name'))[0]
+      return name === undefined ? '?' : textOf(name)
+    })
+    const firstRow = docItems(onTab)[0]
+    const badge = firstRow === undefined ? undefined : matching(firstRow, (node) => node.tag === 'span'
+      && typeof node.props.className === 'string'
+      && node.props.className.split(/\s+/).includes('cw-docs-auto'))[0]
+    check('K.7d 索引.md sits on the first row of the list, still carrying the 自动 badge',
+      names[0] === '索引.md' && names.length === 3
+        && badge !== undefined && textOf(badge) === '自动',
+      `names=${JSON.stringify(names)} badge=${badge === undefined ? 'none' : textOf(badge)}`)
+  }
+
   // --- K.8 / K.9 删除要二次确认 ---
   {
     const { rendered, withDoc } = await openDocs(projectState())

@@ -5248,11 +5248,12 @@ window.__ModuleLoader__.load({
       // 正在重命名的那一行**就地**换成输入框（不是跳到列表顶上）：改名字的时候
       // 眼睛盯着的是原来那一行，把它挪走会让人以为自己点错了文件。
       //
-      // `索引.md` 排在列表末尾并带一个「自动」角标：它不是用户写的文档，是其余
-      // 文档的投影。放最前面会让人以为它是主文档、第一眼就去点它。
+      // `索引.md` 排在最前并带一个「自动」角标：它是其余文档的投影，也是这个目录
+      // 的入口——先看到「有哪些文档、各自讲了什么小节」，再决定点开哪一份。
+      // 角标和 title 说明它不是用户写的，免得被当成主文档去编辑（点它只会提示）。
       const sorted = listing.entries.slice().sort((a, b) => {
-        const ai = a.name === DESIGN_INDEX_NAME ? 1 : 0
-        const bi = b.name === DESIGN_INDEX_NAME ? 1 : 0
+        const ai = a.name === DESIGN_INDEX_NAME ? 0 : 1
+        const bi = b.name === DESIGN_INDEX_NAME ? 0 : 1
         if (ai !== bi) return ai - bi
         return 0
       })
