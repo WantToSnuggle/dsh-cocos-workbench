@@ -1,8 +1,10 @@
 # 发布与上架流程（dsh-cocos-workbench）
 
-从「决定版本号」到「市场条目 PR 合并」的完整流程。适用于本仓库任意一次正式发布，命令按 Windows PowerShell 5 编写，macOS/Linux 把 `Get-FileHash` 换成 `sha1sum` / `sha256sum` 即可。
+从「决定版本号」到「发布后自检」的完整流程。适用于本仓库任意一次正式发布，命令按 Windows PowerShell 5 编写，macOS/Linux 把 `Get-FileHash` 换成 `sha1sum` / `sha256sum` 即可。
 
-核心顺序不能颠倒：**定版本 → 升版本 → 构建验证 → 提交打 tag → npm 发布 → GitHub Release 传附件 → 市场条目 PR → 发布后自检**。市场条目的 `tarball` 指向 Release 附件，附件又取自 npm 发布包，任何一步提前都会拿到 404 或对不上的哈希。
+核心顺序不能颠倒：**定版本 → 升版本 → 构建验证 → 提交打 tag → npm 发布 → GitHub Release 传附件 → 发布后自检**。市场条目的 `tarball` 指向 Release 附件，附件又取自 npm 发布包，任何一步提前都会拿到 404 或对不上的哈希。
+
+> 市场条目（第 7 节）只在首次收录、改名、改能力声明或停发 npm 时才需要动。日常发版**不用再提市场 PR**——条目的 `tarball` 已改成 `releases/latest/download/dsh-cocos-workbench.tgz`，配合第 6 节多传的那份无版本号附件，链接永远指向最新 Release。
 
 > 本文只是文档，不在 `package.json` 的 `files` 白名单里，不会进 npm 包，也不影响 Release 附件的字节一致性。
 
@@ -187,7 +189,7 @@ curl.exe -sL -o $p "https://registry.npmjs.org/dsh-cocos-workbench/-/dsh-cocos-w
 
 建 Release（二选一）：
 
-- **网页**：仓库 → Releases → Draft a new release → 选已推送的 tag `v<version>` → 标题 `v<version> — dsh-cocos-workbench <version>` → 粘贴发布说明 → 把 `%TEMP%\dsh-cocos-workbench-<version>.tgz` 拖进附件区 → Publish release。
+- **网页**：仓库 → Releases → Draft a new release → 选已推送的 tag `v<version>` → 标题 `v<version> — dsh-cocos-workbench <version>` → 粘贴发布说明 → 把 `%TEMP%\dsh-cocos-workbench-<version>.tgz` 拖进附件区 → **再拖一次同一份文件，把附件名改成不带版本号的 `dsh-cocos-workbench.tgz`**（两个附件字节相同，见下）→ Publish release。
 - **gh CLI**（本机未安装，需要时先 `winget install GitHub.cli` 并 `gh auth login`）：
 
   ```powershell
@@ -196,6 +198,10 @@ curl.exe -sL -o $p "https://registry.npmjs.org/dsh-cocos-workbench/-/dsh-cocos-w
     --repo WantToSnuggle/dsh-cocos-workbench `
     --title "v$v — dsh-cocos-workbench $v" `
     --notes-file "$env:TEMP\release-notes.md"
+
+  # 再补一份不带版本号的同名副本，供市场 latest 链接使用（字节相同，只改附件名）
+  Copy-Item "$env:TEMP\dsh-cocos-workbench-$v.tgz" "$env:TEMP\dsh-cocos-workbench.tgz"
+  gh release upload "v$v" "$env:TEMP\dsh-cocos-workbench.tgz" --repo WantToSnuggle/dsh-cocos-workbench
   ```
 
 发布说明模板（照填，保留章节顺序）：
@@ -249,15 +255,19 @@ curl.exe -sIL "https://github.com/WantToSnuggle/dsh-cocos-workbench/releases/dow
 
 必须是 `200`，且 `content-length` 与本地文件大小一致。
 
-> ⚠️ 附件名带版本号，所以市场里的 `tarball` **必须钉 tag**。不要用 `releases/latest/download/<带版本的文件名>`：`latest` 只在请求时解析，文件名按字面取，下次发版就 404。
+> ⚠️ **`releases/latest/download/` 只在请求时解析 `latest`，文件名照字面取。** 所以 Release 里必须有一份**不带版本号**的 `dsh-cocos-workbench.tgz`；只要附件名带版本号又挂在 `latest/` 下，这个链接提交当天有效、下次发版就 404。两份附件字节相同（同一份 registry 产物，只改附件名），哈希都对得上 `dist.shasum`。
+
+> 为什么用 `latest` 而不是钉 tag：钉 tag 的链接永不过期，但**每次发版都要手动提一次市场 PR** 改那一行。改成 `latest` + 无版本号附件后，发版只需在 Release 里多传一份副本，市场条目从此不用再动。
+
+> 代价（已知并接受）：市场站的 `releaseManifest` 只认 `releases/download/<tag>/<file>` 形式，换成 `latest/` 后该条目不再提供 release 版本元数据。本插件已在 npm 上，站点版本号取自 npm，不受影响；**若将来停发 npm，需要把条目改回钉 tag 写法**。
 
 ---
 
-## 7. awesome-dsh-plugin 市场条目 PR
+## 7. awesome-dsh-plugin 市场条目
 
 仓库：`awesome-dsh-plugin/awesome-dsh-plugin`，数据源是**一个插件一个 YAML**，两个 README 由脚本生成，**不要手改 README**。
 
-条目文件（已收录，日常发版只改 `tarball` 一行）：
+条目文件：
 
 `data/plugins/WantToSnuggle__dsh-cocos-workbench.yml`
 
@@ -268,18 +278,31 @@ category: dev
 description:
   en: Drives Cocos Creator 4 projects inside DSH — project scaffold, async build, local preview, scene tools and a right-side workbench.
   zh: 在 DSH 里驱动 Cocos Creator 4 项目——建项目、异步构建、本地预览、场景工具与右侧栏工作台。
-tarball: https://github.com/WantToSnuggle/dsh-cocos-workbench/releases/download/v<version>/dsh-cocos-workbench-<version>.tgz
+tarball: https://github.com/WantToSnuggle/dsh-cocos-workbench/releases/latest/download/dsh-cocos-workbench.tgz
 ```
 
-- 首次收录才新增文件；本插件已收录，只改最后一行。
-- 不要顺手改 `description`，除非这次发布确实改变了插件能力声明——描述会被维护者拿去和代码逐句核对，夸大是唯一会被打回的原因。
-- 预发布版本不更新条目，市场只挂稳定版。
+### 日常发版：这一节不用做
 
-**操作步骤（网页，无需本地克隆）**
+条目的 `tarball` 已改成 `releases/latest/download/` + **不带版本号**的附件名。`latest` 每次请求都重新解析，文件名永远存在，所以**以后每次发版都不需要再改条目、不需要再提市场 PR**——只要按第 6 节在 Release 里多传一份无版本号副本即可。
+
+站点版本号与下载量由构建从 registry / Release 自动采集，市场卡片显示的安装命令是 `dsh plugin --profile web add dsh-cocos-workbench`（npm 优先），与条目里写的版本无关。
+
+### 什么时候才需要动条目
+
+| 情况 | 要做什么 |
+|---|---|
+| 插件改名 / 换仓库地址 | 改 `url` 与 `name`，文件名也要跟着改 |
+| 能力声明变了 | 改 `description`——会被维护者拿去和代码逐句核对，夸大是唯一会被打回的原因 |
+| 以后停发 npm | 把 `tarball` 改回钉 tag 写法，否则站点拿不到版本元数据（见第 6 节） |
+| 首次收录 | 新增文件 + PR |
+
+### 真要改时的操作步骤
+
+**网页（无需本地克隆）**
 
 1. 打开 `WantToSnuggle/awesome-dsh-plugin`（自己的 fork），点 **Sync fork** 与上游 `main` 对齐。
-2. 进入条目文件，点铅笔编辑，只改 `tarball:`。
-3. Commit message：`Update WantToSnuggle/dsh-cocos-workbench: tarball <version>`，选择 **Create a new branch**，分支名 `update-dsh-cocos-workbench-<version>`。
+2. 进入条目文件，点铅笔编辑。
+3. Commit message：`Update WantToSnuggle/dsh-cocos-workbench: <改了什么>`，选择 **Create a new branch**。
 4. 发起 PR，base 选 `awesome-dsh-plugin:main`，标题同上。
 
 **命令行等价做法**
@@ -290,32 +313,30 @@ git clone https://github.com/WantToSnuggle/awesome-dsh-plugin.git
 cd awesome-dsh-plugin
 git remote add upstream https://github.com/awesome-dsh-plugin/awesome-dsh-plugin.git
 git fetch upstream
-git switch -c "update-dsh-cocos-workbench-$v" upstream/main
-# 编辑 data/plugins/WantToSnuggle__dsh-cocos-workbench.yml 的 tarball 行
+git switch -c "update-dsh-cocos-workbench-<改动>" upstream/main
+# 编辑 data/plugins/WantToSnuggle__dsh-cocos-workbench.yml
 git add data/plugins/WantToSnuggle__dsh-cocos-workbench.yml
-git commit -m "Update WantToSnuggle/dsh-cocos-workbench: tarball $v"
-git push -u origin "update-dsh-cocos-workbench-$v"
+git commit -m "Update WantToSnuggle/dsh-cocos-workbench: <改了什么>"
+git push -u origin "update-dsh-cocos-workbench-<改动>"
 ```
 
 **PR 正文模板**
 
 ```markdown
-更新 `WantToSnuggle/dsh-cocos-workbench` 的 tarball 到 v<version>。
+<一句话说明改了什么，例如：更新 `WantToSnuggle/dsh-cocos-workbench` 的描述以匹配新能力。>
 
 ## 改动
 只改一个文件：`data/plugins/WantToSnuggle__dsh-cocos-workbench.yml`
 
-## <version> 有什么
-- <一到两条，与 Release 说明一致>
+## 为什么
+<与 Release 说明或代码一致的一到两条理由>
 
 ## 校验
-- 附件与 npm 包逐字节一致：`dsh-cocos-workbench-<version>.tgz`，<字节数> 字节，
-  shasum `<sha1>`，sha256 `<sha256>`。
-- npm：`dsh-cocos-workbench@<version>` 已发布（latest）。
-- Release：<release 链接>
+- <如涉及 tarball：附件与 npm 包逐字节一致，<字节数> 字节，shasum `<sha1>`，sha256 `<sha256>`>
+- <如涉及能力声明：对应的工具/路由在仓库中的位置>
 
 ## English
-Bumps the tarball for `WantToSnuggle/dsh-cocos-workbench` to v<version>. <一句话英文说明>
+<One sentence saying what changed.>
 ```
 
 **CI 自动检查什么**（红了不经过人）
@@ -332,6 +353,8 @@ Bumps the tarball for `WantToSnuggle/dsh-cocos-workbench` to v<version>. <一句
 | 仓库年龄 | 创建满 1 天 |
 | 生成一致性 | `awesome-lint` + 站点构建，README 必须能由数据重新生成 |
 
+> CI 只校验 `tarball` 的形状（https + GitHub Release 托管 + `.tgz`），不检查它是否还能下载；是否失效由站点构建的 `probe-tarballs.mjs` 每天探测，失效只会把该字段从站点上摘掉，不会让 PR 变红。
+
 **本机预检（可选）**
 
 ```powershell
@@ -341,7 +364,7 @@ git status --short   # 生成的 README 改动不要带进 PR
 git restore README.md README.zh.md
 ```
 
-**同一条目已有 open PR 时**：把修复或新版本**推到同一分支**，不要另开 PR——同一文件两条 PR 会互相冲突。维护者打 `held: author` 时，推完修复留**一条**评论说明改了什么即可，不要反复推送或追问。
+**同一条目已有 open PR 时**：把修复推到**同一分支**，不要另开 PR——同一文件两条 PR 会互相冲突。维护者打 `held: author` 时，推完修复留**一条**评论说明改了什么即可，不要反复推送或追问。
 
 **合并后**：站点自动重建，不需要再改任何文件；条目版本与下载量由构建从 registry / Release 自动采集，yml 里**不要**手写 `npm:` 字段（会被校验拒绝）。
 
@@ -355,6 +378,10 @@ npm view dsh-cocos-workbench version dist-tags.latest dist.shasum
 
 # 2) Release 附件
 curl.exe -sIL "https://github.com/WantToSnuggle/dsh-cocos-workbench/releases/download/v$v/dsh-cocos-workbench-$v.tgz" |
+  Select-String "^HTTP/|content-length"
+
+# 2b) 市场实际使用的无版本号链接（必须 200，且与上一份同样大小）
+curl.exe -sIL "https://github.com/WantToSnuggle/dsh-cocos-workbench/releases/latest/download/dsh-cocos-workbench.tgz" |
   Select-String "^HTTP/|content-length"
 
 # 3) 干净 profile 真装一遍（市场读的就是这条路径）
@@ -377,12 +404,12 @@ dsh plugin --profile releasetest add dsh-cocos-workbench
 ## 10. 注意事项速查
 
 1. 版本号按第 1 节判定；`0.x` 破坏性变更走 minor，patch 只给修复。
-2. 顺序固定：升版本 → 构建/验证 → 提交打 tag → `npm publish` → 建 Release 传附件 → 市场 PR。
+2. 顺序固定：升版本 → 构建/验证 → 提交打 tag → `npm publish` → 建 Release 传两份附件（带版本号 + 不带版本号）→ 发布后自检。市场条目日常发版不用动。
 3. 附件从 **registry** 下载，不从本地 `npm pack`。
-4. 附件名带版本 → 市场 `tarball` **钉 tag**，不用 `releases/latest/download/`。
+4. 附件同时传两份：带版本号的 `dsh-cocos-workbench-<version>.tgz`（钉 tag 的永久链接）和不带版本号的 `dsh-cocos-workbench.tgz`；市场 `tarball` 用 `releases/latest/download/dsh-cocos-workbench.tgz`，以后发版不用再改市场条目。
 5. tag 用附注 tag，`v` 前缀，版本与 `package.json` 严格一致。
 6. `files` 白名单别漏 `locale`、`docs/DETAIL*.md`、`icon.svg`、`cordis.patch.yml`；`*.tgz` 已被 `.gitignore` 忽略。
 7. `dsh.bundle.patch` 是市场收录硬门槛，只留 `dsh.client` 会被 CI 拒。
 8. 官方 `@deepseek-ai/*` 走 `peerDependencies`，预发布区间要带显式预发布分支，否则所有 rc 版本被静默排除。
-9. 市场 PR 只改自己那一个 yml；同条目已有 open PR 就推同一分支；不手改 README、不加 `npm:` 字段。
-10. 发布后三件自检：`npm view`、附件 HTTP 200、干净 profile 安装。
+9. 真要改市场条目时：只改自己那一个 yml；同条目已有 open PR 就推同一分支；不手改 README、不加 `npm:` 字段。
+10. 发布后四件自检：`npm view`、带版本号附件 HTTP 200、**无版本号 `latest` 链接 HTTP 200**、干净 profile 安装。
