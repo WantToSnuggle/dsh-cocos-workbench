@@ -15,7 +15,7 @@
  *   - `resolveDocPath` 去掉 realpath 那道 → A6 必红
  *   - `writeDoc` 去掉 `backUp()` → A8 必红
  *   - `createDoc` 去掉 `wx` flag → A12 必红
- *   - `ensureDesignDocs` 去掉 `existsSync` 判断 → A15 必红
+ *   - `ensureGameDesignDir` 改成 `mkdirSync(..., {recursive:true})` 之外再写文件 → A17 必红
  *   - `extractHeadings` 去掉围栏判断 → A22 必红
  *   - `writeDoc` 去掉 `reindex()` → A23 必红
  *   - `refuseGenerated` 改成 `return` → A24 必红
@@ -43,7 +43,7 @@ import {
   renameDoc,
   writeDoc,
 } from '../lib/workbench/docs.js'
-import { DESIGN_TEMPLATE_NAME, ensureDesignDocs } from '../lib/create/scaffold.js'
+import { ensureGameDesignDir } from '../lib/create/scaffold.js'
 
 let pass = 0
 let fail = 0
@@ -269,16 +269,16 @@ try {
     check('A16 备份只保留 10 份', backups.length === 10, `backups=${backups.length}`)
   }
 
-  // ---- A17：`ensureDesignDocs` 建目录与模板 ----
+  // ---- A17：`ensureGameDesignDir` 只建空目录，不预置任何文档 ----
   {
     const root = mkdtempSync(join(tmpdir(), 'cw-docs-'))
     made.push(root)
-    const missing = ensureDesignDocs(root)
-    const template = join(root, DESIGN_DIR, DESIGN_TEMPLATE_NAME)
+    const missing = ensureGameDesignDir(root)
+    const entries = existsSync(designDirOf(root)) ? readdirSync(designDirOf(root)) : ['MISSING']
     check(
-      'A17 新项目骨架建出目录与模板',
-      missing.length === 0 && existsSync(template) && readFileSync(template, 'utf8').includes('# 设计文档'),
-      `missing=${JSON.stringify(missing)} exists=${existsSync(template)}`,
+      'A17 新项目骨架只建出空目录，不放模板文档',
+      missing.length === 0 && existsSync(designDirOf(root)) && entries.length === 0,
+      `missing=${JSON.stringify(missing)} entries=${JSON.stringify(entries)}`,
     )
   }
 
@@ -286,12 +286,17 @@ try {
   {
     const root = mkdtempSync(join(tmpdir(), 'cw-docs-'))
     made.push(root)
-    ensureDesignDocs(root)
-    const template = join(root, DESIGN_DIR, DESIGN_TEMPLATE_NAME)
-    writeFileSync(template, '# 我自己写的\n', 'utf8')
-    ensureDesignDocs(root)
-    const after = readFileSync(template, 'utf8')
-    check('A18 骨架不覆盖已有文档', after === '# 我自己写的\n', `after=${JSON.stringify(after)}`)
+    // 直接落盘，不走 createDoc —— 否则索引.md 也是文件，会干扰「目录里只有这一份」的断言。
+    mkdirSync(join(root, DESIGN_DIR), { recursive: true })
+    writeFileSync(join(root, DESIGN_DIR, '我写的.md'), '# 我自己写的\n', 'utf8')
+    ensureGameDesignDir(root)
+    const after = readFileSync(join(root, DESIGN_DIR, '我写的.md'), 'utf8')
+    const names = readdirSync(designDirOf(root))
+    check(
+      'A18 骨架不覆盖也不挪动已有文档',
+      after === '# 我自己写的\n' && names.length === 1 && names[0] === '我写的.md',
+      `after=${JSON.stringify(after)} names=${JSON.stringify(names)}`,
+    )
   }
 
   // ---- A19：`ensureDesignDir` 只建目录，不写文件 ----

@@ -44,12 +44,11 @@ import { stopUnusedPreviews } from '../workbench/preview-lifecycle.js'
 import {
   AGENTS_DOC_NAME,
   DESIGN_DIR,
-  DESIGN_TEMPLATE_NAME,
   GITIGNORE_NAME,
   assetSkeletonDirs,
   ensureAgentsDoc,
   ensureAssetSkeleton,
-  ensureDesignDocs,
+  ensureGameDesignDir,
   ensureGitRepo,
   ensureGitignore,
   isCocosProject,
@@ -263,11 +262,12 @@ export async function createProject(request: CreateRequest): Promise<CreateOutco
       )
     }
     // 设计文档目录与 assets/ 平级，同样只给新项目建：已有项目里那是用户的目录，
-    // 缺了就由文档页给一个按钮，不在这里替他决定。
-    const missingDesign = ensureDesignDocs(projectPath)
+    // 缺了就由文档页给一个按钮，不在这里替他决定。只建目录、不写文档——第一份
+    // 文档的内容取决于访谈结果，脚手架猜不出来，写一份空骨架只会让人先删掉它。
+    const missingDesign = ensureGameDesignDir(projectPath)
     if (missingDesign.length > 0) {
       warnings.push(
-        `Could not create these design files: ${missingDesign.join(', ')}. The document tab can create them later.`,
+        `Could not create these design folders: ${missingDesign.join(', ')}. The document tab can create them later.`,
       )
     }
     // 项目约定文档：给没有本插件的助手（Cursor、Copilot 之类）读的编码约束，
@@ -395,8 +395,8 @@ function renderMessage(outcome: CreateOutcome): string {
   // 设计文档是给「文档」标签页读的，和 assets/ 分开写一行：两者的读者不同，
   // 混在 assets layout 里会让人以为 .md 也该放进资源库。
   lines.push(
-    `design docs: ${DESIGN_DIR}/${DESIGN_TEMPLATE_NAME} in the project root (next to assets/, not inside it). `
-    + 'Write the game design there; the panel\'s document tab lists every .md in that folder.',
+    `design docs: ${DESIGN_DIR}/ in the project root (next to assets/, not inside it), created empty. `
+    + 'The first document is written from the document tab (or the game-design skill); the tab lists every .md in that folder.',
   )
   // 这三行只在新建项目时出现（已有项目的这些文件是用户自己的，不碰）。
   if (outcome.created) {

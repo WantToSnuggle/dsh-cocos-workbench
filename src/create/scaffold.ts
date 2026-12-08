@@ -24,7 +24,6 @@ import { dirname, join } from 'node:path'
 
 import { runProcess } from '../env/process.js'
 import { isDirectory, isFile } from '../env/fs-util.js'
-import { DESIGN_INDEX_NAME, refreshIndex } from '../workbench/docs.js'
 import type { ProjectType, ScaffoldResult } from './types.js'
 
 /** The `package.json` every Cocos project must carry. */
@@ -246,52 +245,25 @@ export function ensureAssetSkeleton(projectPath: string, type: ProjectType): str
  */
 export const DESIGN_DIR = 'game-design'
 
-/** 新项目里预置的模板文档名。 */
-export const DESIGN_TEMPLATE_NAME = '设计文档.md'
-
 /**
- * 模板文档的内容。
+ * 给刚建好的项目补 `game-design/` 目录，**不预置任何文档**。
  *
- * 刻意留成骨架而不是范文：用户点开就看到一个可以直接往上写的结构，而不是
- * 一段需要先删掉的示例文字。
+ * @returns 没建出来的目录名；建出来时为空。
+ *
+ * 刻意不写模板：预置一份空骨架等于给用户一个「先删掉它」的任务，而且新版
+ * 文档页与新项目对不上——第一份文档的内容取决于访谈结果，由面板的「让 agent
+ * 帮我写设计文档」按钮或 `game-design` skill 生成，不是脚手架能猜的。
+ *
+ * 也不在这里生成索引：没有任何文档时索引无内容可列，第一次写文档时
+ * `writeDoc` 自己会刷新。
  */
-export const DESIGN_TEMPLATE_BODY = `# 设计文档
-
-## 玩法
-
-## 操作
-
-## 数值
-
-## 待办
-`
-
-/**
- * 给刚建好的项目补 `game-design/` 与一份模板文档。
- *
- * @returns 没建出来的东西（目录名或文件名）；全部成功时为空。
- *
- * 已存在的文件不覆盖：重建一个旧项目时，用户自己写的文档必须原样留着，
- * 所以模板只在文件不存在时才写。
- */
-export function ensureDesignDocs(projectPath: string): string[] {
-  const missing: string[] = []
-  const dir = join(projectPath, DESIGN_DIR)
+export function ensureGameDesignDir(projectPath: string): string[] {
   try {
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(join(projectPath, DESIGN_DIR), { recursive: true })
   } catch {
     return [DESIGN_DIR]
   }
-  const template = join(dir, DESIGN_TEMPLATE_NAME)
-  try {
-    if (!existsSync(template)) writeFileSync(template, DESIGN_TEMPLATE_BODY, 'utf8')
-  } catch {
-    missing.push(DESIGN_TEMPLATE_NAME)
-  }
-  // 索引要等模板落盘之后再生成，否则新建的项目第一次打开时索引是空的，
-  // 得等用户动一次文档才出现——那正是最需要它的时候。
-  if (!refreshIndex(projectPath)) missing.push(DESIGN_INDEX_NAME)
-  return missing
+  return []
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +296,8 @@ export const AGENTS_DOC_BODY = [
   '',
   '## 先读这里',
   '',
-  '- `game-design/设计文档.md` —— 玩法、操作、数值。改玩法前先看，改完同步更新。',
+  '- `game-design/` —— 玩法、操作、数值。这里没有预置文档，第一份由用户和助手一起定；',
+  '  改玩法前先看这里已有的 `.md`，改完同步更新。',
   '- `assets/` —— Cocos 资源库，目录结构和文件名都受引擎管理。',
   '',
   '## 不要碰这些目录',

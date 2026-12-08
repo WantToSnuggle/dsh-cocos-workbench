@@ -583,7 +583,7 @@ dsh-cocos-workbench/
 ├── src/tools/mcp-tools.ts   # 第二层：cocos_mcp_status / cocos_mcp_list / cocos_mcp_call
 ├── src/create/           # 建项目域（cocos_create 的全部实现）
 │   ├── creator.ts        # 编排：环境 → scaffold → 场景 → session 默认项目
-│   ├── scaffold.ts       # `cocos create` + assets 骨架 + 设计文档 + AGENTS.md/.gitignore/git init
+│   ├── scaffold.ts       # `cocos create` + assets 骨架 + 设计文档目录 + AGENTS.md/.gitignore/git init
 │   ├── scene.ts          # MCP scene-create + 磁盘校验 + 幂等复用
 │   └── types.ts          # CreateRequest / CreateOutcome / ScaffoldResult / SceneResult
 ├── src/preview/          # 预览域（cocos_preview 的全部实现）
