@@ -2988,7 +2988,7 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
 }
 
 // ---------------------------------------------------------------------------
-// L. 场景页：只读树、缩略图、折叠、重新读取、空与错误状态。
+// L. 场景页：只读树、缩略图、单击选中/折叠、双击放大、灯箱滚轮缩放、重新读取、空与错误状态。
 //
 // 服务端那半由 scripts/verify-scene-tree.mjs 守（它读真的 .scene 文件）；这里守
 // 客户端这半——同样的载荷画出来是不是那么回事。载荷用 SCENE_TREE / SCENE_LIST，
@@ -3158,11 +3158,20 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     check('L.16 the collapsed badge reads ▸ N',
       badge !== undefined && collectText(badge.children, []).join('') === '▸ 2',
       badge === undefined ? 'no badge' : collectText(badge.children, []).join(''))
-    // 叶子卡片没有 onClick：给它一个点击处理器会让用户以为点了会发生什么。
+    // 叶子卡片也有 onClick 了：它只选中、不折叠——点了之后卡片还是那两张，
+    // 而且选中框从 Canvas 挪到它身上（一次只有一个选中）。
     const leaf = cardByLabel(collapsed, 'Main Camera')
-    check('L.17 a leaf card has no click handler at all',
-      leaf !== undefined && leaf.props.onClick === undefined,
-      leaf === undefined ? 'no card' : typeof leaf.props.onClick)
+    const afterLeaf = leaf === undefined ? collapsed : await clickAndSettle(leaf, rendered)
+    const picked = cardByLabel(afterLeaf, 'Main Camera')
+    const canvasAfter = cardByLabel(afterLeaf, 'Canvas')
+    check('L.17 a leaf card is selectable, collapses nothing, and takes the frame from the previous pick',
+      leaf !== undefined && leaf.props.onClick !== undefined
+        && cards(afterLeaf).map(cardName).join(',') === 'Main Camera,Canvas'
+        && picked !== undefined && hasClassOn(picked, 'cw-scene-card-on')
+        && canvasAfter !== undefined && !hasClassOn(canvasAfter, 'cw-scene-card-on'),
+      `cards=${JSON.stringify(cards(afterLeaf).map(cardName))}`
+        + ` leaf=${picked === undefined ? 'none' : picked.props.className}`
+        + ` canvas=${canvasAfter === undefined ? 'none' : canvasAfter.props.className}`)
   }
 
   // --- L.18–L.21 重新读取 ---
@@ -3256,6 +3265,69 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     check('L.28 a truncated tree says so instead of silently dropping nodes',
       collectText(tree, []).join('').indexOf('节点太多') !== -1,
       collectText(tree, []).join('').slice(0, 140))
+  }
+
+  // --- L.29–L.33 单击选中/折叠、双击放大、滚轮缩放 ---
+  {
+    const { rendered, tree } = await openScene(projectState())
+    const lightboxes = (target) => matching(target, (node) => propIs(node, 'className', 'cw-lightbox'))
+    check('L.29 no lightbox is drawn before a thumbnail is touched',
+      lightboxes(tree).length === 0, `lightboxes=${lightboxes(tree).length}`)
+    const title = cardByLabel(tree, 'Title')
+    const shot = title === undefined ? undefined : matching(title, (node) => propIs(node, 'className', 'cw-scene-shot'))[0]
+    const img = shot === undefined ? undefined : matching(shot, (node) => node.tag === 'img')[0]
+    // 图片上不能有自己的 onClick：单击要冒泡到卡片，「点卡片选中/折叠」对整张卡片
+    // 成立，缩略图也算。
+    const single = title === undefined ? tree : await clickAndSettle(title, rendered)
+    const pickedTitle = cardByLabel(single, 'Title')
+    check('L.30 a single click opens no lightbox, frames the card, and is left to the card',
+      img !== undefined && img.props.onClick === undefined
+        && lightboxes(single).length === 0
+        && pickedTitle !== undefined && hasClassOn(pickedTitle, 'cw-scene-card-on'),
+      `img.onClick=${img === undefined ? 'no img' : typeof img.props.onClick}`
+        + ` lightboxes=${lightboxes(single).length}`
+        + ` title=${pickedTitle === undefined ? 'none' : pickedTitle.props.className}`)
+    const zoomed = img === undefined || img.props.onDoubleClick === undefined ? single : await (async () => {
+      await img.props.onDoubleClick({})
+      return settle(rendered.runtime)
+    })()
+    const box = lightboxes(zoomed)[0]
+    const big = box === undefined ? undefined : matching(box, (node) => propIs(node, 'className', 'cw-lightbox-img'))[0]
+    check('L.31 double-clicking a thumbnail opens that image in a lightbox',
+      big !== undefined
+        && decodeURIComponent(String(big.props.src)).indexOf('/assets/raw?path=assets/textures/title.png') !== -1,
+      big === undefined ? 'no lightbox img' : decodeURIComponent(String(big.props.src)))
+
+    // 滚轮缩放：倍率记在灯箱组件自己的 state 里，这里读图片上的 transform。
+    const scaleOf = (target) => {
+      const lightbox = lightboxes(target)[0]
+      const image = lightbox === undefined
+        ? undefined
+        : matching(lightbox, (node) => propIs(node, 'className', 'cw-lightbox-img'))[0]
+      const style = image === undefined ? undefined : image.props.style
+      if (style === undefined || style === null || typeof style.transform !== 'string') return null
+      const found = /scale\(([^)]+)\)/.exec(style.transform)
+      return found === null ? null : Number(found[1])
+    }
+    const wheelOn = async (target, deltaY) => {
+      const lightbox = lightboxes(target)[0]
+      if (lightbox === undefined || lightbox.props.onWheel === undefined) return target
+      await lightbox.props.onWheel({ deltaY })
+      return settle(rendered.runtime)
+    }
+    const up = await wheelOn(zoomed, -100)
+    const upAgain = await wheelOn(up, -100)
+    const down = await wheelOn(upAgain, 100)
+    check('L.32 the wheel zooms the lightbox image in and out',
+      scaleOf(zoomed) === 1 && scaleOf(up) > 1 && scaleOf(upAgain) > scaleOf(up) && scaleOf(down) < scaleOf(upAgain),
+      `1 → ${scaleOf(up)} → ${scaleOf(upAgain)} → ${scaleOf(down)}`)
+    let biggest = upAgain
+    for (let index = 0; index < 20; index += 1) biggest = await wheelOn(biggest, -100)
+    let smallest = biggest
+    for (let index = 0; index < 45; index += 1) smallest = await wheelOn(smallest, 100)
+    check('L.33 zooming stops at both ends instead of running away',
+      scaleOf(biggest) === 8 && scaleOf(smallest) === 0.25,
+      `max=${scaleOf(biggest)} min=${scaleOf(smallest)}`)
   }
 
   // 没有项目时进不到这里：标签行只在选了项目后才画（J 组已守），

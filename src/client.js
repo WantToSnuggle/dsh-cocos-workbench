@@ -765,6 +765,9 @@ window.__ModuleLoader__.load({
       '.cw-scene-branch { display: flex; align-items: center; min-width: 0; }',
       '.cw-scene-card { flex: 0 0 auto; width: 92px; display: flex; flex-direction: column; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.06)); overflow: hidden; }',
       '.cw-scene-card:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 55%, transparent); }',
+      // 选中的卡片整圈亮起来：单击既折叠又选中，没有框就看不出刚点的是哪个节点。
+      // 写成两个类叠在一起，是为了压过上面的 hover——选中态不该在鼠标移上去时变淡。
+      '.cw-scene-card.cw-scene-card-on { border-color: var(--dsw-alias-brand-primary, #5686fe); box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary, #5686fe); }',
       // 缩略图区固定 92×58：高度不跟图片走，否则一张竖图会把整行撑高、折线错位。
       '.cw-scene-shot { position: relative; height: 58px; display: flex; align-items: center; justify-content: center; background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.1)); overflow: hidden; }',
       '.cw-scene-shot img { width: 100%; height: 100%; object-fit: contain; display: block; }',
@@ -5468,27 +5471,55 @@ window.__ModuleLoader__.load({
           ),
         // 灯箱放在最后：它是 fixed 定位，DOM 顺序只影响读屏顺序，
         // 排在内容之后才符合「这是对当前内容的放大」这层关系。
-        zoom === null ? null : renderLightbox(zoom, project, () => setZoom(null)),
+        zoom === null ? null : h(Lightbox, { node: zoom, project: project, onClose: () => setZoom(null) }),
       )
     }
 
+    /** 滚轮每滚一格放大/缩小多少倍。 */
+    const LIGHTBOX_ZOOM_STEP = 1.15
+    /** 缩放下限：再小就认不出是哪张图了。 */
+    const LIGHTBOX_MIN_SCALE = 0.25
+    /** 缩放上限：再大只是把像素糊在屏幕上。 */
+    const LIGHTBOX_MAX_SCALE = 8
+
     /**
-     * 双击放大的灯箱。
+     * 双击放大的灯箱（资源页和场景页共用）。
      *
      * 点背景、点关闭、按 Esc 都能退出。Esc 挂在自己的 `onKeyDown` 上而不是
      * document 上：灯箱一出现就 `focus()` 到自身，键盘事件自然会先到这里，
      * 不必和页面里别的 document 级快捷键抢。
      *
-     * `project` 与 `close` 都由调用方传入：这里不在 `AssetsPage` 作用域内，
-     * 拿不到它的 state 和闭包。
+     * 滚轮缩放的倍率放在组件自己的 state 里：灯箱是条件渲染的，关掉重开就是一个
+     * 新实例，倍率自然回到 1，不必让调用方各记一份。
+     *
+     * `node` / `project` / `onClose` 都由调用方传入：这里不在 `AssetsPage` 或
+     * `ScenePage` 的作用域内，拿不到它们的 state 和闭包。
      */
-    function renderLightbox(node, project, close) {
+    function Lightbox(props) {
+      const node = props.node
+      const project = props.project
+      const close = props.onClose
+      const [scale, setScale] = useState(1)
+      const rootRef = React.useRef(null)
+
+      // 滚轮在灯箱里只该缩放图片，不该把背后的列表带着滚。React 的 `onWheel` 是
+      // 被动监听，在里面 `preventDefault()` 无效（还会报一条警告），所以另挂一个
+      // 非被动的原生监听只负责拦住默认行为；缩放本身仍由 `onWheel` 改 state。
+      useEffect(() => {
+        const element = rootRef.current
+        if (element === null || element === undefined) return undefined
+        const blockScroll = event => { event.preventDefault() }
+        element.addEventListener('wheel', blockScroll, { passive: false })
+        return () => { element.removeEventListener('wheel', blockScroll) }
+      }, [])
+
       return h('div', {
         className: 'cw-lightbox',
         // tabIndex 让它能接住键盘；-1 表示不进入 Tab 序列。
         tabIndex: -1,
         ref: element => {
-          if (element !== null && element !== undefined) element.focus()
+          rootRef.current = element === null || element === undefined ? null : element
+          if (rootRef.current !== null) rootRef.current.focus()
         },
         onClick: event => {
           // 点图片本身不关，点空白处才关：想凑近看细节时手一滑就关掉很恼人。
@@ -5500,11 +5531,22 @@ window.__ModuleLoader__.load({
             close()
           }
         },
+        onWheel: event => {
+          const delta = event.deltaY
+          // 横向滚轮（deltaY 为 0）不该动倍率。
+          if (delta === 0) return
+          setScale(previous => {
+            const next = previous * (delta < 0 ? LIGHTBOX_ZOOM_STEP : 1 / LIGHTBOX_ZOOM_STEP)
+            return Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, next))
+          })
+        },
       },
         h('img', {
           className: 'cw-lightbox-img',
           src: rawAssetUrl(node.path, project),
           alt: node.name,
+          // transform 不改布局：灯箱和底栏都不动，只有图片自己变大变小。
+          style: { transform: 'scale(' + scale + ')' },
         }),
         h('div', { className: 'cw-lightbox-bar' },
           h('span', { className: 'cw-lightbox-name', title: node.path }, node.name),
@@ -7104,6 +7146,9 @@ window.__ModuleLoader__.load({
       const project = props.project
       const collapsedSet = props.collapsed
       const onToggle = props.onToggle
+      const onZoom = props.onZoom
+      const onSelect = props.onSelect
+      const selected = props.selected
       const path = props.path
 
       const name = typeof node.name === 'string' && node.name !== '' ? node.name : '(未命名)'
@@ -7128,9 +7173,15 @@ window.__ModuleLoader__.load({
       const card = h('div', {
         className: 'cw-scene-card'
           + (childList.length > 0 ? ' cw-scene-card-open' : '')
-          + (inactive ? ' cw-scene-off' : ''),
+          + (inactive ? ' cw-scene-off' : '')
+          + (selected === path ? ' cw-scene-card-on' : ''),
         title: name + (inactive ? '（未激活，运行时不会出现在场景里）' : ''),
-        onClick: childList.length > 0 ? () => onToggle(path) : undefined,
+        // 单击照旧：选中这一张，有子节点再折叠/展开。图片上的单击不拦，冒泡到
+        // 这里——「点卡片折叠」对整张卡片成立，缩略图也算。
+        onClick: () => {
+          onSelect(path)
+          if (childList.length > 0) onToggle(path)
+        },
       },
         h('div', { className: 'cw-scene-shot' },
           thumbnail === null
@@ -7140,6 +7191,9 @@ window.__ModuleLoader__.load({
                 alt: '',
                 loading: 'lazy',
                 draggable: false,
+                title: '双击放大查看',
+                // 双击才是「放大看」；单击不拦，冒泡到卡片去选中/折叠。
+                onDoubleClick: () => { onZoom({ path: thumbnail, name: name }) },
               }),
           // 折叠标记做成缩略图右下角的小角标：卡片本身只有 92px 宽，单独一行
           // 放折叠箭头会再吃掉十几像素高度，而卡片的高度是要对齐折线的。
@@ -7170,6 +7224,9 @@ window.__ModuleLoader__.load({
             project: project,
             collapsed: collapsedSet,
             onToggle: onToggle,
+            onZoom: onZoom,
+            onSelect: onSelect,
+            selected: selected,
           }))))
 
       return h('div', { className: 'cw-scene-branch' }, card, kids)
@@ -7199,6 +7256,10 @@ window.__ModuleLoader__.load({
       const [collapsed, setCollapsed] = useState(() => new Set())
       /** 「重新读取」按钮按一次加一，用来强制再取一次树。 */
       const [reloadSeq, setReloadSeq] = useState(0)
+      /** 正在放大查看的贴图；`null` 表示没开灯箱。和资源页同一个约定。 */
+      const [zoom, setZoom] = useState(null)
+      /** 选中的节点（key 是摊平时拼出来的路径）；`null` 表示没有选中。 */
+      const [selectedNode, setSelectedNode] = useState(null)
       /**
        * 这一次请求要不要绕过服务端的缩略图索引缓存。
        *
@@ -7266,8 +7327,10 @@ window.__ModuleLoader__.load({
         if (typeof next !== 'string' || next === '') return
         setSelected(next)
         // 换场景时把折叠状态清掉：新场景的节点路径和旧的对不上，留着只会让人
-        // 看到几处莫名其妙收起来的子树。
+        // 看到几处莫名其妙收起来的子树。选中框同理——路径是按索引拼的，换了场景
+        // 同一个串指的是另一个节点。
         setCollapsed(new Set())
+        setSelectedNode(null)
         // 记住选中项交给服务端：它按工作区存，刷新页面后还在（验收第 7 条）。
         // 记不住不影响这一次查看，所以失败不弹错，下一次打开退回第一个场景。
         api('/scene/select?project=' + encodeURIComponent(project), { method: 'POST', body: { path: next } })
@@ -7353,6 +7416,9 @@ window.__ModuleLoader__.load({
               project: project,
               collapsed: collapsed,
               onToggle: toggle,
+              onZoom: setZoom,
+              onSelect: setSelectedNode,
+              selected: selectedNode,
             }))))
         if (tree.truncated === true) {
           body = h('div', null,
@@ -7361,7 +7427,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { className: 'cw-scene' }, bar, body)
+      return h('div', { className: 'cw-scene' }, bar, body,
+        // 灯箱放在最后：它是 fixed 定位，DOM 顺序只影响读屏顺序，排在内容之后
+        // 才符合「这是对当前内容的放大」这层关系。
+        zoom === null ? null : h(Lightbox, { node: zoom, project: project, onClose: () => setZoom(null) }))
     }
 
     // -----------------------------------------------------------------------
