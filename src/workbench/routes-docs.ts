@@ -28,8 +28,10 @@ import {
   ensureDesignDir,
   listDocs,
   readDoc,
+  readDocImage,
   removeDoc,
   renameDoc,
+  saveDocImage,
   writeDoc,
   type DesignDoc,
   type DesignDocListing,
@@ -51,7 +53,32 @@ import {
 } from './routes.js'
 import { workspaceKeyOfSession } from './project-selection.js'
 import { sidFromQuery } from './routes-project.js'
+import { MAX_DOC_BYTES } from './docs.js'
 import { WB_CODES } from './types.js'
+
+/**
+ * 按字节读请求体，超过上限立刻断开。
+ *
+ * `readBody`（routes.ts）不行：它按 JSON 解析，而图片不是 JSON。这里也不能
+ * 先整个收下来再判断——一个 400 MB 的请求在那时已经赢了对堆内存的争论。
+ */
+async function readRawBytes(req: IncomingMessage, limitBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string)
+    size += buffer.length
+    if (size > limitBytes) {
+      throw new WorkbenchHttpError(
+        WB_CODES.docsTooLarge,
+        `The image exceeds ${limitBytes} bytes.`,
+        { hint: '压缩到 512 KB 以内再插入。', status: 413 },
+      )
+    }
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks)
+}
 
 /** Read one query parameter, treating a blank value as absent. */
 function queryValue(req: IncomingMessage, key: string): string | undefined {
@@ -388,6 +415,82 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
     path: '/docs/copy',
     method: 'POST',
     run: async (req) => ({ ok: true as const, data: copyHandler(ctx, req, await readJson(req)) }),
+  }))
+
+  // GET /docs/image —— 读 game-design/images/ 下的文件，给文档正文里的
+  // `![](images/xxx.png)` 用。和 /assets/raw 是两套独立的根：那个只认
+  // `assets/`，这个只认 `game-design/images/`，谁也不能借道越界。
+  //
+  // 不走 `respond`：那是给 JSON 用的，图片必须原样写字节。
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: ROUTE_PREFIX + '/docs/image',
+    handler: async (req, res) => {
+      if (!requireAdmitted(ctx, req, res)) return
+      if (methodOf(req) !== 'GET') {
+        json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on /docs/image.`,
+          `Use GET ${ROUTE_PREFIX}/docs/image?path=images%2Fa.png.`))
+        return
+      }
+      if (!requireLoopback(req, res)) return
+      let file
+      try {
+        const project = requireProject(ctx, req, queryValue(req, 'project'))
+        try {
+          file = readDocImage({ projectRoot: project, relativePath: queryValue(req, 'path') })
+        } catch (error) {
+          // DocsError → WorkbenchHttpError，与其余 docs 路由共用同一套
+          // code→status 映射（在 routes.ts 里）。不转的话下面只能落进 500。
+          wire(error)
+        }
+      } catch (error) {
+        // 出错时返回 JSON 而不是图片：前端拿到 404 + 一个错误码，
+        // 就能把 `<img>` 换成带原路径的占位框。
+        if (error instanceof WorkbenchHttpError) {
+          json(res, error.status ?? 200, err(error.code, error.message, error.hint))
+          return
+        }
+        json(res, 500, err(WB_CODES.internal, error instanceof Error ? error.message : String(error)))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': file.contentType,
+        'content-length': file.size,
+        'cache-control': 'no-cache',
+        'last-modified': new Date(file.mtimeMs).toUTCString(),
+      })
+      res.end(file.buffer)
+    },
+  }))
+
+  // POST /docs/asset —— 把一张图存进 game-design/images/，返回相对路径。
+  // 与 /assets/upload 分工：那个写进 assets/（游戏要打包的），这个写进
+  // game-design/images/（文档自带的参考图）。两者都是「字节放 body、名字放
+  // query」，理由相同——base64 要多花 33% 且逼浏览器在内存里再造一份。
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: ROUTE_PREFIX + '/docs/asset',
+    handler: async (req, res) => {
+      if (!requireAdmitted(ctx, req, res)) return
+      if (methodOf(req) !== 'POST') {
+        json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on /docs/asset.`,
+          `Use POST ${ROUTE_PREFIX}/docs/asset.`))
+        return
+      }
+      if (!requireLoopback(req, res)) return
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const project = url.searchParams.get('project') ?? ''
+      const name = url.searchParams.get('name') ?? ''
+      await respond(res, async () => {
+        const projectRoot = requireProject(ctx, req, project)
+        const data = await readRawBytes(req, MAX_DOC_BYTES)
+        try {
+          return saveDocImage({ projectRoot, name, data })
+        } catch (error) {
+          wire(error)
+        }
+      })
+    },
   }))
 
   return () => {

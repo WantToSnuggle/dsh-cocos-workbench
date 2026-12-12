@@ -3,13 +3,14 @@
  * guarded file read, and the three path checks that stand between an HTTP query
  * string and the user's disk.
  *
- * **Read-only, deliberately.** Renaming, deleting, moving and importing all stay
- * in the file system or the conversation (design §4 non-goal 1). A panel that can
- * delete a `.scene` is a panel that can lose an afternoon of work to one
- * mis-click, and the Cocos asset database is the only thing that can do those
- * operations *safely* — it rewrites `.meta` files and `library/` in step. This
- * module therefore has exactly two entry points: {@link listAssets} and
- * {@link readAsset}.
+ * **Writes are one operation: import.** {@link writeAsset} puts a new file into
+ * an existing directory; renaming, deleting and moving stay in the file system
+ * or the conversation (design §4 non-goal 1). A panel that can delete a `.scene`
+ * is a panel that can lose an afternoon of work to one mis-click, and the Cocos
+ * asset database is the only thing that can do those operations *safely* — it
+ * rewrites `.meta` files and `library/` in step. Importing a *new* name cannot
+ * damage an existing asset, which is why it is the one write that earns its
+ * place here.
  *
  * **Why `.meta` is parsed here.** `<asset>.meta` is plain JSON carrying `uuid`,
  * `importer` and `imported`, so one `readFileSync` per file (well under a
@@ -40,7 +41,7 @@
  * @module dsh-cocos-workbench/workbench/assets
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { contentTypeFor } from '../preview/mime.js'
@@ -501,4 +502,205 @@ export function isSafeAssetPath(requested: string): boolean {
   } catch {
     return false
   }
+}
+
+// ---------------------------------------------------------------------------
+// Writes.
+// ---------------------------------------------------------------------------
+
+/**
+ * Largest single file `/assets/upload` will accept.
+ *
+ * Matches {@link MAX_RAW_BYTES} on purpose: a file the panel cannot serve back
+ * as a thumbnail is a file it also should not have written, and keeping the two
+ * numbers equal means "the panel can show everything it accepted".
+ */
+export const MAX_UPLOAD_BYTES = MAX_RAW_BYTES
+
+/**
+ * Characters NTFS refuses in a file name.
+ *
+ * The same class `docs.ts:190` uses. `\\` is in it because a backslash in a name
+ * is a directory separator on Windows, which would silently place the file
+ * somewhere the caller did not name.
+ */
+const FORBIDDEN_IN_FILE_NAME = /[<>:"/\\|?*\u0000-\u001f]/
+
+/**
+ * Windows device names, unusable as file names even with an extension
+ * (`CON.png` is still `CON`). The same list as `docs.ts:196`.
+ */
+const RESERVED_FILE_NAMES = new Set([
+  'con', 'prn', 'aux', 'nul',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+])
+
+/** Longest file name the route will write. NTFS allows 255; 128 leaves room. */
+const MAX_FILE_NAME = 128
+
+function invalidName(message: string): AssetsError {
+  return new AssetsError(
+    WB_CODES.assetsInvalidName,
+    message,
+    'Use a plain file name with an extension, with no slashes and none of < > : " | ? *.',
+  )
+}
+
+/**
+ * Validate one file name the route is about to write.
+ *
+ * A name is **one** path segment: the directory comes from the request's `path`
+ * (already gated by {@link resolveInsideAssets}) and the name never gets to
+ * steer it. Refusing `/` and `\\` here is what keeps that true.
+ *
+ * `.meta` is refused rather than merely discouraged. A `.meta` is written by the
+ * Cocos asset database in step with `library/`, so a hand-placed one describes a
+ * file that database has never imported — the asset then appears in the panel
+ * and cannot be used by the engine. The user almost certainly meant to import
+ * the asset itself, and letting them drop the sidecar file is a silent failure.
+ */
+export function assertSafeFileName(raw: string): string {
+  const name = raw.trim()
+  if (name === '') throw invalidName('A file name is required.')
+  if (name.length > MAX_FILE_NAME) {
+    throw invalidName(`"${name}" is longer than the ${MAX_FILE_NAME}-character limit.`)
+  }
+  if (FORBIDDEN_IN_FILE_NAME.test(name)) {
+    throw invalidName(`"${name}" contains a character that is not allowed in a file name.`)
+  }
+  if (name === '.' || name === '..') throw invalidName(`"${name}" is not a file name.`)
+  // A leading dot would make the file invisible on Unix and is how this project
+  // spells its own bookkeeping (`.gitignore`, `.meta`), not how assets are named.
+  if (name.startsWith('.')) throw invalidName(`"${name}" starts with a dot.`)
+  // A trailing dot or space is silently stripped by Windows, so the file would
+  // land under a different name than the one the response reports.
+  if (name.endsWith('.') || name.endsWith(' ')) {
+    throw invalidName(`"${name}" ends with a dot or a space, which Windows removes.`)
+  }
+  if (name.toLowerCase().endsWith('.meta')) {
+    throw invalidName(`"${name}" is a .meta file; the Cocos asset database writes those itself.`)
+  }
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0) throw invalidName(`"${name}" has no extension.`)
+  const stem = name.slice(0, dot).toLowerCase()
+  if (RESERVED_FILE_NAMES.has(stem)) {
+    throw invalidName(`"${name}" is a reserved device name on Windows and cannot be created.`)
+  }
+  return name
+}
+
+/** `name.png` → `name-1.png`, `name-2.png`, … for the first free one. */
+function suffixed(name: string, attempt: number): string {
+  const dot = name.lastIndexOf('.')
+  return `${name.slice(0, dot)}-${attempt}${name.slice(dot)}`
+}
+
+/** One file this route wrote. */
+export interface AssetWrite {
+  /** Path relative to the project root, POSIX separators. */
+  readonly path: string
+  /** Name as written — differs from the requested one when a suffix was added. */
+  readonly name: string
+  /** True when a name collision forced a suffix. */
+  readonly renamed: boolean
+  readonly size: number
+  /**
+   * What the Cocos asset database made of the file, once it imported it.
+   *
+   * `undefined` means the import step did not run or did not answer — the file
+   * is on disk but has no `.meta`, so nothing can reference it. That is a real
+   * state the panel has to be able to show, which is why it is not an error:
+   * refusing the upload outright would throw away bytes the user just chose.
+   */
+  readonly imported?: AssetImport
+}
+
+/** The identifiers Cocos assigned to a freshly written file. */
+export interface AssetImport {
+  /** Main asset UUID, e.g. `40a61830-d717-46dc-84f7-c68296f9cff2`. */
+  readonly uuid?: string
+  /** Importer name, e.g. `image`. */
+  readonly importer?: string
+  /**
+   * Sub-asset UUIDs by type — `spriteFrame` is the one a `cc.Sprite` needs.
+   *
+   * An image is three assets at once (the file, a texture and a sprite frame);
+   * a scene referencing a picture stores the *sprite frame* UUID with an
+   * `@f9941` suffix, so handing out only the main UUID would be a dead end.
+   */
+  readonly subAssets?: Readonly<Record<string, string>>
+}
+
+/**
+ * Write one file into a directory inside `assets/`.
+ *
+ * **The directory must already exist** and is gated exactly like a read: the
+ * same three checks, so a write can never reach a place a read could not. Only
+ * the file name is new, and {@link assertSafeFileName} keeps it one segment.
+ *
+ * A name collision is resolved by suffixing rather than overwriting. Overwriting
+ * would destroy the previous asset and its `.meta` in one request, and the panel
+ * offers no undo — a duplicate is recoverable, a replacement is not. The loop is
+ * bounded because each attempt is a `wx` open: if all of them hit `EEXIST` the
+ * directory genuinely holds that many copies, and reporting it beats spinning.
+ *
+ * @returns the name actually written, so the response can tell the user it was
+ *   renamed instead of leaving them to notice.
+ */
+export function writeAsset(options: {
+  projectRoot: string
+  /** Directory relative to the project root, e.g. `assets/textures`. */
+  path: string
+  /** Requested file name, one segment. */
+  name: string
+  /** File contents, already decoded. */
+  data: Buffer
+}): AssetWrite {
+  const projectRoot = resolve(options.projectRoot)
+  // Gate 1–3 on the *directory*. `resolveInsideAssets` also refuses a path that
+  // does not exist, which is exactly the requirement here: no implicit mkdir, so
+  // a typo in `path` cannot invent a folder inside the user's project.
+  const { assetsReal, absolute: dir } = resolveInsideAssets(projectRoot, options.path)
+
+  const name = assertSafeFileName(options.name)
+  if (options.data.length > MAX_UPLOAD_BYTES) {
+    throw new AssetsError(
+      WB_CODES.assetsTooLarge,
+      `${name} is ${options.data.length} bytes; the limit is ${MAX_UPLOAD_BYTES} bytes.`,
+      'Copy large files with the file system instead of the panel.',
+    )
+  }
+
+  let written = name
+  let target = join(dir, name)
+  for (let attempt = 1; attempt <= 99; attempt += 1) {
+    // `wx` is the whole concurrency story: the kernel answers EEXIST for a name
+    // that exists, so two panels uploading `a.png` at once cannot both win.
+    try {
+      writeFileSync(target, options.data, { flag: 'wx' })
+      return {
+        path: toPosixPath(assetsReal, target),
+        name: written,
+        renamed: written !== name,
+        size: options.data.length,
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') {
+        throw new AssetsError(
+          WB_CODES.assetsWriteFailed,
+          error instanceof Error ? error.message : String(error),
+          'Check that the project folder is writable and not open in another program.',
+        )
+      }
+      written = suffixed(name, attempt)
+      target = join(dir, written)
+    }
+  }
+  throw new AssetsError(
+    WB_CODES.assetsWriteFailed,
+    `${dir} already holds 99 copies of ${name}.`,
+    'Delete some of them in the file system, then upload again.',
+  )
 }

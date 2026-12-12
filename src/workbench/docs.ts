@@ -51,6 +51,16 @@ export const DESIGN_DIR = 'game-design'
 export const DESIGN_BACKUP_DIR = '.backup'
 
 /**
+ * 文档插图落盘的子目录，相对 `game-design/`。
+ *
+ * 与 `DESIGN_BACKUP_DIR` 平级但用途相反：`.backup` 是历史版本、从不出现在列表里，
+ * 这个是文档正文要引用的素材，属于文档的一部分。**不放在 `assets/`**，因为
+ * `assets/` 是游戏要打包的资源，而设计文档里的参考图、moodboard 通常不进包。
+ * 文档写 `images/xxx.png`，相对路径以 `.md` 所在目录为基准。
+ */
+export const DESIGN_IMAGE_DIR = 'images'
+
+/**
  * The largest document this module will read or write, in bytes.
  *
  * 512 KB is roughly 170k Chinese characters — several times the longest design
@@ -776,6 +786,206 @@ export function writeDoc(projectRoot: string, rawName: string, content: string):
  *
  * @throws DocsError `docs.exists`, `docs.invalid-name`, `docs.write-failed`.
  */
+export interface DesignImageWrite {
+  /** 文档正文里该写的相对路径，形如 `images/hero.png`。 */
+  relativePath: string
+  /** 实际落盘的文件名；重名时会带 `_1`、`_2` 后缀。 */
+  name: string
+  /** 是否因为重名而改了名字。 */
+  renamed: boolean
+  size: number
+}
+
+/**
+ * 把一张图片存进 `game-design/images/`，返回文档里该写的相对路径。
+ *
+ * **为什么是复制而不是引用 `assets/`。** 从系统资源管理器拖进文档的图，本来
+ * 就不在项目里；从资源页拖进来的图，用户要的是「这张图进游戏」，这时前端会
+ * 走另一条路（直接写 `../assets/...` 引用，不复制）。这个函数只负责前者：
+ * 让文档自包含，整个 `game-design/` 打包发出去就能读。
+ *
+ * **重名不覆盖。** 与 `writeAsset` 同一个理由，但这里更严格一点：文档引用的是
+ * 相对路径，覆盖一张旧图会让**已经写好的文档**在没人动它的情况下改变内容。
+ * 所以退让到 `name_1.png`，并且把实际名字回给调用方。
+ *
+ * @throws DocsError `docs.invalid-name`、`docs.too-large`、`docs.write-failed`。
+ */
+export function saveDocImage(options: {
+  projectRoot: string
+  /** 建议的文件名，只取最后一段；非法字符会被替换。 */
+  name: string
+  data: Buffer
+}): DesignImageWrite {
+  const projectRoot = resolve(options.projectRoot)
+  const dir = join(designDirOf(projectRoot), DESIGN_IMAGE_DIR)
+
+  if (options.data.length > MAX_DOC_BYTES) {
+    throw new DocsError(
+      WB_CODES.docsTooLarge,
+      `The image is ${options.data.length} bytes, larger than the ${MAX_DOC_BYTES}-byte limit.`,
+      '压缩到 512 KB 以内再插入，或把原图留在素材库里、文档只引用它。',
+    )
+  }
+
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch (error) {
+    throw new DocsError(
+      WB_CODES.docsWriteFailed,
+      `Cannot create ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+      'Check that the project folder still exists and is writable.',
+    )
+  }
+
+  // 只取最后一段：浏览器传来的可能是 `C:\Users\x\Desktop\a.png` 或 `a/b.png`。
+  // 换成安全字符而不是直接拒绝——一张叫 `截图 2026-12-09 17.42.33.png` 的图
+  // 是用户的真实文件，不该因为名字里有空格和冒号就插不进去。
+  const raw = basename(String(options.name ?? '').replace(/\\/g, '/')).trim()
+  const cleaned = raw === '' ? 'image' : raw.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+  const stem = cleaned.replace(/\.[^.]*$/, '') || 'image'
+  const ext = /\.[^.]*$/.test(cleaned) ? cleaned.slice(cleaned.lastIndexOf('.')) : ''
+  const safeStem = RESERVED_NAMES.has(stem.toLowerCase()) ? stem + '_' : stem
+
+  let name = safeStem + ext
+  for (let attempt = 1; attempt <= 99; attempt += 1) {
+    const target = join(dir, name)
+    if (!isInside(dir, target)) {
+      throw new DocsError(WB_CODES.docsOutsideProject, `"${name}" resolves outside ${DESIGN_DIR}/.`)
+    }
+    // `wx` 是这里的全部并发保障：两个面板同时拖同一张图，内核只会让一个成功。
+    try {
+      writeFileSync(target, options.data, { flag: 'wx' })
+      return {
+        relativePath: DESIGN_IMAGE_DIR + '/' + name,
+        name: name,
+        renamed: name !== safeStem + ext,
+        size: options.data.length,
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') {
+        throw new DocsError(
+          WB_CODES.docsWriteFailed,
+          `Could not save ${name}: ${error instanceof Error ? error.message : String(error)}`,
+          'Check the folder permissions and free disk space.',
+        )
+      }
+      name = safeStem + '_' + attempt + ext
+    }
+  }
+  throw new DocsError(
+    WB_CODES.docsWriteFailed,
+    `Too many files named like ${safeStem}${ext} in ${DESIGN_DIR}/${DESIGN_IMAGE_DIR}/.`,
+    'Rename or remove some of them first.',
+  )
+}
+
+export interface DesignImageFile {
+  buffer: Buffer
+  contentType: string
+  size: number
+  mtimeMs: number
+}
+
+/**
+ * 图片扩展名 → Content-Type。
+ *
+ * 只登记文档插图会遇到的类型。刻意**不含** `text/html`、`image/svg+xml` 之外的
+ * 脚本类型：一个 `.html` 被当图片请求时要落成 `application/octet-stream`，
+ * 而不是在面板的源里当成页面跑起来。
+ */
+const DOC_IMAGE_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.jfif': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+}
+
+/**
+ * 读 `game-design/images/` 里的一个文件，给 `GET /docs/image` 用。
+ *
+ * 三道闸与 `assets.ts` 的同名函数一致，但根换成 `game-design/images/`：
+ * 名字先做词法检查，再解析成绝对路径，最后对**存在**的文件用 `realpathSync`
+ * 复核——只有最后一步能挡住一个名字在里面、目标在外面的符号链接。
+ *
+ * @throws DocsError `docs.invalid-name`、`docs.not-found`、`docs.too-large`。
+ */
+export function readDocImage(options: {
+  projectRoot: string
+  relativePath?: string | undefined
+}): DesignImageFile {
+  const projectRoot = resolve(options.projectRoot)
+  const designRoot = designDirOf(projectRoot)
+  const imageRoot = join(designRoot, DESIGN_IMAGE_DIR)
+
+  const requested = String(options.relativePath ?? '').trim().replace(/\\/g, '/')
+  if (requested === '') {
+    throw new DocsError(WB_CODES.docsInvalidName, 'A `path` query parameter is required.',
+      'Pass path=images/name.png.')
+  }
+
+  // 以 `game-design/` 为基准解析，而不是 `game-design/images/`：
+  // 前端传过来的就是 markdown 里写的那个字符串（`images/hero.png`），
+  // 两边基准一致才不用在调用方做字符串裁剪——裁剪是越界检查最爱出错的地方。
+  const candidate = resolve(designRoot, requested)
+  if (!isInside(imageRoot, candidate)) {
+    throw new DocsError(WB_CODES.docsOutsideProject,
+      `"${requested}" resolves outside ${DESIGN_DIR}/${DESIGN_IMAGE_DIR}/.`)
+  }
+
+  let real: string
+  try {
+    real = realpathSync(candidate)
+  } catch {
+    throw new DocsError(WB_CODES.docsNotFound, `Not found: ${requested}`,
+      'The image may have been moved or renamed; update the path in the document.')
+  }
+  let realRoot: string
+  try {
+    realRoot = realpathSync(imageRoot)
+  } catch {
+    throw new DocsError(WB_CODES.docsNotFound,
+      `This project has no ${DESIGN_DIR}/${DESIGN_IMAGE_DIR}/ directory.`,
+      'Drag an image into the document to create it.')
+  }
+  if (!isInside(realRoot, real)) {
+    throw new DocsError(WB_CODES.docsOutsideProject,
+      `"${requested}" resolves outside ${DESIGN_DIR}/${DESIGN_IMAGE_DIR}/.`)
+  }
+
+  let stats
+  try {
+    stats = statSync(real)
+  } catch {
+    throw new DocsError(WB_CODES.docsNotFound, `Not found: ${requested}`)
+  }
+  if (!stats.isFile()) {
+    throw new DocsError(WB_CODES.docsNotFound, `Not a file: ${requested}`)
+  }
+  if (stats.size > MAX_DOC_BYTES) {
+    throw new DocsError(WB_CODES.docsTooLarge,
+      `${requested} is ${stats.size} bytes; the limit is ${MAX_DOC_BYTES} bytes.`,
+      '压缩这张图，或把它留在素材库里、文档只引用路径。')
+  }
+
+  const lower = real.toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  const ext = dot === -1 ? '' : lower.slice(dot)
+
+  return {
+    buffer: readFileSync(real),
+    contentType: DOC_IMAGE_TYPES[ext] ?? 'application/octet-stream',
+    size: stats.size,
+    mtimeMs: stats.mtimeMs,
+  }
+}
+
 export function createDoc(projectRoot: string, rawName: string, content = ''): DesignDocWrite {
   const name = assertSafeName(rawName)
   refuseGenerated(name)

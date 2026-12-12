@@ -1,129 +1,128 @@
-## 0. 先搜后读（本仓库强制规则）
+# AGENTS.md
 
-接到任何“找代码 / 理解功能 / 改代码”任务，**第一个工具调用必须是 CodeGraph**（本机 CLI 为 `codegraph` 1.6.2，位于 `%APPDATA%\npm`），
-禁止先用 LS/Glob/Read 翻文件：
-
-| 场景 | 首选工具 |
-|---|---|
-| 不知道代码在哪、概念性提问 | `codegraph explore "<问题>" --path "<仓库路径>"`（随后必须关键词 Grep 补查） |
-| 已知精确标识符 | `codegraph query <符号> --path "<仓库路径>" --kind function --limit N --json` |
-| 错误串 / 正则 | Grep |
-| 修改或删除函数、方法、宏 | `codegraph impact <符号> --path "<仓库路径>"`（仅作起点，必须 Grep 复核） |
-| 修改或删除文件 | `codegraph node --file "<文件>" --path "<仓库路径>" --symbols-only`（清单用于导航，数量需去重） |
-| 追入口、调用链 | `codegraph explore "<入口或调用链问题>" --path "<仓库路径>"` |
-| 排查循环依赖、初始化异常 | 循环依赖检查：CodeGraph 无对应能力；初始化流程可用 `codegraph explore` |
-| 查数据库 schema、API、配置 | `codegraph explore "<问题>" --path "<仓库路径>"` |
-| 检索无结果 | `codegraph status "<仓库路径>" --json`，未索引则 `codegraph init "<仓库路径>"` |
-
-- `codegraph explore` 或 `codegraph query` 命中 1–3 个文件后才允许 Read，且只读相关区段。
-- 每次准备调 Read 前自检：**已经搜过了吗？**
-- ❌ 反例：Glob 整个仓库后逐个 Read“看看哪个相关”
-  ✅ 正例：先 `codegraph explore` 定位 → 关键词 Grep 补查 → 定点 Read → 改前 `codegraph impact` + Grep 复核
-- `codegraph query` 可作为精确定位第一步，但命中不等于读完源码；本次函数、struct、宏 3 个符号的 `startLine` 全部正确。
-- `codegraph explore` 后必须再补一次关键词 Grep，或直接用核心函数名/宏名 `codegraph query`；USB PD 协议处理问题漏掉 `pd_protocol.c`、`pd_policy.c`，ADC 采样保护问题漏掉 `power.c`、`pe_decode.c`。
-- `codegraph impact` 仅作起点，改函数/宏前必须 Grep 补查调用点、宏使用点；`USBPDProtocol` 真实有 3 个调用点（`tcpc.c:101`、`tcpc.c:106`、`pd_protocol.c:1453`），`impact` 只返回 2 条边，漏了 `tcpc.c:101`。
-- 条件编译同名定义需结合编译配置判断有效分支；`USBPDProtocol` 的真实现（`pd_protocol.c:179`）和 `#else` 空实现（`pd_protocol.c:1360`）同分返回，且 `pd_protocol.c:1453` 的调用被关联到 1360 的空实现。
-- `codegraph node` 的依赖文件计数只作粗略参考，具体文件清单可用于导航；`sys_cfg.h` 报“used by 30 files”，但 `usb.c` 里 include 了两次，实际唯一文件是 29。
-- `codegraph init` 同步返回后，用 `codegraph status "<仓库路径>" --json` 确认 `state=complete`；文件变更后执行 `codegraph sync "<仓库路径>"` 增量更新。
-- 本仓库当前索引：108 文件（35 JS、72 TS、1 YAML）、4,708 节点、12,857 关系，`state=complete`。
-- `src/build/` 是源码目录（构建管理器与传输层），不是构建产物。CodeGraph 默认按目录名跳过
-  `build/`，靠 `.gitignore` 里的 `!src/build/` 取反拉回索引——这是 CodeGraph 文档指定的
-  opt-in，`codegraph.json` 的 `include` 救不回内置跳过项。这一条对 git 是空操作，但不要删，
-  删了 `src/build/` 的 9 个文件就从索引里消失。
-- MCP 启动命令：`codegraph serve --mcp --path "<仓库根>"`。
-- 索引产物 `.codegraph/`（约 13 MiB）应被 `.gitignore` 忽略，不要提交。
-
-## 0.1 经验文档在 `.agents/`（按症状读，不要一次全读）
-
-`.agents/` 已加入 `.gitignore`，是本机的踩坑经验库，不随仓库发布。
-**只在遇到对应症状时读对应那一篇**，索引见 `.agents/README.md`。
-
-| 你正在做什么 | 才去读这篇 |
-|---|---|
-| 改插件后界面空白、错误条也不见了 | `.agents/dsh-host/slot-error-boundary.md` |
-| 组件只在某些状态下才渲染/才报错 | `.agents/dsh-host/snapshot-selector-hook.md` |
-| 要写会话消息、填 `source.kind` | `.agents/dsh-host/session-source-kind.md` |
-| 改插件页显示名/描述、加多语言 | `.agents/dsh-host/locale-metadata.md` |
-| 要挖 DSH 宿主源码、读 `app.asar` | `.agents/dsh-host/asar-extract.md` |
-| 命令明明对却报错、执行器异常 | `.agents/toolchain/local-commands.md` |
-| 写 `scripts/verify-*.mjs` 回归用例 | `.agents/verification/verify-script-rules.md` |
-| 开 AgentTeams、给成员派活 | `.agents/workflow/agent-teams-lessons.md` |
-| 提交、推送、发 npm 版本 | `.agents/workflow/publish-pitfalls.md` |
-
-三条贯穿全部的高频教训（够用，不必读全文）：
-
-1. **「没报错」不等于「生效了」。** locale 漏配置、`publishConfig` 不生效、
-   `file:` 依赖不刷新——全是静默失效。判断生效只能比字节/比输出/sha256。
-2. **异常可能已经被别人吞了。** 面板空白、错误条消失、日志无 warn，
-   往往是上游 boundary 或 catch 吃掉了。先找吞的地方，再找抛的地方。
-3. **结论要能被负控推翻。** 没跑过负控的「通过」，等同于未验证。
-
----
-
-# Karpathy behavioral guidelines
-
-Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
-
-**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
-
-## 1. Think Before Coding
-
-**Don't assume. Don't hide confusion. Surface tradeoffs.**
-
-Before implementing:
-- State your assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them - don't pick silently.
-- If a simpler approach exists, say so. Push back when warranted.
-- If something is unclear, stop. Name what's confusing. Ask.
-
-## 2. Simplicity First
-
-**Minimum code that solves the problem. Nothing speculative.**
-
-- No features beyond what was asked.
-- No abstractions for single-use code.
-- No "flexibility" or "configurability" that wasn't requested.
-- No error handling for impossible scenarios.
-- If you write 200 lines and it could be 50, rewrite it.
-
-Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
-
-## 3. Surgical Changes
-
-**Touch only what you must. Clean up only your own mess.**
-
-When editing existing code:
-- Don't "improve" adjacent code, comments, or formatting.
-- Don't refactor things that aren't broken.
-- Match existing style, even if you'd do it differently.
-- If you notice unrelated dead code, mention it - don't delete it.
-
-When your changes create orphans:
-- Remove imports/variables/functions that YOUR changes made unused.
-- Don't remove pre-existing dead code unless asked.
-
-The test: Every changed line should trace directly to the user's request.
-
-## 4. Goal-Driven Execution
-
-**Define success criteria. Loop until verified.**
-
-Transform tasks into verifiable goals:
-- "Add validation" → "Write tests for invalid inputs, then make them pass"
-- "Fix the bug" → "Write a test that reproduces it, then make it pass"
-- "Refactor X" → "Ensure tests pass before and after"
-
-For multi-step tasks, state a brief plan:
-```
-1. [Step] → verify: [check]
-2. [Step] → verify: [check]
-3. [Step] → verify: [check]
-```
-
-Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
-
----
-
-**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+本文件分两部分：**编码准则**（所有任务适用）与**代码检索规则**（找代码 / 改代码时适用）。
 
 **请始终使用简体中文进行回答，包括代码注释也使用中文。** 当已有代码注释是其他语言时：新写的注释仍遵循中文规则，但不翻译已有注释，除非被明确要求。
+
+---
+
+## 受 Karpathy 启发的编码准则
+
+> 中文原文取自 [multica-ai/andrej-karpathy-skills · README.zh.md](https://github.com/multica-ai/andrej-karpathy-skills/blob/main/README.zh.md)（MIT）。除标题层级调整、删除与本仓库无关的安装/许可章节外，正文未改动。
+
+源自 [Andrej Karpathy 的观察](https://x.com/karpathy/status/2015883857489522876) 关于 LLM 编码陷阱的总结。
+
+### 问题所在
+
+来自 Andrej 的推文：
+
+> “模型会代你做错误假设，然后不假思索地执行。它们不管理自身的困惑，不寻求澄清，不呈现矛盾，不展示权衡，在应该提出异议时也不反驳。”
+
+> “它们真的很喜欢把代码和 API 搞复杂，堆砌抽象概念，不清理死代码……明明 100 行能搞定的事情，非要实现成 1000 行的臃肿架构。”
+
+> “它们有时仍会改动或删除自己理解不足的代码和注释，即使这些内容与任务本身无关。”
+
+### 1. 编码前思考
+
+**不要假设。不要隐藏困惑。呈现权衡。**
+
+LLM 经常默默选择一种解释然后执行。这个原则强制明确推理：
+
+- **明确说明假设** — 如果不确定，询问而不是猜测
+- **呈现多种解释** — 当存在歧义时，不要默默选择
+- **适时提出异议** — 如果存在更简单的方法，说出来
+- **困惑时停下来** — 指出不清楚的地方并要求澄清
+
+### 2. 简洁优先
+
+**用最少的代码解决问题。不要过度推测。**
+
+对抗过度工程的倾向：
+
+- 不要添加要求之外的功能
+- 不要为一次性代码创建抽象
+- 不要添加未要求的“灵活性”或“可配置性”
+- 不要为不可能发生的场景做错误处理
+- 如果 200 行代码可以写成 50 行，重写它
+
+**检验标准：** 资深工程师会觉得这过于复杂吗？如果是，简化。
+
+### 3. 精准修改
+
+**只碰必须碰的。只清理自己造成的混乱。**
+
+编辑现有代码时：
+
+- 不要“改进”相邻的代码、注释或格式
+- 不要重构没坏的东西
+- 匹配现有风格，即使你更倾向于不同的写法
+- 如果注意到无关的死代码，提一下 —— 不要删除它
+
+当你的改动产生孤儿代码时：
+
+- 删除因你的改动而变得无用的导入/变量/函数
+- 不要删除预先存在的死代码，除非被要求
+
+**检验标准：** 每一行修改都应该能直接追溯到用户的请求。
+
+### 4. 目标驱动执行
+
+**定义成功标准。循环验证直到达成。**
+
+将指令式任务转化为可验证的目标：
+
+| 不要这样做... | 转化为... |
+|--------------|-----------------|
+| “添加验证” | “为无效输入编写测试，然后让它们通过” |
+| “修复 bug” | “编写重现 bug 的测试，然后让它通过” |
+| “重构 X” | “确保重构前后测试都能通过” |
+
+对于多步骤任务，说明一个简短的计划：
+
+```
+1. [步骤] → 验证: [检查]
+2. [步骤] → 验证: [检查]
+3. [步骤] → 验证: [检查]
+```
+
+强有力的成功标准让 LLM 能够独立循环执行。弱标准（“让它工作”）需要不断澄清。
+
+### 核心洞察
+
+来自 Andrej：
+
+> “LLM 非常擅长循环执行直到达成特定目标……不要告诉它该做什么，给它成功标准，然后看着它完成。”
+
+“目标驱动执行”原则正是捕捉了这一点：将指令式指令转化为带有验证循环的声明式目标。
+
+### 权衡说明
+
+这些指南倾向于**谨慎而非速度**。对于琐碎的任务（简单的拼写错误修复、显而易见的一行修改），请自行判断 —— 并非每个改动都需要完整的严谨流程。
+
+目标是减少非琐碎工作中的代价高昂的错误，而不是拖慢简单任务。
+
+---
+
+## 代码检索规则：先搜后读（强制）
+
+任何“找代码 / 理解功能 / 改代码”任务，**第一个工具调用必须是 CodeGraph**（CLI 1.6.2，`%APPDATA%\npm`），禁止先用 Glob/Read 翻文件。
+
+| 场景 | 工具 |
+|---|---|
+| 不知道代码在哪 / 概念性提问 / 追调用链 / 查 schema·API·配置 | `codegraph explore "<问题>" --path "<仓库>"` |
+| 已知精确标识符 | `codegraph query <符号> --path "<仓库>" --kind function --limit N --json` |
+| 错误串 / 正则 | Grep |
+| 改或删函数·宏·文件 | `codegraph impact <符号>` / `codegraph node --file "<文件>" --symbols-only`（仅起点，必须 Grep 复核） |
+| 检索无结果 | `codegraph status "<仓库>" --json`；未索引则 `codegraph init "<仓库>"` |
+
+### 使用要点
+
+- explore/query 命中 1–3 个文件后才 Read，且只读相关区段。每次调 Read 前自检：**搜过了吗？**
+- ❌ Glob 全仓库后逐个 Read　✅ explore 定位 → Grep 补查 → 定点 Read → 改前 impact + Grep 复核
+- explore 后必须补一次关键词 Grep 或直接 query 核心函数/宏名：只靠 explore 曾漏掉 `pd_protocol.c`、`pd_policy.c`、`power.c`、`pe_decode.c`。
+- impact 会漏边（`USBPDProtocol` 实有 3 处调用，只返回 2 条），改前必须 Grep 补查调用点与宏使用点。
+- 条件编译的同名定义要结合编译配置判断有效分支（`pd_protocol.c:179` 真实现与 `1360` 空实现同分返回）。
+- `codegraph node` 的依赖文件计数含重复 include，需去重（`sys_cfg.h` 报 30，实际 29）。
+- `init` 后查 `status --json` 确认 `state=complete`；文件变更后 `codegraph sync "<仓库>"` 增量更新。
+- 索引产物 `.codegraph/`（约 20.5 MiB）应被 `.gitignore` 忽略，不要提交。
+- MCP：`codegraph serve --mcp --path "<仓库根>"`。

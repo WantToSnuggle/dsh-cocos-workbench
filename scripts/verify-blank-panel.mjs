@@ -645,6 +645,20 @@ function makeFetch(statePayload, options = {}) {
       return answered({ readOnly: null, editable: null, envDefaults: null })
     }
     if (target.startsWith(ROUTE_PREFIX + '/assets')) return answered({ path: '', entries: [] })
+    // 场景页：列表与树。默认给一份「两个根、一个未激活、一个带贴图」的场景，
+    // 场景页的每条断言都从这份载荷出发；个别用例用 options 换掉它。
+    if (target.startsWith(ROUTE_PREFIX + '/scene/select')) return answered({ path: 'assets/Main.scene' })
+    if (target.startsWith(ROUTE_PREFIX + '/scene/tree')) {
+      // 读一个不存在的场景：页面要画错误条，而不是停在「加载中…」。
+      if (options.sceneTreeFails === true) {
+        return refused(404, 'assets.not-found', 'assets/scenes/Battle.scene does not exist.',
+          'Pick another scene from the dropdown.')
+      }
+      return answered(options.sceneTree === undefined ? SCENE_TREE : options.sceneTree)
+    }
+    if (target.startsWith(ROUTE_PREFIX + '/scene/list')) {
+      return answered(options.sceneList === undefined ? SCENE_LIST : options.sceneList)
+    }
     // 文档页：列表回空目录，单文件回空文档。不给这一条的话，切到「文档」页的用例
     // 会拿到 `{}` 然后对着 `undefined.exists` 崩掉——桩要覆盖页面真会发的每个请求。
     if (target.startsWith(ROUTE_PREFIX + '/docs/file')) {
@@ -934,6 +948,73 @@ const READY = { phase: 'ready', url: 'http://127.0.0.1:7456/', port: 7456, platf
 const SETTLED = {
   taskId: 'build-1', platform: 'web-mobile', phase: 'success', startedAt: 1, finishedAt: 2,
   durationMs: 34000, sizeBytes: 12345678, exitCode: 0, errorLine: null, logPath: null,
+}
+
+/**
+ * 一份场景列表，形状与 `GET /scene/list` 的载荷一致（见 src/workbench/scene.ts 的
+ * `SceneList`）。`selected` 故意指向**第二个**场景：种子若写错成「列表第一个」，
+ * L.2 立刻会红——这条正是验收第 7 条「刷新后还在」在客户端那一半。
+ */
+const SCENE_LIST = {
+  root: 'E:/work/game-a/MyGame',
+  selected: 'assets/scenes/Battle.scene',
+  truncated: false,
+  scenes: [
+    { name: 'Main', path: 'assets/Main.scene', dir: '', mtimeMs: 1765000000000 },
+    { name: 'Battle', path: 'assets/scenes/Battle.scene', dir: 'scenes', mtimeMs: 1765000000001 },
+  ],
+}
+
+/**
+ * 一份节点树，形状与 `GET /scene/tree` 的载荷一致（见 `SceneTree`）。
+ *
+ * 特意把四种要画的东西各放一个：两个并列根（不是把 Canvas 编成假根）、一棵两层
+ * 子树、一个 `active:false` 的节点、一个带贴图的节点。`Hidden` 挂 5 个可见组件
+ * 加 1 个 `cc.UITransform`——「+N」必须数 1 而不是 2，否则几乎每个 UI 节点都会
+ * 挂一个毫无意义的角标。
+ */
+const SCENE_TREE = {
+  path: 'assets/scenes/Battle.scene',
+  kind: 'scene',
+  mtimeMs: 1765000000001,
+  sizeBytes: 4096,
+  nodeCount: 4,
+  truncated: false,
+  roots: [
+    {
+      name: 'Main Camera',
+      active: true,
+      components: [{ type: 'cc.Camera', enabled: true }],
+      children: [],
+    },
+    {
+      name: 'Canvas',
+      active: true,
+      components: [{ type: 'cc.UITransform', enabled: true }, { type: 'cc.Canvas', enabled: true }],
+      children: [
+        {
+          name: 'Title',
+          active: true,
+          components: [{ type: 'cc.UITransform', enabled: true }, { type: 'cc.Label', enabled: true }],
+          thumbnail: 'assets/textures/title.png',
+          children: [],
+        },
+        {
+          name: 'Hidden',
+          active: false,
+          components: [
+            { type: 'cc.Sprite', enabled: true },
+            { type: 'cc.Button', enabled: false },
+            { type: 'cc.Label', enabled: true },
+            { type: 'cc.Animation', enabled: true },
+            { type: 'cc.Mask', enabled: true },
+            { type: 'cc.UITransform', enabled: true },
+          ],
+          children: [],
+        },
+      ],
+    },
+  ],
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,8 +1595,8 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
   const tabLabels = matching(tree, (node) => propIs(node, 'className', 'cw-tabs'))
     .flatMap((row) => row.children)
     .map((node) => collectText(node.children, []).join(''))
-  check('J.5 the tabs are 游戏, 文档, 资源 and 参数 in that order — only now, because a project is selected',
-    tabLabels.join(',') === '游戏,文档,资源,参数', tabLabels.join(','))
+  check('J.5 the tabs are 游戏, 文档, 资源, 场景 and 参数 in that order — only now, because a project is selected',
+    tabLabels.join(',') === '游戏,文档,资源,场景,参数', tabLabels.join(','))
   const activeTab = matching(tree, (node) => typeof node.props.className === 'string'
     && node.props.className.split(/\s+/).includes('cw-tab-on'))[0]
   check('J.5b 游戏 is the tab in front: the body is the idle phone shell and nothing else',
@@ -2904,6 +2985,275 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
         && newRow !== undefined,
       `menus=${menuNodes(afterNew).length} input=${newInput === undefined ? 'none' : JSON.stringify(newInput.props.value)} row=${newRow === undefined ? 'none' : 'yes'}`)
   }
+}
+
+// ---------------------------------------------------------------------------
+// L. 场景页：只读树、缩略图、折叠、重新读取、空与错误状态。
+//
+// 服务端那半由 scripts/verify-scene-tree.mjs 守（它读真的 .scene 文件）；这里守
+// 客户端这半——同样的载荷画出来是不是那么回事。载荷用 SCENE_TREE / SCENE_LIST，
+// 四种要画的东西各一个：两个并列根、两层子树、一个 active:false、一个带贴图。
+// ---------------------------------------------------------------------------
+{
+  console.log('\nL. the 场景 tab')
+
+  const tabButton = (tree, label) => matching(tree, (node) => node.tag === 'button'
+    && typeof node.props.className === 'string' && node.props.className.split(/\s+/).includes('cw-tab')
+    && collectText(node.children, []).join('').includes(label))[0]
+
+  /**
+   * 单个节点上是否带某个 class。
+   *
+   * 不能直接用文件里那个 `hasClass(tree, name)`：它收的是一棵树、答的是
+   * 「这棵树里有没有」。图标和角标的 className 都带可选后缀（`cw-scene-off`），
+   * 也不能用 `propIs` 的严格相等。
+   */
+  const hasClassOn = (node, className) => {
+    const props = node.props
+    if (props === null || props === undefined || typeof props.className !== 'string') return false
+    return props.className.split(/\s+/).includes(className)
+  }
+
+  /** 卡片：className 里带 cw-scene-card 的那个 div。 */
+  const cards = (tree) => matching(tree, (node) => typeof node.props.className === 'string'
+    && node.props.className.split(/\s+/).includes('cw-scene-card'))
+
+  /** 卡片的节点名（.cw-scene-label 的文字）。 */
+  const cardName = (card) => {
+    const label = matching(card, (node) => propIs(node, 'className', 'cw-scene-label'))[0]
+    return label === undefined ? '' : collectText(label.children, []).join('')
+  }
+
+  const cardByLabel = (tree, name) => cards(tree).filter((card) => cardName(card) === name)[0]
+
+  /** 渲染 → 切到场景页。 */
+  async function openScene(state, options) {
+    const rendered = await renderTab(srcSource, state, options)
+    const onTab = await clickAndSettle(tabButton(rendered.tree, '场景'), rendered)
+    return { rendered, tree: onTab }
+  }
+
+  const sceneMetaText = (tree) => {
+    const meta = matching(tree, (node) => propIs(node, 'className', 'cw-scene-meta'))[0]
+    return meta === undefined ? '' : collectText(meta.children, []).join('')
+  }
+
+  const sceneSelect = (tree) => matching(tree, (node) => node.tag === 'select'
+    && propIs(node, 'aria-label', '场景'))[0]
+
+  // --- L.1–L.6 树按层级画出来 ---
+  {
+    const { rendered, tree } = await openScene(projectState())
+    const labels = cards(tree).map(cardName)
+    check('L.1 the 场景 tab draws every node of the tree, in file order',
+      labels.join(',') === 'Main Camera,Canvas,Title,Hidden', JSON.stringify(labels))
+    // 层级不是靠顺序看出来的（摊平后顺序也差不多），要按嵌套深度看：
+    // Title / Hidden 必须挂在 Canvas 那一支的 .cw-scene-kids 里，而不是跟它平级。
+    // 注意卡片和 kids 是兄弟（.cw-scene-branch 的两个孩子），不是父子——所以
+    // 要先找到装着 Canvas 卡片的那一支，再从那一支往下数。
+    const canvas = cardByLabel(tree, 'Canvas')
+    const canvasBranch = canvas === undefined
+      ? undefined
+      : matching(tree, (node) => hasClassOn(node, 'cw-scene-branch')
+        && matching(node, (inner) => inner === canvas).length === 1)[0]
+    const kids = canvasBranch === undefined
+      ? []
+      : matching(canvasBranch, (node) => hasClassOn(node, 'cw-scene-kid')).map((kid) => {
+          const card = cards(kid)[0]
+          return card === undefined ? '' : cardName(card)
+        })
+    check('L.2 Title and Hidden are nested under Canvas, not siblings of it',
+      kids.join(',') === 'Title,Hidden', JSON.stringify(kids))
+    check('L.3 the scene bar names the node count', sceneMetaText(tree).indexOf('4 个节点') !== -1,
+      JSON.stringify(sceneMetaText(tree)))
+    // 种子必须用服务端记着的那个（Battle），不是列表第一个（Main）。写反了这条就红。
+    const select = sceneSelect(tree)
+    check('L.4 the dropdown is seeded from the remembered scene, not from the first entry',
+      select !== undefined && select.props.value === 'assets/scenes/Battle.scene',
+      select === undefined ? 'no select' : JSON.stringify(select.props.value))
+    const options = select === undefined
+      ? []
+      : matching(select, (node) => node.tag === 'option').map((node) => collectText(node.children, []).join(''))
+    check('L.5 the dropdown lists the scenes, subdirectory ones with their folder',
+      options.join(',') === 'Main,scenes/Battle', JSON.stringify(options))
+    check('L.6 the tree really asked /scene/tree for the remembered scene',
+      rendered.fetchStub.calls.some((call) => call.indexOf('/scene/tree') !== -1
+        && decodeURIComponent(call).indexOf('path=assets/scenes/Battle.scene') !== -1),
+      JSON.stringify(rendered.fetchStub.calls.filter((call) => call.indexOf('/scene/tree') !== -1)))
+  }
+
+  // --- L.7–L.10 未激活与缩略图 ---
+  {
+    const { tree } = await openScene(projectState())
+    const hidden = cardByLabel(tree, 'Hidden')
+    check('L.7 an inactive node is still drawn, marked with cw-scene-off',
+      hidden !== undefined && hidden.props.className.split(/\s+/).includes('cw-scene-off'),
+      hidden === undefined ? 'no Hidden card' : hidden.props.className)
+    // title 要说明白「为什么它淡」——只看透明度用户会以为是 hover 状态。
+    check('L.8 the inactive card explains itself in its title',
+      hidden !== undefined && String(hidden.props.title).indexOf('未激活') !== -1,
+      hidden === undefined ? 'no card' : JSON.stringify(hidden.props.title))
+    const title = cardByLabel(tree, 'Title')
+    const shot = title === undefined ? undefined : matching(title, (node) => propIs(node, 'className', 'cw-scene-shot'))[0]
+    const img = shot === undefined ? undefined : matching(shot, (node) => node.tag === 'img')[0]
+    check('L.9 a node with a sprite frame draws a real thumbnail through /assets/raw',
+      img !== undefined
+        && decodeURIComponent(String(img.props.src)).indexOf('/assets/raw?path=assets/textures/title.png') !== -1,
+      img === undefined ? 'no img' : decodeURIComponent(String(img.props.src)))
+    // 没有贴图的节点不能拼一个空 path 去请求，那会挂一张破图。
+    const camera = cardByLabel(tree, 'Main Camera')
+    const cameraShot = camera === undefined ? undefined : matching(camera, (node) => propIs(node, 'className', 'cw-scene-shot'))[0]
+    check('L.10 a node without a sprite frame draws a placeholder glyph, not a broken image',
+      cameraShot !== undefined
+        && matching(cameraShot, (node) => node.tag === 'img').length === 0
+        && matching(cameraShot, (node) => propIs(node, 'className', 'cw-scene-shot-none')).length === 1,
+      cameraShot === undefined ? 'no shot' : collectText(cameraShot.children, []).join(''))
+  }
+
+  // --- L.11–L.13 组件图标 ---
+  {
+    const { tree } = await openScene(projectState())
+    // 图标和角标的 className 都带可选后缀（`cw-scene-off`），所以只能按
+    // 「分词后含这一类」匹配；propIs 是严格相等，会把带后缀的那个漏掉。
+    const icons = (name) => {
+      const card = cardByLabel(tree, name)
+      return card === undefined ? [] : matching(card, (node) => hasClassOn(node, 'cw-scene-icon'))
+    }
+    const hiddenCard = cardByLabel(tree, 'Hidden')
+    const more = hiddenCard === undefined
+      ? []
+      : matching(hiddenCard, (node) => hasClassOn(node, 'cw-scene-more'))
+    // Hidden 挂 5 个可见组件 + 1 个 cc.UITransform：画 4 个，剩 1 个 → 「+1」。
+    // 若 rest 从筛之前的 6 算，会变成 +2，角标凭空多一个。
+    check('L.11 at most four component icons are drawn, and the remainder is +N',
+      icons('Hidden').length === 4
+        && more.length === 1 && collectText(more[0].children, []).join('') === '+1',
+      'icons=' + icons('Hidden').length + ' more=' + (more.length === 0 ? 'none' : collectText(more[0].children, []).join('')))
+    // cc.UITransform 是噪声：Canvas 只挂它和 cc.Canvas，应当只画 1 个图标。
+    check('L.12 cc.UITransform is treated as noise and not drawn',
+      icons('Canvas').length === 1, icons('Canvas').length + ' icon(s)')
+    // 禁用的组件要能分辨：Button 是 enabled:false，它的图标要带 cw-scene-off。
+    const buttonIcon = icons('Hidden').filter((icon) => String(icon.props.title).indexOf('cc.Button') === 0)[0]
+    check('L.13 a disabled component is marked in both class and title',
+      buttonIcon !== undefined
+        && buttonIcon.props.className.split(/\s+/).includes('cw-scene-off')
+        && String(buttonIcon.props.title).indexOf('已禁用') !== -1,
+      buttonIcon === undefined ? 'no Button icon' : JSON.stringify({ cls: buttonIcon.props.className, title: buttonIcon.props.title }))
+  }
+
+  // --- L.14–L.17 点卡片折叠子树 ---
+  {
+    const { rendered, tree } = await openScene(projectState())
+    const canvas = cardByLabel(tree, 'Canvas')
+    const fold = canvas === undefined ? undefined : matching(canvas, (node) => propIs(node, 'className', 'cw-scene-fold'))[0]
+    check('L.14 a node with children carries a fold badge showing how many',
+      fold !== undefined && collectText(fold.children, []).join('') === '▾ 2',
+      fold === undefined ? 'no fold badge' : collectText(fold.children, []).join(''))
+    const collapsed = canvas === undefined ? tree : await clickAndSettle(canvas, rendered)
+    const names = cards(collapsed).map(cardName)
+    check('L.15 clicking a card collapses its subtree', names.join(',') === 'Main Camera,Canvas',
+      JSON.stringify(names))
+    const refold = cardByLabel(collapsed, 'Canvas')
+    const badge = refold === undefined ? undefined : matching(refold, (node) => propIs(node, 'className', 'cw-scene-fold'))[0]
+    check('L.16 the collapsed badge reads ▸ N',
+      badge !== undefined && collectText(badge.children, []).join('') === '▸ 2',
+      badge === undefined ? 'no badge' : collectText(badge.children, []).join(''))
+    // 叶子卡片没有 onClick：给它一个点击处理器会让用户以为点了会发生什么。
+    const leaf = cardByLabel(collapsed, 'Main Camera')
+    check('L.17 a leaf card has no click handler at all',
+      leaf !== undefined && leaf.props.onClick === undefined,
+      leaf === undefined ? 'no card' : typeof leaf.props.onClick)
+  }
+
+  // --- L.18–L.21 重新读取 ---
+  {
+    const { rendered, tree } = await openScene(projectState())
+    const before = rendered.fetchStub.calls.filter((call) => call.indexOf('/scene/tree') !== -1).length
+    const reload = matching(tree, (node) => node.tag === 'button'
+      && collectText(node.children, []).join('') === '重新读取')[0]
+    check('L.18 the bar has a 重新读取 button', reload !== undefined,
+      reload === undefined ? 'no button' : collectText(reload.children, []).join(''))
+    const after = reload === undefined ? tree : await clickAndSettle(reload, rendered)
+    const later = rendered.fetchStub.calls.filter((call) => call.indexOf('/scene/tree') !== -1).length
+    check('L.19 pressing it fetches the tree again', later === before + 1, before + ' → ' + later)
+    check('L.20 it explains why it exists: unsaved editor changes are invisible',
+      reload !== undefined && String(reload.props.title).indexOf('没保存') !== -1,
+      reload === undefined ? 'no button' : JSON.stringify(reload.props.title))
+    // 重新读取不许把折叠状态一起清掉——用户刚收起来的子树不该自己弹开。
+    const canvas = cardByLabel(after, 'Canvas')
+    const collapsed = canvas === undefined ? after : await clickAndSettle(canvas, rendered)
+    const reload2 = matching(collapsed, (node) => node.tag === 'button'
+      && collectText(node.children, []).join('') === '重新读取')[0]
+    const again = reload2 === undefined ? collapsed : await clickAndSettle(reload2, rendered)
+    check('L.21 a reload keeps the collapsed subtrees collapsed',
+      cards(again).map(cardName).join(',') === 'Main Camera,Canvas',
+      JSON.stringify(cards(again).map(cardName)))
+  }
+
+  // --- L.22–L.23 换场景 ---
+  {
+    const { rendered, tree } = await openScene(projectState())
+    const select = sceneSelect(tree)
+    const switched = select === undefined ? tree : await (async () => {
+      await select.props.onChange({ target: { value: 'assets/Main.scene' } })
+      return settle(rendered.runtime)
+    })()
+    const posts = rendered.fetchStub.requests
+      .filter((entry) => entry.url.split('?')[0] === ROUTE_PREFIX + '/scene/select'
+        && entry.init !== undefined && entry.init.method === 'POST')
+      .map((entry) => JSON.parse(entry.init.body))
+    check('L.22 picking another scene tells the server, so a refresh keeps it',
+      posts.length === 1 && posts[0].path === 'assets/Main.scene', JSON.stringify(posts))
+    const next = sceneSelect(switched)
+    check('L.23 the dropdown follows the pick',
+      next !== undefined && next.props.value === 'assets/Main.scene',
+      next === undefined ? 'no select' : JSON.stringify(next.props.value))
+  }
+
+  // --- L.24–L.25 空场景 ---
+  {
+    const emptyTree = Object.assign({}, SCENE_TREE, { roots: [], nodeCount: 0 })
+    const { tree } = await openScene(projectState(), { sceneTree: emptyTree })
+    check('L.24 an empty scene shows a sentence instead of an empty canvas',
+      collectText(tree, []).join('').indexOf('这个场景还没有节点') !== -1,
+      collectText(tree, []).join('').slice(0, 120))
+    check('L.25 an empty scene is not an error: no error bar, no canvas',
+      matching(tree, (node) => propIs(node, 'role', 'alert')).length === 0
+        && matching(tree, (node) => propIs(node, 'className', 'cw-scene-canvas')).length === 0,
+      'alerts=' + matching(tree, (node) => propIs(node, 'role', 'alert')).length)
+  }
+
+  // --- L.26 没有 .scene 的项目 ---
+  {
+    const { tree } = await openScene(projectState(), {
+      sceneList: { root: 'E:/work/game-a/MyGame', selected: null, truncated: false, scenes: [] },
+    })
+    check('L.26 a project with no .scene says so and points at the way out',
+      collectText(tree, []).join('').indexOf('还没有 .scene 文件') !== -1,
+      collectText(tree, []).join('').slice(0, 140))
+  }
+
+  // --- L.27 读不动一个场景 ---
+  {
+    const { tree } = await openScene(projectState(), { sceneTreeFails: true })
+    check('L.27 a scene that cannot be read draws the error bar instead of spinning forever',
+      matching(tree, (node) => propIs(node, 'role', 'alert')).length === 1
+        && collectText(tree, []).join('').indexOf('加载中') === -1,
+      collectText(tree, []).join('').slice(0, 140))
+  }
+
+  // --- L.28 截断 ---
+  {
+    const { tree } = await openScene(projectState(), {
+      sceneTree: Object.assign({}, SCENE_TREE, { truncated: true }),
+    })
+    check('L.28 a truncated tree says so instead of silently dropping nodes',
+      collectText(tree, []).join('').indexOf('节点太多') !== -1,
+      collectText(tree, []).join('').slice(0, 140))
+  }
+
+  // 没有项目时进不到这里：标签行只在选了项目后才画（J 组已守），
+  // 所以 ScenePage 的 project === null 分支是防御性的，没有可点的入口可以测。
 }
 
 // ---------------------------------------------------------------------------

@@ -50,6 +50,7 @@ import { registerAssetsRoutes } from './routes-assets.js'
 import { registerDocsRoutes } from './routes-docs.js'
 import { registerProjectRoutes, sidFromQuery } from './routes-project.js'
 import { registerRunRoutes } from './routes-run.js'
+import { registerSceneRoutes } from './routes-scene.js'
 import { registerSettingsRoutes } from './routes-settings.js'
 import { registerToolsRoutes, toolsViewFor } from './routes-tools.js'
 import {
@@ -358,6 +359,7 @@ const STATUS_BY_CODE: Record<WorkbenchCode, number> = {
   [WB_CODES.bodyInvalid]: 400,
   [WB_CODES.settingsInvalid]: 400,
   [WB_CODES.assetsOutsideProject]: 400,
+  [WB_CODES.assetsInvalidName]: 400,
   [WB_CODES.docsInvalidName]: 400,
   [WB_CODES.docsOutsideProject]: 400,
   [WB_CODES.projectInvalid]: 400,
@@ -375,6 +377,7 @@ const STATUS_BY_CODE: Record<WorkbenchCode, number> = {
   [WB_CODES.methodNotAllowed]: 405,
   [WB_CODES.notLoopback]: 403,
   // The host could not do what was asked.
+  [WB_CODES.assetsWriteFailed]: 500,
   [WB_CODES.internal]: 500,
   [WB_CODES.settingsWriteFailed]: 500,
   [WB_CODES.docsWriteFailed]: 500,
@@ -785,6 +788,7 @@ export function installWorkbenchRoutes(ctx: WebServerContext, gate: Gate): void 
     ['settings', registerSettingsRoutes],
     ['assets', registerAssetsRoutes],
     ['docs', registerDocsRoutes],
+    ['scene', registerSceneRoutes],
     ['tools', registerToolsRoutes],
   ]
 

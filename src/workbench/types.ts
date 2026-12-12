@@ -75,6 +75,17 @@ export const WB_CODES = {
   /** A file is larger than the route is willing to serve. */
   assetsTooLarge: 'assets.too-large',
   /**
+   * A name is not one this route will write into `assets/`.
+   *
+   * Answers 400. Distinct from {@link assetsOutsideProject} on purpose: that one
+   * means "the path you sent points somewhere else", this one means "the name is
+   * not usable as a file name at all" — a `.meta`, a Windows device name, a name
+   * too long for the platform. The two need different advice.
+   */
+  assetsInvalidName: 'assets.invalid-name',
+  /** A file could not be written into `assets/`; the errno is in the message. */
+  assetsWriteFailed: 'assets.write-failed',
+  /**
    * A document name is not a single, ordinary `.md` file name.
    *
    * Answers 400. The message names the offending character or the missing

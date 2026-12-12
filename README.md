@@ -608,18 +608,23 @@ dsh-cocos-workbench/
 │   ├── resolve.ts        # 同步版 Node + cli.js 存在性检查（复用 env/node + env/cli 的候选）
 │   ├── errors.ts         # DaemonError / McpRpcError / McpTransportError
 │   └── types.ts          # DaemonState / DaemonStatus / McpToolInfo / McpToolOutcome
-├── src/workbench/        # Web 工作台宿主侧（12 条 HTTP 路由，见「工作台」一节）
-│   ├── types.ts          # WorkbenchResult 信封 + WB_CODES（18 个码）+ WORKBENCH_PLATFORMS
+├── src/workbench/        # Web 工作台宿主侧（30 条 HTTP 路由，见「工作台」一节）
+│   ├── types.ts          # WorkbenchResult 信封 + WB_CODES（29 个码）+ WORKBENCH_PLATFORMS
 │   ├── routes.ts         # 路由基座：defineRoute / envelope / DSH 访问校验 / loopback 门 / 405 / statusFor 全量表
 │   ├── routes-run.ts     # POST /run、/build、/build/cancel、/preview、/preview/stop + GET /build/status、/build/log
 │   ├── routes-project.ts # GET /projects?sid=、POST /project（项目选择器，只写会话内存）
 │   ├── project-scan.ts   # 工作区扫描：creator.version 判定 / 排除目录 / 深度 3 / 上限 50 / 5 s
 │   ├── routes-settings.ts # GET|POST /settings（单次注册、handler 内按 method 分发）
 │   ├── routes-tools.ts    # POST /tools（工作区级开关）+ POST /engine/stop（停止引擎）
-│   ├── routes-assets.ts  # GET /assets、/assets/raw（只读，禁重命名/删除/导入）
+│   ├── routes-assets.ts  # GET /assets、/assets/raw、/assets/usage + POST /assets/upload（只读为主，禁重命名/删除）
+│   ├── routes-docs.ts    # 游戏设计文档：GET|POST /docs、/docs/file + /docs/{create,ensure,delete,rename,copy} + /docs/image、/docs/asset
+│   ├── routes-scene.ts   # 场景页：GET /scene/list、/scene/tree + POST /scene/select
 │   ├── settings.ts       # project.json 读写：深合并 / 备份 / 原子写 / 回滚 / 分辨率校验
 │   ├── run.ts            # 编排域：构建 + 预览 + 日志窗口（run.* 码答 200）
-│   └── assets.ts         # 资源树扫描（uuid / importer / imported / size）
+│   ├── assets.ts         # 资源树扫描（uuid / importer / imported / size）
+│   ├── asset-usage.ts    # 资源引用扫描（.scene/.prefab/.anim… 里的 __uuid__ → used / pathOnly / unused）
+│   ├── scene.ts          # 场景节点树：读 .scene/.prefab 展开 __id__ 引用 + 扫 assets/ 找场景 + 贴图缩略图
+│   └── project-selection.ts # 项目/场景选中的工作区级记忆（内存表，不落盘）
 ├── src/client.js         # 客户端 bundle 源码（构建后成 lib/client.js，由宿主按 dsh.client 加载）
 ├── lib/                  # 构建产物（tsc 输出，已 gitignore）
 └── scripts/
@@ -640,6 +645,7 @@ dsh-cocos-workbench/
     ├── verify-locale.mjs    # 验证 9c：插件页显示名（真实 ESM resolver + readPluginMeta 等价链 + D 组负控）
     ├── verify-wb-settings.mjs # 验证 10：参数页宿主侧（备份 / 原子写 / 回滚 / 分辨率校验 / 深合并）
     ├── verify-wb-assets.mjs  # 验证 11：资源页（树结构 / uuid / 逃逸防护 / 大小上限）
+    ├── verify-scene-tree.mjs # 验证 11b：场景页（节点数 / 层级 / _active / mtime / 选中持久化 / 缩略图）
     ├── verify-wb-run.mjs     # 验证 12：运行页编排（构建 → 预览 → 日志窗口 → 停止）
     ├── verify-project-picker.mjs # 验证 13：项目选择器（扫描 / 错误码 / HTTP / 客户端静态 / 真机 GUI 可选）
     └── acceptance-dsh-child.mjs # 验证 8 的辅助进程：起一棵真实 DSH 树，graceful 或 hold 模式退出
@@ -742,42 +748,43 @@ npm run verify:acceptance # 只跑设计文档 §10 的七条端到端验收（�
 
 | 脚本 | 断言数 | 耗时量级 | 说明 |
 | --- | --- | --- | --- |
-| `verify-load.mjs` | 40 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
-| `verify-prompt.mjs` | 42 | 秒 | 系统提示 section 与 10 条失败模式（含工具链修复必须先问用户） |
+| `verify-load.mjs` | 49 | 秒 | Cordis 上下文级：注册 / 派发 / 注销，以及工具参数 schema（`cocos_doctor` 只有 `project` / `enginePath` / `refresh` / `timeoutMs` 四键，排序后逐字比对——多一个键就是一次有意的修改） |
+| `verify-prompt.mjs` | 43 | 秒 | 系统提示 section 与 10 条失败模式（含工具链修复必须先问用户） |
 | `verify-gating.mjs` | 75 | 秒 | 工作区级开关：默认关闭、经真实 `POST /tools` 开关、两个工作区隔离、持久化往返、路径键归一、父子一致、提示同步、路由校验与三道闸门、无 profile 目录的降级 |
-| `verify-doctor.mjs` | 100 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状（含可选修复在 `fix:` 行下的 optional 说明）、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
+| `verify-doctor.mjs` | 122 | 秒 | 二十一组场景下的 `cocos_doctor`：健康机、半装、缺 CLI、缺引擎、修复建议形状（含可选修复在 `fix:` 行下的 optional 说明）、探测行、缓存、固定安装根（`DSH_DATA_ROOT`）、盘符枚举与记忆化、**首选盘缺失时的换盘**（虚拟盘树注入——本机 `D:` 真实存在、删不掉），以及 `cocos_find_env` / `cocos_configure_env` 的双写、被手改取代、只读 patch 四条 |
 | `verify-install-root.mjs` | 33 | 毫秒 | 安装根选盘的全部规则：A 组 10 条用注入探针穷举 `pickInstallDrive()`（首选盘在 / 只有 C / C+E / 只有 E / 全缺→退回首选 / 短路顺序与调用次数），B 组 8 条钉住真实主机上的描述式接口（路径、`exists` 是真 stat 而非常量、`drive` 从最终路径反推、`DSH_DATA_ROOT` 作用域一个盘根都不碰），C 组 10 条在**虚拟盘树**上钉住换盘结果、既有安装根仍能被找到、`drive` 与 `path` 永远一致、以及记忆化返回同一对象，**D 组 5 条负控**证明同一条断言在假盘上会真的变红（把 `preferredPath` 短路回 `PREFERRED_DRIVE` 立刻 29/33 exit 1） |
-| `verify-create.mjs` | 72 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景、「配置里的 `enginePath` 已失效」的回归（daemon 必须固定解析后的引擎，而不是把失效路径交给 CLI），以及 `assets/` 骨架（2d/3d 目录齐全、资源库给空目录补了 `.meta`、已有项目不补建、返回信息写明约定） |
-| `verify-dsh-boot.mjs` | 22 | 数十秒 | 真实 `boot()` 加载整棵插件树；含工作区开关在真实 Loader、真实 `tools` 服务下生效，且记录文件取自 `profileContext.dir` |
-| `verify-daemon.mjs` | 87 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s），以及 `resolveLaunchPaths` 对失效 / 有效 `enginePath` 的处理 |
-| `verify-build.mjs` | 100 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
-| `verify-preview.mjs` | 119 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
+| `verify-create.mjs` | 74 | 约 1 分钟 | 真建项目 + 真构建；含「父目录还不存在」的场景、「配置里的 `enginePath` 已失效」的回归（daemon 必须固定解析后的引擎，而不是把失效路径交给 CLI），以及 `assets/` 骨架（2d/3d 目录齐全、资源库给空目录补了 `.meta`、已有项目不补建、返回信息写明约定） |
+| `verify-dsh-boot.mjs` | 23 | 数十秒 | 真实 `boot()` 加载整棵插件树；含工作区开关在真实 Loader、真实 `tools` 服务下生效，且记录文件取自 `profileContext.dir` |
+| `verify-daemon.mjs` | 99 | 1-2 分钟 | 真起引擎、状态机、场景工具全生命周期；含资源库就绪探针（cold start 27.0 s），以及 `resolveLaunchPaths` 对失效 / 有效 `enginePath` 的处理 |
+| `verify-build.mjs` | 106 | 约 2 分 20 秒 | 真构建，唯一产生产物；含项目回落链逐级断言 |
+| `verify-preview.mjs` | 122 | 数秒 | 真伺服 34 个文件 / 44 MB 产物 |
 | `verify-reclaim.mjs` | 17 | 约 1 分钟 | **真起引擎再真杀掉**：关掉开关不杀、「停止引擎」杀掉、下次调用重新拉起 |
-| `verify-workbench.mjs` | 104 | 秒 | 路由基座：统一信封、DSH 访问校验（三处注册各一条：宿主拒绝即应答宿主状态码 + 空体，且先于 405）、loopback 门、405、`statusFor` 19 码全量表、「同一路径只注册一次」、六组装配失败仍挂载、`POST /build/cancel` 的 405 / 400 / 404 |
-| `verify-blank-panel.mjs` | 113 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 12 条钉住「环境被删 + 开关关着」这个新用户的默认状态：开关画在最上面，下面只有环境卡和安装引导，没有任何项目界面；A′ 组 8 条钉住开关开着时的安装按钮，以及关闭态点「开启并让 agent 安装环境」= 先 `POST /tools` 再把提示词放进输入框（提示词里不再出现 `/cocos on`），按钮的确认在面板翻成开启态之后还在；B 组 8 条钉住健康态：安装按钮**不存在**、关闭态只剩环境卡，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 6 条钉住只缺一半时按钮文案指向那一半（开关两种状态各一条），F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证）；**H 组 15 条**钉住换盘后的安装提示词——`- 安装根：` 那一行的四种形状逐字符比对（换到已有目录的盘 / 换到空盘 / 翻遍仍回落首选 / 落回首选且目录已在），并断言 `enumerated !== true` 时文案与改动前**一字不差**；**I 组 25 条**钉住工作区级「Cocos AI 工具」开关——旧版 Host 的 `/state` 没有 `tools` 时不画、没有会话时不画、关 / 开 / 无法确定工作区三种原样画、点击只发一条 `POST /tools { sid, enabled }` 并用答复重画（不再拉 `/state`）、「停止引擎」只在开启态的「⋯」里且只发 `POST /engine/stop`、关掉开关时正在跑的预览被收掉、「游戏」页没运行时那一行从左到右是 运行 → 构建 → 平台 → 方向 且正文只有待机手机壳、运行后手机壳实时预览开在标签行下面、运行中那一行是 运行中 / 重新运行 / 停止（没有「返回」）、「重新运行」带 `force`、停止后回到待机手机壳并停在「游戏」页、方向选竖屏时待机壳转竖屏且运行地址带 `?orientation=portrait`、Host 拒绝时把 code 与下一步原样显示且开关保持原状；**J 组 26 条**钉住已选项目时的面板——开关仍在最上面、顶栏是一行（开关 + 「项目：」下拉框，没有「切换」按钮，末项是「选择文件夹…」）、项目下拉框 / 标签行 / 「游戏」页那一行都在 agent 锁定遮罩的范围内而待机手机壳在外面、「游戏」页那一行从左到右是 运行 → 构建 → 平台 → 方向、标签顺序是 游戏 / 资源 / 参数 且默认停在「游戏」（正文只有待机手机壳）、「构建」只构建不预览、进度行是一行且自带状态点、切到别的标签页也留在屏幕上、「取消」发 `POST /build/cancel`、换平台即保存、「参数」页里没有平台和方向下拉、开关关着时即使有项目也不画那一行、标签页、项目下拉框和待机手机壳、Host 的英文诊断串折叠在「详情」里、工作区无法确定时安装按钮也禁用、环境缺件时环境卡排在那一行上面且「构建」「运行」禁用、换项目时收掉旧预览、运行被拒与项目错误各只显示一次且都画在「游戏」页上面（切到「参数」页后运行错误移进正文）、构建失败卡只画在「游戏」页而人停在别的标签页时「游戏」标签带红点 |
-| `verify-locale.mjs` | 31 | 毫秒 | 插件页显示名与描述：A 组 12 条钉住 `locale/` 两份字典（`zh` 必须真的含 CJK、中英 title 必须不同、两份都**不许**带 `meta.detail`），B 组 4 条钉住 `package.json` 的 `exports` 通配与 `files`（漏任一个都是**静默回落英文、不报错**），C 组 10 条走**真实 Node ESM resolver** 复现宿主 `readPluginMeta` 全链并验证 `resolveText` 在 zh / en / 未知语言三种界面下的取值，**D 组 5 条负控**证明前四组的判据不是恒真 |
-| `verify-project-picker.mjs` | 145（+1 SKIP；传 GUI 参数后 158） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
-| `verify-wb-settings.mjs` | 82 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
-| `verify-wb-assets.mjs` | 83 | 秒 | 资源页：树结构、uuid、路径逃逸防护、大小上限 |
-| `verify-wb-run.mjs` | 83 | 数十秒 | 运行页编排：构建 → 预览 → 日志窗口 → 停止；含「12 条路由一条不少」的整表断言 |
+| `verify-workbench.mjs` | 125 | 秒 | 路由基座：统一信封、DSH 访问校验（三处注册各一条：宿主拒绝即应答宿主状态码 + 空体，且先于 405）、loopback 门、405、`statusFor` 19 码全量表、「同一路径只注册一次」、六组装配失败仍挂载、`POST /build/cancel` 的 405 / 400 / 404 |
+| `verify-blank-panel.mjs` | 222 | 秒 | 缺失环境载荷下的空白面板回归：自带 React stub（含严格的 `SnapshotSelectorHook` 语义——selector 非函数即抛 `selector is not a function`）加载**真实** `src/client.js`，A 组 12 条钉住「环境被删 + 开关关着」这个新用户的默认状态：开关画在最上面，下面只有环境卡和安装引导，没有任何项目界面；A′ 组 8 条钉住开关开着时的安装按钮，以及关闭态点「开启并让 agent 安装环境」= 先 `POST /tools` 再把提示词放进输入框（提示词里不再出现 `/cocos on`），按钮的确认在面板翻成开启态之后还在；B 组 8 条钉住健康态：安装按钮**不存在**、关闭态只剩环境卡，C 组 2 条证明 stub 本身是严格的，D 组 6 条证明插件自己的错误边界会把子组件异常降级成可见卡片 + 重试，E 组 6 条钉住只缺一半时按钮文案指向那一半（开关两种状态各一条），F 组 2 条钉住 `lib` 是 `src` 的构建产物，**G 组 3 条是负控**：把源码改回 `readConversation()` 必须立刻变红（否则本脚本就会变成自证）；**H 组 15 条**钉住换盘后的安装提示词——`- 安装根：` 那一行的四种形状逐字符比对（换到已有目录的盘 / 换到空盘 / 翻遍仍回落首选 / 落回首选且目录已在），并断言 `enumerated !== true` 时文案与改动前**一字不差**；**I 组 25 条**钉住工作区级「Cocos AI 工具」开关——旧版 Host 的 `/state` 没有 `tools` 时不画、没有会话时不画、关 / 开 / 无法确定工作区三种原样画、点击只发一条 `POST /tools { sid, enabled }` 并用答复重画（不再拉 `/state`）、「停止引擎」只在开启态的「⋯」里且只发 `POST /engine/stop`、关掉开关时正在跑的预览被收掉、「游戏」页没运行时那一行从左到右是 运行 → 构建 → 平台 → 方向 且正文只有待机手机壳、运行后手机壳实时预览开在标签行下面、运行中那一行是 运行中 / 重新运行 / 停止（没有「返回」）、「重新运行」带 `force`、停止后回到待机手机壳并停在「游戏」页、方向选竖屏时待机壳转竖屏且运行地址带 `?orientation=portrait`、Host 拒绝时把 code 与下一步原样显示且开关保持原状；**J 组 26 条**钉住已选项目时的面板——开关仍在最上面、顶栏是一行（开关 + 「项目：」下拉框，没有「切换」按钮，末项是「选择文件夹…」）、项目下拉框 / 标签行 / 「游戏」页那一行都在 agent 锁定遮罩的范围内而待机手机壳在外面、「游戏」页那一行从左到右是 运行 → 构建 → 平台 → 方向、标签顺序是 游戏 / 资源 / 参数 且默认停在「游戏」（正文只有待机手机壳）、「构建」只构建不预览、进度行是一行且自带状态点、切到别的标签页也留在屏幕上、「取消」发 `POST /build/cancel`、换平台即保存、「参数」页里没有平台和方向下拉、开关关着时即使有项目也不画那一行、标签页、项目下拉框和待机手机壳、Host 的英文诊断串折叠在「详情」里、工作区无法确定时安装按钮也禁用、环境缺件时环境卡排在那一行上面且「构建」「运行」禁用、换项目时收掉旧预览、运行被拒与项目错误各只显示一次且都画在「游戏」页上面（切到「参数」页后运行错误移进正文）、构建失败卡只画在「游戏」页而人停在别的标签页时「游戏」标签带红点；**L 组 28 条**钉住「场景」页——节点按层级画（Title / Hidden 嵌在 Canvas 那一支的 `cw-scene-kids` 里，不是平级）、下拉框的种子取自服务端记着的场景而不是列表第一个、`_active:false` 的节点照样画但带 `cw-scene-off` 且在 `title` 里说明原因、有贴图的走 `/assets/raw` 出真图而没有贴图的画占位符（不许拼空 `path=` 请求出破图）、组件图标最多 4 个且余数按**筛完之后**的可见组件算 +N（`cc.UITransform` 不画也不算进余数）、禁用的组件在 class 和 title 上都标出来、点卡片折叠子树且角标从 ▾ N 翻成 ▸ N、叶子卡片根本没有 onClick、重新读取会重新拉树且**保留**折叠状态、换场景只发一条 `POST /scene/select` 且下拉框跟着变、空场景说「这个场景还没有节点」而不是画空画布、没有 .scene 的项目指向出路、读不动时画错误条而不是停在「加载中…」、截断时说明只画了前 N 个 |
+| `verify-locale.mjs` | 34 | 毫秒 | 插件页显示名与描述：A 组 12 条钉住 `locale/` 两份字典（`zh` 必须真的含 CJK、中英 title 必须不同、两份都**不许**带 `meta.detail`），B 组 4 条钉住 `package.json` 的 `exports` 通配与 `files`（漏任一个都是**静默回落英文、不报错**），C 组 10 条走**真实 Node ESM resolver** 复现宿主 `readPluginMeta` 全链并验证 `resolveText` 在 zh / en / 未知语言三种界面下的取值，**D 组 5 条负控**证明前四组的判据不是恒真 |
+| `verify-project-picker.mjs` | 158（无 GUI 时 145 +1 SKIP） | 数秒 | 项目选择器：`creator.version` 判定、排除目录、深度/上限/超时、`project.invalid` 400、`POST /project` 写两个真相源（MCP 默认项目 + 环境默认值各一条断言）；组 4B 用**真实 `SessionStore`** 证明 `sessions.get(sid)` → `workingDirectory.get(session)` 这条链（不是拿 fake 自证）；组 4.16（7 条）验证 sid 查不到时改用活动会话里第一个有项目的工作区（`keepMounted` 旧 sid 兜底），负向对照关掉兜底必翻红；客户端静态 22 条，含 5.13a–d 把 `rootSource` 三分支的文案与截断提示位置分别钉住；组 6 真机 GUI（6.0–6.11 + 守卫 6.3a）需 `--gui-port/--gui-token`，不传则整组 SKIP 且**不计入通过** |
+| `verify-wb-settings.mjs` | 84 | 秒 | 参数页宿主侧：备份 / 原子写 / 回滚 / 分辨率校验 / 深合并保兄弟键 / 4 空格序列化 |
+| `verify-wb-assets.mjs` | 113 | 秒 | 资源页：树结构、uuid、路径逃逸防护、大小上限 |
+| `verify-wb-run.mjs` | 100 | 数十秒 | 运行页编排：构建 → 预览 → 日志窗口 → 停止；含「30 条路由一条不少」的整表断言 |
+| `verify-scene-tree.mjs` | 35 | 秒 | 场景页：节点数与 `cc.Node` 数量一致、层级与文件一致、`_active:false` 降透明度、mtime 变化后重读能看到新结构、空场景不报错、选中项按工作区隔离且刷新后仍在、`cc.Sprite` 的 `_spriteFrame` 解析成缩略图路径（`@f9941` 子资源后缀被剥掉，非图片 importer 不误判） |
 | `verify-live-preview.mjs` | 61 | 约 1 分钟 | 实时链路编排：改资源 → 400 ms 防抖 → 自动重建 → SSE 推送（实测端到端 26.8 s）；2026-11-27 t3 起第 9 组改为**双断言**（真机壳比 + 游戏 stage 比 + 居中），并含 NC1/NC2/NC3 负向对照 |
 | `verify-live-inject.mjs` | 44 | 秒 | 触摸 polyfill 注入：只注入 `/__device/game/`、原始 `/` 不动、幂等、ASCII 安全 |
 | `verify-live-watcher.mjs` | 35 | 秒 | 资源监听：防抖、忽略规则、上限 flush、dispose 干净 |
 | `verify-lan-qr.mjs` | 49 | 秒 | 口令与二维码：128 hex、掩码、格式字回读、QR 矩阵 |
 | `verify-live-device.mjs` | 54 + 43 | 约 1 分钟 | 手机壳：真实 Edge 54 条（真实按键驱动玩家位移与开火、WASD → 摇杆拖动到达画布并被引擎转成触摸、触屏 → 鼠标序列与双指不被拦、画面六个采样点无覆盖、帧数推进、失败不换帧、真机面板 P1–P13、横/竖屏摄像头位置、letterbox 居中、壳比/stage 比断言）；另有静态 43 条（含输入映射机制、`openLan()`、S12a–f 真机比例与 DOM 顺序、N1–N5 负向对照），`--static` 单独跑，`verify:live` 链里不跑 |
-| **`verify:all` 合计** | **688** | **约 7-9 分钟**（实测 344-429 s） | 上面十一条的串行总和（按本表逐项相加）。断言数稳定；耗时随机器负载浮动（同一台机器两次实测 347 s 与 429 s）。0.1.0 因 `verify-gating` 71→75、`verify-dsh-boot` 17→22、`verify-reclaim` 15→17 由 677 变为 688 |
-| **`verify` 合计** | **961** | 约 3 分钟 | `verify` 链（七条基础 + 七条工作台）的串行总和（按本表逐项相加）；不含 daemon/build/preview/reclaim。新增 `verify-install-root.mjs` 的 33 条、`verify-blank-panel.mjs` 的 15 条 H 组、`verify-doctor.mjs` 的换盘场景（+13）后由 862 变为 923，再因 `verify-prompt.mjs` 从 38 条增到 41 条（十条失败模式 + 六步流水线逐条钉编号）而变为 926，0.0.3 又因 `verify-load.mjs` 增加「构建通知的 source kind 是 producer-owned 的冻结常量」一条而变为 927；0.1.0 因工作区级开关（gating +4、dsh-boot +5、blank-panel I 组 +16）变为 952，布局改版后 `verify-blank-panel` 再 +9（I 组 +3、J 组 +6）变为 961 |
+| **`verify:all` 合计** | **2270** | **约 9-11 分钟** | `verify` 链 1635 + 其后十二条串行总和（daemon 99 + build 106 + preview 122 + reclaim 17 + agent-play 96 + background-play 9 + fill-mode 17 + chrome 31 + profile-sweep 10 + docs 28 + docs-prompt 59 + markdown-table 41 = 635），2026-12-11 逐条实测全绿。耗时随机器负载浮动；`verify-agent-play` 与 `verify-chrome` 要起真浏览器，宿主窗口被挡住时会偶发 `shell.hidden`（单独重跑即过，非代码问题） |
+| **`verify` 合计** | **1635** | 约 3 分钟 | `verify` 链的串行总和（按本表逐项相加，实测 2026-12-11 全链 `EXIT=0`）；不含 daemon/build/preview/reclaim。各脚本实测条数：harness 44 + load 49 + prompt 43 + gating 75 + install-root 33 + install-prompt 53 + fetch 75 + doctor 122 + create 74 + scaffold 8 + dsh-boot 23 + workbench 125 + blank-panel 222 + locale 34 + skills 24 + project-picker 158 + workspace-isolation 20 + wb-settings 84 + wb-assets 113 + asset-usage 22 + scene-tree 35 + asset-filters 40 + upload-negative 13 + wb-doc-images 32 + unused-badge 14 + wb-run 100 = 1635 |
 | `verify-acceptance.mjs` | 69 | **约 6-11 分钟**（实测 336-621 s） | 设计文档 §10 七条，**不在** `verify:all` 里；实跑 69/69（`.qa-artifacts/acceptance/report.json` 的 `checks.total/passed`）。少数条件分支未命中时会少几项（曾观察到 67），以 report.json 为准 |
 
-全部串行跑完（含验收、工作台与实时预览）= 688 + 69 + 630 + 243 = **约 1630 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
+全部串行跑完（含验收与实时预览）= 2270 + 69 + 243 = **约 2582 个断言点**（`verify-acceptance` 的实跑条数以它自己产出的
 `.qa-artifacts/acceptance/report.json` 为准，条件分支会改变最终条数）。
 
-> 注意 `verify:all` 与 `verify` 有 8 条重叠（`build` / load / prompt / gating / install-root / doctor / create / dsh），
-> 所以「全部跑一遍」不等于两个合计相加；上面 1630 是「`verify:all` 十一条 + 验收 + 七条工作台 +
-> 实时预览五条」的去重总和（七条工作台与实时预览五条都不在 `verify:all` 里，所以直接相加不会重复）。
-> 七条工作台脚本合计 93 + 113 + 31 + 145 + 82 + 83 + 83 = **630**；实时预览五条合计 61 + 54 + 35 + 49 + 44 = **243**
-> （`verify:live` 链跑这五条；`verify-live-device.mjs` 的静态模式另有 43 条，链里不跑，需要时单独
-> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 1630 + 43 = 1673）。
+> `verify:all` 是 `verify` 的**超集**（`"verify:all": "npm run verify && …"`），所以两者不能相加：
+> 2270 里已经含了 `verify` 链的 1635。上面 2582 = `verify:all` 2270 + 验收 69 + 实时预览 243，
+> 这三块互不重叠（验收与实时预览都不在 `verify:all` 里）。
+> 实时预览五条合计 61 + 54 + 35 + 49 + 44 = **243**（`verify:live` 链跑这五条；
+> `verify-live-device.mjs` 的静态模式另有 43 条，链里不跑，需要时单独
+> `node scripts/verify-live-device.mjs --static` 调用，那样总数是 2582 + 43 = 2625）。
 
 `verify:acceptance` **故意不在 `verify:all` 里**：它会真的在 `test-projects/` 下新建一个项目，
 默认目标是 `test-projects/Acceptance3D`（已存在会 `exit 2`），并且要占用真实引擎与 7456 端口。
@@ -793,7 +800,7 @@ ACCEPTANCE_PROJECT='E:/A08_AIGC/game/OpenCocos/test-projects/Acceptance3D-R4' np
 - `verify-load.mjs` 直接 `new Context()`，手工 `await ctx.plugin(SystemPrompt)` /
   `await ctx.plugin(ToolRuntime)`，再 `await ctx.plugin(plugin)`。它证明 `apply` 会执行、
   工具进得了注册表、`execute` 能派发、`dispose` 能干净注销。
-- `verify-prompt.mjs` 走真实的 `ctx.systemPrompt.assemble()` + `renderPrompt()`，41 条断言覆盖：
+- `verify-prompt.mjs` 走真实的 `ctx.systemPrompt.assemble()` + `renderPrompt()`，43 条断言覆盖：
   section 名字与 order 落在 100-199、**排在 persona 之后**、渲染文本 ≤30 行（实测 28 行）、
   六步流水线各自的工具名都在、三条陷阱的关键词都在、**不含**任何 MCP 目录工具名
   （`scene-create-node-by-type` / `scene-add-component` 必须不出现）、10 条失败模式 id 齐全
@@ -1092,7 +1099,7 @@ sidebar 列表，**也不在会话标题栏放图标**。工具给模型用，�
                                       / ● 开（一行；[⋯] 里是「停止引擎」）
                    开了且有项目时，这一行右端是  项目 [项目名 ▾]  ← 末项「选择文件夹…」
                  （环境卡：只在缺件时出现，排在标签行上面）
-                 ② 标签行：[游戏] [资源] [参数]，默认停在「游戏」；任何状态下都显示
+                 ② 标签行：[游戏] [文档] [资源] [场景] [参数]，默认停在「游戏」；任何状态下都显示
                  ③ 「游戏」页：那一行 [▶ 运行] [构建] 平台 [▾] 方向 [横屏 ▾]
                                       构建中 → 进度行（查看日志 / 取消）
                                       运行中 → ● 运行中 :端口  [↻ 重新运行] [■ 停止]
@@ -1100,12 +1107,14 @@ sidebar 列表，**也不在会话标题栏放图标**。工具给模型用，�
                  ④ 状态条（一行）：状态 / 引擎 / CLI / 上次构建 / 产物（版本在明面上，路径在悬浮提示里）
 ```
 
-### 三个区各能做什么
+### 五个区各能做什么
 
 | 区 | 能做什么 | 不能做什么 |
 | --- | --- | --- |
 | **「游戏」页（运行 / 构建）** | 那一行从左到右：`▶ 运行`、`构建`、`平台` 下拉、`方向` 下拉（横屏 / 竖屏）。`▶ 运行` 一步完成「构建 → 起预览服务器 → 内嵌 iframe 显示手机壳实时预览」，产物新鲜时跳过构建；`构建` 只构建、不预览，成功后在后面显示「构建成功 · 耗时 · 大小」；构建中那一行换成进度行 `构建中… 已 <n>s`，可以 `查看日志`（默认最后 50 行，`?tail=` 最多 500 行）和 `取消`（`POST /build/cancel`），切到别的标签页也照画；预览固定是实时模式（手机壳 + 自动重建 + 输入映射，没有模式开关），就住在「游戏」页的正文里，不接管整个面板；运行中那一行换成 `● 运行中 :端口`（agent 试玩时多一个角标）、`↻ 重新运行`（**带 `force`**，产物再新鲜也重新构建）、`■ 停止`；没运行时正文只有一个待机手机壳（纯 CSS 画的银边黑屏 19.5:9，横屏刘海在左、竖屏刘海在顶部居中，屏幕里是会动的占位 logo），构建失败时失败卡排在手机壳上方（人停在别的标签页时「游戏」标签上带一个红点）；`方向` 决定待机手机壳是横是竖，选竖屏后预览地址带上 `?orientation=portrait`；换了平台或换了项目，正在跑的预览属于旧的那一个，会先被收掉 | 不能改设计分辨率（那是「参数」页的事）；环境缺件时「构建」「运行」禁用——先装环境 |
+| **文档** | 游戏设计文档（`game-design/`）：左列文件、右侧正文编辑器，`保存` 或 Ctrl+S 显式落盘（不自动保存），切页时草稿留在内存；目录不存在时给一个 `创建` 按钮而不偷偷建；列表每 5 秒轮询一次，agent 写完的文档自己会冒出来；正文里的 `![](images/x.png)` 经 `/docs/image` 显示 | 不能编辑 `game-design/` 之外的文件；不自动保存，也不做版本历史 |
 | **资源** | 浏览 `assets/` 树：目录、`.scene` 文件（带 `scene` 标签与 uuid）、图片缩略图；`刷新` 重新扫描 | **只读**：不重命名、不删除、不导入。要做这些用 `cocos_scene_*` 工具或编辑器 |
+| **场景** | 页顶下拉选 `assets/**/*.scene`（选过的按工作区记住，刷新页面还在），正文是**横向卡片树**：卡片上有贴图缩略图（取节点第一个 `cc.Sprite` 的 `_spriteFrame`）、节点名、组件图标（悬停看类型名），`_active: false` 的节点降到 45% 透明度，点卡片折叠子树；右上角显示文件 mtime 与节点数，`重新读取` 重扫一遍 | **只读**，而且是**读磁盘**：编辑器里改了没保存，这里看不到（mtime 就是用来分辨这件事的）。不做编辑、不做搜索、不做 2D 坐标可视化——要改场景让 agent 改 |
 | **参数** | 改**设计分辨率**（宽/高，320–7680 的整数）、**debug 构建**开关；点 `保存` 写入 `settings/v2/packages/project.json`；`恢复默认` 回到 960×640；下方只读区显示项目路径 / Node（含 ABI）。**构建平台和方向不在这里**：平台是会话级设置，方向决定手机壳横竖，两个下拉都和「构建」「运行」放在「游戏」页的同一行，选了即生效（平台 10 个已知平台 + 任意字符串透传） | 不能改 `__version__`、`script.preserveSymlinks` 等引擎管理的字段——**只写 `general.designResolution` 一个字段** |
 
 参数页的写入是**可回滚**的：每次改分辨率都会先备份成
@@ -1173,7 +1182,7 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
    而不是黑屏。注意重试只是 `setState({ failure: null })` 重渲一次：导致抛错的原因没消失时，
    它会再次显示这张卡片，**不会**变白，也不会进入重试循环。
 
-回归用例是 `scripts/verify-blank-panel.mjs`（113 条，已进 `verify` 链）。它自带一个 React stub
+回归用例是 `scripts/verify-blank-panel.mjs`（222 条，已进 `verify` 链）。它自带一个 React stub
 加载**真实**的 `src/client.js`，并刻意把 `SnapshotSelectorHook` 的严格语义实现进去（selector
 不是函数就抛），再用真实的 `/state` 载荷跑；**G 组 3 条是负控**——把源码改回
 `readConversation()` 必须立刻变红，否则这个脚本就只是自证。
@@ -1217,7 +1226,7 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
 提示词的回归验证是 `npm run verify:install-prompt`：被那次安装推翻的说法不允许再出现。
 按钮带 `data-install-prompt="true"`，验证脚本用它定位。
 
-### HTTP 路由（12 条，全部挂在 `/plugins/dsh-cocos-workbench/`）
+### HTTP 路由（30 条，全部挂在 `/plugins/dsh-cocos-workbench/`）
 
 工作台是**纯 HTTP 客户端**，没有私有 IPC。所有路由都是 `kind: 'exact'`、只监听
 loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打这些路由即可，但要带上 DSH
@@ -1244,6 +1253,16 @@ loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打
 | `POST` | `/preview/stop` | 停预览服务器，返回 `{stopped: n}` | `src/workbench/routes-run.ts` |
 | `GET` | `/assets` | `assets/` 目录树（`?path=` 相对路径） | `src/workbench/routes-assets.ts` |
 | `GET` | `/assets/raw` | 取单个资源原文件（只读，防逃逸） | `src/workbench/routes-assets.ts` |
+| `POST` | `/assets/upload` | 存一个文件进 `assets/`：字节放 body、名字放 `?name=` | `src/workbench/routes-assets.ts` |
+| `GET` | `/assets/usage` | 资源引用报告：扫 `.scene`/`.prefab`/`.anim`… 里的 `__uuid__`，分 `used` / `pathOnly` / `unused` | `src/workbench/routes-assets.ts` |
+| `GET` / `POST` | `/docs` | 文档列表（`game-design/`）；POST 一次注册、按 method 分发 | `src/workbench/routes-docs.ts` |
+| `GET` / `POST` | `/docs/file` | 读 / 写一篇文档正文 | `src/workbench/routes-docs.ts` |
+| `POST` | `/docs/create`、`/docs/ensure`、`/docs/delete`、`/docs/rename`、`/docs/copy` | 新建 / 自建目录 / 删除 / 改名 / 复制 | `src/workbench/routes-docs.ts` |
+| `GET` | `/docs/image` | 读 `game-design/images/` 下的图片（文档正文的 `![]()`） | `src/workbench/routes-docs.ts` |
+| `POST` | `/docs/asset` | 把一张图存进 `game-design/images/` | `src/workbench/routes-docs.ts` |
+| `GET` | `/scene/list` | 列出 `assets/**/*.scene`，连同这个工作区上次看的是哪个（`?project=`） | `src/workbench/routes-scene.ts` |
+| `GET` | `/scene/tree` | 读一个 `.scene`/`.prefab` 成节点树（`?project=&path=`），含 mtime / nodeCount / 贴图缩略图 | `src/workbench/routes-scene.ts` |
+| `POST` | `/scene/select` | 记住这个工作区在这个项目里看的是哪个场景：`{ path }` | `src/workbench/routes-scene.ts` |
 | `GET` / `POST` | `/settings` | 读 / 写 `settings/v2/packages/project.json` | `src/workbench/routes-settings.ts` |
 | `POST` | `/tools` | 工作区级工具开关：`{ sid, enabled }`。先经 `sessions.get(sid)` 的会话头解析工作区，再写 `<profile>/cocos-switch.json` 并对所有 agent 重算；响应是整份 `/state`。解析不出工作区回 409 `tools.no-workspace` | `src/workbench/routes-tools.ts` |
 | `POST` | `/engine/stop` | 「停止引擎」：`reclaimEngines()`，返回 `{ daemons, previews, blockedBy, text }`；有构建在跑则整笔拒绝 | `src/workbench/routes-tools.ts` |
@@ -1411,7 +1430,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 { "ok": false, "code": "settings.invalid", "message": "…", "hint": "…" }
 ```
 
-`code` 取自 `src/workbench/types.ts` 的 `WB_CODES`（18 个，值在线上，不能改）：
+`code` 取自 `src/workbench/types.ts` 的 `WB_CODES`（29 个，值在线上，不能改）：
 
 | code | HTTP | 含义 |
 | --- | --- | --- |
@@ -1424,8 +1443,19 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 | `settings.write-failed` | 500 | 写盘失败；**已回滚**，`message` 带真实错误与备份路径 |
 | `settings.no-file` | 409 | 项目里还没有 `settings/v2/packages/project.json`（先用 `cocos_create`） |
 | `assets.outside-project` | 400 | 请求的路径逃出了项目根 |
+| `assets.invalid-name` | 400 | 上传的文件名非法（路径段、盘符、`..`、控制字符） |
 | `assets.not-found` | 404 | 资源不存在 |
 | `assets.too-large` | 413 | 单个资源超过直读上限 |
+| `assets.write-failed` | 500 | 写盘失败（上传） |
+| `docs.outside-project` | 400 | 文档路径逃出了 `game-design/` |
+| `docs.invalid-name` | 400 | 文档名非法 |
+| `docs.not-found` | 404 | 文档 / 图片不存在 |
+| `docs.too-large` | 413 | 文档或图片超过上限 |
+| `docs.no-dir` | 409 | 项目里还没有 `game-design/`（先建目录，别偷偷建） |
+| `docs.exists` | 409 | 目标名已被占用（新建 / 改名 / 复制） |
+| `docs.index-generated` | 409 | 想写的是派生出来的索引文档，会被下一次保存覆盖 |
+| `docs.write-failed` | 500 | 写盘失败 |
+| `tools.no-workspace` | 409 | `POST /tools` 的会话头没有 `cwd`，开关无处落笔 |
 | `run.build-failed` | **200** | 构建编排失败（见下节） |
 | `run.build-timeout` | **200** | 构建超时（见下节） |
 | `preview.no-build` | 409 | 还没有构建产物，先构建 |
@@ -1436,7 +1466,7 @@ spawn 一个全新的 Edge profile，先用 `/json/version` 校验 `Edg/` 前缀
 | `internal` | 500 | 未预期的内部错误 |
 
 `statusFor()` 是一张 `Record<WorkbenchCode, number>` **全量表**（`src/workbench/routes.ts`），
-18 个码一个不落——新增码时编译器会强制你补一行。注意路由层还有一道**本地覆盖**：
+29 个码一个不落——新增码时编译器会强制你补一行。注意路由层还有一道**本地覆盖**：
 `WorkbenchHttpError` 自带的 `status` 优先于这张表（`POST /project` 的三类路径错误就是靠它
 把 `project.invalid` 答成 400，而不是表里的默认值）。
 
@@ -2547,7 +2577,7 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   `webserver: duplicate exact route "..."`，而插件加载期抛的错会被 `ctx.inject` 的
   try/catch 吞掉——结果是**第二条路由静默消失**（表现为 `POST /settings` 永远 405）。
   GET+POST 同一路径必须**一次注册、handler 内按 `methodOf(req)` 分发**。
-- **`statusFor()` 是 `Record<WorkbenchCode, number>` 全量表。** 18 个码一个不落，
+- **`statusFor()` 是 `Record<WorkbenchCode, number>` 全量表。** 29 个码一个不落，
   新增码时编译器强制补行。`run.*` 前缀的码**故意答 200**（编排结果不是请求错误）。
   路由里抛 `WorkbenchHttpError` 时**它的 `status` 覆盖全量表**——`project.invalid` 在表里
   是 400，但 `POST /project` 的每一处抛错都显式写了 `status: 400`，这样即使有人把表改成

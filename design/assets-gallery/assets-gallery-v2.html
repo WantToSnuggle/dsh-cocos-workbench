@@ -1,0 +1,1094 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1280">
+<meta name="dsh-design" content="dshplugin 1280x800">
+<meta name="dsh-states" content="drag">
+<title>资源 · Cocos 工作台</title>
+<link rel="stylesheet" href="dsh-shell.css">
+<!-- 外框（DSH 插件 · 右侧栏面板）：只改 data-slot 里面，别动外框的结构、文字和 dsh-shell.css -->
+<style>
+  /* ---- 资源页：分节横向画廊 ------------------------------------------
+     不再左右分栏。每个目录是「一行标题 + 一条横向滑动的缩略图带」，
+     目录之间纵向滚动。窄面板（574px）里一屏正好露出 4 个多卡片，
+     既是提示「右边还有」，也不会让人以为列表到此为止。 */
+  [data-slot="main"]:has(> .as) { position: relative; overflow: hidden; }
+  [data-slot="main"] .as {
+    /* 外壳的 [data-slot="main"] 是 overflow:auto，height:100% 会解析成内容高度，
+       结果是滚动区被内容撑开、压扁卡片。绝对定位填满父容器才拿得到真实高度。 */
+    position: absolute; inset: 0;
+    display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto;
+    /* 必须显式声明列：grid 默认列是 auto，列宽下限等于内容的 min-content。
+       面板拖窄到 320px 时，顶部「assets 全部 + 导入 + 刷新」的 min-content
+       会把整列撑到 337px，整个面板横向溢出 18px。minmax(0,1fr) 让列宽
+       永远不超过容器，超出的部分交给各自的 overflow 处理。 */
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    background: var(--dsh-bg);
+    /* 外壳的 --dsh-muted 在白底只有 3.7:1，读不清。用正文色混出 62%，
+       亮色下约 #5b5f66（4.8:1），深色下自动跟着变，不用维护两套值。 */
+    --as-muted: color-mix(in srgb, var(--dsh-fg) 62%, var(--dsh-bg));
+    --as-line: var(--dsh-line);
+    /* 字号只留两档：12 正文、13 标题。小字在窄面板里只会更难读。 */
+    --as-fs: 12px;
+    --as-fs-title: 13px;
+    /* 下面第 325 行附近有一条 @container (max-width: 560px) 用来在窄侧栏压扁
+       缩略图。但容器查询必须有祖先声明 container-type 才会命中，否则那条规则
+       永远不生效——实测 320px 宽栏下缩略图仍是 72px，规则是死的。
+       inline-size 只约束宽度方向的尺寸计算，不影响 .as 自己由 inset:0 定出的高度。 */
+    container-type: inline-size;
+  }
+
+  /* 顶部：面包屑 + 两个动作 */
+  [data-slot="main"] .as-head {
+    flex: none; display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px 8px; border-bottom: 1px solid var(--dsh-line);
+  }
+  [data-slot="main"] .as-crumb {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    font: 600 var(--as-fs-title)/1.2 var(--dsh-font); color: var(--dsh-fg);
+  }
+  [data-slot="main"] .as-crumb b { font-weight: 600; }
+  [data-slot="main"] .as-crumb .as-root { color: var(--as-muted); font-weight: 400; }
+  [data-slot="main"] .as-spacer { flex: 1 1 auto; }
+  [data-slot="main"] .as-btn {
+    flex: none; display: flex; align-items: center; gap: 5px; height: 26px;
+    padding: 0 10px; box-sizing: border-box; border: 0; border-radius: 7px;
+    background: var(--dsh-btn); color: var(--dsh-btn-fg);
+    font: 500 var(--as-fs)/1 var(--dsh-font); cursor: pointer;
+  }
+  [data-slot="main"] .as-icon {
+    flex: none; width: 26px; height: 26px; box-sizing: border-box;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--dsh-line); border-radius: 7px;
+    background: transparent; color: var(--as-muted); cursor: pointer;
+  }
+  [data-slot="main"] .as-icon:hover { background: var(--dsh-hover); color: var(--dsh-fg); }
+  /* svg 是 inline 元素，没有显式尺寸时高度会塌成字体的 line-height，
+     在 .as-icon 这个 flex 盒子里就成了一个空白方块。这里给它固定尺寸。 */
+  [data-slot="main"] .as-icon .icon { width: 14px; height: 14px; flex: none; }
+
+  /* 类型筛选：窄面板里比目录树好用——树只管「在哪」，筛选管「要什么」 */
+  [data-slot="main"] .as-filter {
+    flex: none; display: flex; align-items: center; gap: 4px;
+    padding: 8px 12px; overflow-x: auto; scrollbar-width: none;
+    /* 320px 窄栏里筛选条溢出 70px（实测），但滚动条被藏了，右边缘那颗芯片
+       会被硬切断，看不出「后面还有」。用一层与背景同色的渐隐收口，
+       和下面的缩略图带保持一致的语言：右边发白 = 还能往右滑。 */
+    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  }
+  /* 已经滑到最右就别再渐隐了，否则最后一颗芯片看着像被吃掉 */
+  [data-slot="main"] .as-filter[data-at-end] { mask-image: none; }
+  [data-slot="main"] .as-filter::-webkit-scrollbar { display: none; }
+  [data-slot="main"] .as-chip {
+    flex: none; height: 24px; padding: 0 9px; box-sizing: border-box;
+    display: flex; align-items: center; gap: 4px;
+    border: 1px solid var(--dsh-line); border-radius: 999px;
+    background: transparent; color: var(--as-muted);
+    font: 400 var(--as-fs)/1 var(--dsh-font); cursor: pointer; white-space: nowrap;
+  }
+  [data-slot="main"] .as-chip.on {
+    border-color: transparent; background: var(--dsh-hover); color: var(--dsh-fg); font-weight: 500;
+  }
+  [data-slot="main"] .as-chip .as-n { font-size: var(--as-fs); color: var(--as-muted); font-variant-numeric: tabular-nums; }
+  [data-slot="main"] .as-chip.on .as-n { color: var(--as-muted); }
+
+  /* 纵向滚动区：目录一节接一节 */
+  [data-slot="main"] .as-scroll {
+    min-height: 0; overflow-y: auto; overflow-x: hidden;
+    padding-bottom: 16px; scrollbar-width: thin;
+  }
+
+  /* ---- 一节目录 ---- */
+  [data-slot="main"] .as-dir { padding: 4px 0 2px; }
+  [data-slot="main"] .as-dir + .as-dir { border-top: 1px solid color-mix(in srgb, var(--dsh-line) 55%, transparent); }
+  [data-slot="main"] .as-dir-head {
+    display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px;
+  }
+  [data-slot="main"] .as-dir-head .icon { width: 15px; height: 15px; color: var(--as-muted); flex: none; }
+  [data-slot="main"] .as-dir-name {
+    font: 500 var(--as-fs-title)/1 var(--dsh-font); color: var(--dsh-fg); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  [data-slot="main"] .as-dir-name i { font-style: normal; color: var(--as-muted); font-weight: 400; }
+  [data-slot="main"] .as-dir-n {
+    font: 400 var(--as-fs)/1 var(--dsh-font); color: var(--as-muted);
+    font-variant-numeric: tabular-nums; flex: none;
+  }
+  /* 目录头右侧的两个滚动箭头：窄面板里横向滑动很难被发现，
+     箭头是「这里能滑」最便宜的提示，且真的能点。 */
+  [data-slot="main"] .as-arrows { display: flex; gap: 2px; }
+  /* 滚到头就把那一侧的箭头收掉：箭头在 = 那边还有内容 */
+  [data-slot="main"] .as-dir[data-at-start] .as-arrow[data-scroll="-1"] { visibility: hidden; }
+  [data-slot="main"] .as-dir[data-at-end] .as-arrow[data-scroll="1"] { visibility: hidden; }
+  /* 条本身没超出宽度时（内容装得下）两个箭头都没意义 */
+  [data-slot="main"] .as-dir[data-fit] .as-arrows { visibility: hidden; }
+  [data-slot="main"] .as-arrow {
+    width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+    background: transparent; color: var(--as-muted); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    /* 视觉保持 24px，命中区扩到 34px：面板里这些箭头挤在一起，
+       图标本身不能变大（会把目录名挤走），但手指和鼠标需要更大的落点。
+       伪元素不吃布局，也不影响 ::after 的右侧渐隐（那是 .as-strip-wrap 上的）。 */
+    position: relative;
+  }
+  [data-slot="main"] .as-arrow::after {
+    content: ''; position: absolute; inset: -5px; border-radius: 8px;
+  }
+  [data-slot="main"] .as-arrow:hover { background: var(--dsh-hover); color: var(--dsh-fg); }
+  [data-slot="main"] .as-arrow .icon { width: 13px; height: 13px; }
+  [data-slot="main"] .as-dir-add {
+    width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+    background: transparent; color: var(--as-muted); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  [data-slot="main"] .as-dir-add::after {
+    content: ''; position: absolute; inset: -5px; border-radius: 8px;
+  }
+  [data-slot="main"] .as-dir-add:hover { background: var(--dsh-hover); color: var(--dsh-fg); }
+  [data-slot="main"] .as-dir-add .icon { width: 14px; height: 14px; }
+
+  /* ---- 横向缩略图带 ---- */
+  [data-slot="main"] .as-strip-wrap { position: relative; }
+  [data-slot="main"] .as-strip-wrap::after {
+    content: ''; position: absolute; top: 0; right: 0; bottom: 8px; width: 26px;
+    pointer-events: none; border-radius: 0 8px 8px 0;
+    background: linear-gradient(to right, transparent, var(--dsh-bg) 78%);
+  }
+  [data-slot="main"] .as-strip {
+    display: flex; gap: 8px; padding: 2px 12px 10px;
+    overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x proximity; scrollbar-width: none;
+    scroll-behavior: smooth;
+    /* 卡片左边缘在 12px 内边距处，而 scroll-snap-align:start 会把卡片左边对齐
+       容器可视起点。不设 scroll-padding 时，吸附会把这 12px 也算进滚动量：
+       内容只溢出 12px 的带子一上来就被吸到最右，右箭头点了也不动。
+       把吸附起点内缩 12px，静止位置才是真正的 scrollLeft=0。 */
+    scroll-padding-left: 12px; scroll-padding-right: 12px;
+  }
+  [data-slot="main"] .as-strip::-webkit-scrollbar { display: none; }
+
+  /* ---- 卡片 ---- */
+  [data-slot="main"] .as-card {
+    flex: 0 0 104px; width: 104px; align-self: flex-start; padding: 0; box-sizing: border-box;
+    display: flex; flex-direction: column; gap: 0;
+    border: 1px solid var(--dsh-line); border-radius: 8px;
+    background: var(--dsh-card); color: inherit; cursor: pointer;
+    overflow: clip; overflow-clip-margin: 1px; scroll-snap-align: start; text-align: left;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  [data-slot="main"] .as-card:hover {
+    border-color: color-mix(in srgb, var(--dsh-accent) 55%, var(--dsh-line));
+    box-shadow: 0 2px 8px rgba(15, 23, 42, .10);
+  }
+  [data-slot="main"] .as-card.on {
+    border-color: var(--dsh-accent);
+    box-shadow: 0 0 0 1px var(--dsh-accent), 0 2px 8px rgba(15, 23, 42, .12);
+  }
+  [data-slot="main"] .as-thumb {
+    flex: none; height: 72px; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; background: var(--dsh-hover); position: relative;
+  }
+  [data-slot="main"] .as-thumb svg.as-art { width: 100%; height: 100%; display: block; }
+  [data-slot="main"] .as-thumb .icon { width: 24px; height: 24px; color: var(--as-muted); }
+  [data-slot="main"] .as-thumb .as-ext {
+    position: absolute; left: 4px; bottom: 4px; padding: 0 4px; border-radius: 4px;
+    background: rgba(0, 0, 0, .62); color: #fff;
+    font: 600 var(--as-fs)/1.5 var(--dsh-font-code); letter-spacing: .01em;
+  }
+  [data-slot="main"] .as-body { flex: none; padding: 6px 7px 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  /* 名字不含扩展名（角标已标类型），104px 单行够用，省略号只在极长名时出现 */
+  [data-slot="main"] .as-name {
+    flex: none; font-size: var(--as-fs); line-height: 18px; font-weight: 500;
+    color: var(--dsh-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  [data-slot="main"] .as-sub {
+    flex: none; font-size: var(--as-fs); line-height: 17px; font-weight: 400;
+    color: var(--as-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  /* 未导入的资产：Cocos 里 .meta 还没生成，是个真问题，用一个小色点标出来 */
+  [data-slot="main"] .as-warn {
+    display: inline-flex; align-items: center; gap: 3px; color: #b45309;
+  }
+  [data-slot="main"] .as-warn::before {
+    content: ''; width: 4px; height: 4px; border-radius: 50%; background: currentColor; flex: none;
+  }
+
+  /* 每节末尾的虚线导入卡：就地往这个目录放文件 */
+  [data-slot="main"] .as-card-add {
+    flex: 0 0 104px; width: 104px; align-self: stretch; min-height: 96px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    /* color-mix 的百分比上限是 100%，写 160% 是非法值，整条 border 会被丢弃，
+       虚线框根本不渲染（表现为只有文字飘在带上）。改用正文色混 22% 得到
+       比 --dsh-line 更明显的灰，深浅色主题都自动跟随。 */
+    border: 1px dashed color-mix(in srgb, var(--dsh-fg) 22%, transparent);
+    border-radius: 8px; background: transparent; color: var(--as-muted);
+    cursor: pointer; scroll-snap-align: start;
+    font: 400 var(--as-fs)/1.3 var(--dsh-font);
+  }
+  [data-slot="main"] .as-card-add .icon { width: 16px; height: 16px; }
+  /* 文案分两行、行高收紧：「拖入或点此导入」在 104px 里单行放不下，
+     会被 overflow:clip 从右边裁掉，实测 320px 面板下只剩「拖入或点」。
+     拆成两行是唯一在 104px 里读完整的排法。 */
+  [data-slot="main"] .as-card-add .as-add-t {
+    display: block; text-align: center; max-width: 84px;
+  }
+  [data-slot="main"] .as-card-add .as-add-t b { display: block; font-weight: 500; }
+  [data-slot="main"] .as-card-add:hover {
+    border-color: var(--dsh-accent); color: var(--dsh-accent);
+    background: color-mix(in srgb, var(--dsh-accent) 5%, transparent);
+  }
+
+  /* ---- 空目录：一行芯片，不再每个目录占一整条带 ----------------------
+     真实项目的初始状态是「6 个目录里 5 个是空的」。每个空目录画一整节
+     （标题 28px + 虚线落点 96px），半屏就被「拖入或点此导入」这六个
+     一模一样的按钮吃掉了，而有内容的那一节反而被挤到屏幕外。
+     收成一行芯片后：空目录总共只占 34px，「哪些目录还能放东西」一眼看全，
+     点击仍然就地导入——入口没少，噪音少了。 */
+  [data-slot="main"] .as-empty {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 12px 10px;
+  }
+  [data-slot="main"] .as-empty-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 26px; padding: 0 9px 0 7px; box-sizing: border-box;
+    border: 1px dashed color-mix(in srgb, var(--dsh-fg) 20%, transparent);
+    border-radius: 7px; background: transparent; color: var(--as-muted);
+    font: 400 var(--as-fs)/1 var(--dsh-font); cursor: pointer; white-space: nowrap;
+    transition: border-color .12s, color .12s, background .12s;
+  }
+  [data-slot="main"] .as-empty-chip .icon { width: 13px; height: 13px; flex: none; }
+  [data-slot="main"] .as-empty-chip .as-plus { color: var(--as-muted); opacity: .75; }
+  [data-slot="main"] .as-empty-chip:hover,
+  [data-slot="main"] .as-empty-chip:focus-visible {
+    border-color: var(--dsh-accent); color: var(--dsh-accent);
+    background: color-mix(in srgb, var(--dsh-accent) 6%, transparent); outline: none;
+  }
+  [data-slot="main"] .as-empty-chip:hover .as-plus { color: var(--dsh-accent); opacity: 1; }
+  /* 拖拽中：每个芯片就是一个落点，直接点亮 */
+  [data-slot="main"] .as-empty.is-target .as-empty-chip {
+    border-style: solid; border-color: color-mix(in srgb, var(--dsh-accent) 45%, transparent);
+  }
+  [data-slot="main"] .as-empty-chip.is-hot {
+    border-style: solid; border-color: var(--dsh-accent); color: var(--dsh-accent);
+    background: color-mix(in srgb, var(--dsh-accent) 12%, transparent);
+  }
+
+  /* ---- 拖入：落点决定目标目录 ---------------------------------------
+     拖拽时不弹全屏遮罩（会挡住「我要放进哪个目录」的判断），
+     而是把光标所在的整节点亮，并在标题右侧写出目标路径。 */
+  [data-slot="main"] .as-dir.is-target { background: color-mix(in srgb, var(--dsh-accent) 6%, transparent); }
+  [data-slot="main"] .as-dir.is-target .as-dir-name { color: var(--dsh-accent); }
+  [data-slot="main"] .as-dir.is-target .as-strip-wrap::after { display: none; }
+  [data-slot="main"] .as-dir.is-target .as-card-add {
+    border-style: solid; border-color: var(--dsh-accent); color: var(--dsh-accent);
+    background: color-mix(in srgb, var(--dsh-accent) 10%, transparent);
+  }
+  [data-slot="main"] .as-drop-hint {
+    display: none; flex: none; margin-left: 6px;
+    font: 400 var(--as-fs)/1 var(--dsh-font); color: var(--dsh-accent); white-space: nowrap;
+  }
+  [data-slot="main"] .as-dir.is-target .as-drop-hint { display: inline; }
+
+  /* 整页兜底：拖到空白处 → 进 assets/ 根目录 */
+  [data-slot="main"] .as-root-drop {
+    display: none; position: absolute; inset: 0; z-index: 5;
+    align-items: center; justify-content: center; flex-direction: column; gap: 8px;
+    background: color-mix(in srgb, var(--dsh-bg) 78%, transparent);
+    border: 2px dashed var(--dsh-accent); border-radius: 10px; margin: 6px;
+    color: var(--dsh-accent); font: 500 var(--as-fs-title)/1.4 var(--dsh-font); pointer-events: none;
+  }
+  [data-slot="main"] .as-root-drop .icon { width: 26px; height: 26px; }
+  [data-slot="main"] .as.is-root-drag .as-root-drop { display: flex; }
+
+  /* ---- 选中详情：从底部升起的窄条，不占版面 -------------------------- */
+  [data-slot="main"] .as-detail {
+    /* 默认不占位；下面 .has-sel 才把它变成 flex。这里若再写 display:flex 会把 none 覆盖掉。 */
+    display: none; flex: none; margin: 0 12px 10px;
+    align-items: center; gap: 10px;
+    padding: 8px 10px; box-sizing: border-box;
+    border: 1px solid var(--dsh-line); border-radius: 10px;
+    background: var(--dsh-card); box-shadow: 0 4px 16px rgba(15, 23, 42, .10);
+  }
+  /* 只有选中资产时才占位；grid 第 4 行是 auto，隐藏时滚动区自动变高 */
+  [data-slot="main"] .as.has-sel .as-detail { display: flex; }
+  [data-slot="main"] .as-detail-thumb {
+    flex: none; width: 40px; height: 40px; border-radius: 6px; overflow: hidden;
+    background: var(--dsh-hover); display: flex; align-items: center; justify-content: center;
+  }
+  [data-slot="main"] .as-detail-thumb svg { width: 100%; height: 100%; display: block; }
+  [data-slot="main"] .as-detail-thumb .icon { width: 18px; height: 18px; color: var(--as-muted); }
+  [data-slot="main"] .as-detail-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+  [data-slot="main"] .as-detail-name {
+    font: 600 var(--as-fs)/1.3 var(--dsh-font); color: var(--dsh-fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  [data-slot="main"] .as-detail-meta {
+    font: 400 var(--as-fs)/1.35 var(--dsh-font-code); color: var(--as-muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  [data-slot="main"] .as-detail .as-btn { height: 24px; }
+  [data-slot="main"] .as-detail .as-icon { width: 24px; height: 24px; }
+
+  /* 窄侧栏里把缩略图带压扁一点，多露一节。
+     顺带把卡片也收窄：104px 的卡在 320px 栏里一屏只放得下 2.5 张，
+     其中一张还是「拖入或点击」占位卡，实际能看的资源不到两张。
+     收到 88px 后一屏能露 3 张，占位卡再窄到 64px，不跟真资源抢位置。 */
+  @container (max-width: 560px) {
+    [data-slot="main"] .as-thumb { height: 66px; }
+    [data-slot="main"] .as-card { flex-basis: 88px; width: 88px; }
+    [data-slot="main"] .as-card-add { flex-basis: 64px; width: 64px; }
+    [data-slot="main"] .as-card-add .as-add-t { display: none; }
+  }
+</style>
+</head>
+<body>
+<!-- 图标 sprite 必须内联：<use href="icons.svg#id"> 是跨文档引用，
+     在 file:// 下被同源策略挡住（http:// 下也一样拦），所有图标都画不出来，
+     只剩一个空方块。内联成 <symbol> 后 #id 是本文档内锚点，任何协议都生效。 -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="ic-tabler-folder-open-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="ic-tabler-upload-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 9l5 -5l5 5"/><path d="M12 4l0 12"/></symbol>
+  <symbol id="ic-tabler-refresh-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/></symbol>
+</svg>
+<div class="dsh-app" data-frame="dsh/panel">
+  <aside class="dsh-side">
+    <div class="dsh-brand"><div class="dsh-logo">deepseek<span class="dsh-logo-tag">HARNESS</span></div><div class="dsh-iconbtn"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg></div></div>
+    <div class="dsh-new"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>新会话</div>
+    <nav class="dsh-nav">
+      <div class="dsh-row"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l3 3-3 3-3-3zM18.5 9l3 3-3 3-3-3zM5.5 9l3 3-3 3-3-3zM12 15.5l3 3-3 3-3-3z"/></svg>插件</div>
+      <div class="dsh-row"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>自动化任务</div>
+      <div class="dsh-row"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="3"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>更多</div>
+    </nav>
+    <div class="dsh-sec">工作区<div class="dsh-sec-acts"><div class="dsh-iconbtn"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg></div><div class="dsh-iconbtn"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2"/><circle cx="8" cy="16" r="2"/></svg></div><div class="dsh-iconbtn"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg></div></div></div>
+    <div class="dsh-row"><span class="dsh-folder"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>我的项目</div>
+    <div class="dsh-sess on">整理会议记录<span class="dsh-time">2 小时</span></div>
+    <div class="dsh-sess">新会话</div>
+    <div class="dsh-acct"><div class="dsh-avatar">我</div>我的账号</div>
+  </aside>
+  <main class="dsh-main">
+    <header class="dsh-head">
+      <div class="dsh-crumbs">整理会议记录<span class="dsh-mode">标准模式<svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></span></div>
+      <div class="dsh-utils"><div class="dsh-iconbtn on"><span data-slot="button-icon"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="15" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/></svg></span></div><div class="dsh-split"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></div><div class="dsh-iconbtn"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></div></div>
+      <div class="dsh-iconbtn dsh-corner"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg></div>
+      <div class="dsh-tabs" role="tablist"><div class="dsh-tab on">对话</div><div class="dsh-tab">轨迹</div></div>
+    </header>
+    <div class="dsh-chat">
+      <div class="dsh-msg-me">帮我把这周的会议记录整理成一页</div>
+      <div class="dsh-msg-ai"><p>好的，我先读一下会议记录，再按议题归类。</p><p>整理好了，放在「会议纪要.md」。</p></div>
+    </div>
+    <div class="dsh-composer">
+      <div class="dsh-ph">描述你想要构建的内容，/ 调用指令，@ 文件或对话</div>
+      <div class="dsh-cbar"><div class="dsh-cl"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="dsh-mode"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/></svg>工作区内修改<svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></span></div><div class="dsh-cr">DeepSeek V4.1 Flash<div class="dsh-send"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></div></div></div>
+    </div>
+  </main>
+  <aside class="dsh-right">
+    <div class="dsh-rtabs"><div class="dsh-rtab"><svg class="dsh-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9H4z"/></svg>开始</div><div class="dsh-rtab on"><span data-slot="panel-title">资源</span></div></div>
+    <div data-slot="main">
+      <div class="as">
+        <!-- 顶部：位置 + 动作 -->
+        <div class="as-head">
+          <div class="as-crumb"><span class="as-root">assets</span><b>全部</b></div>
+          <div class="as-spacer"></div>
+          <button class="as-btn" type="button">
+            <svg class="icon" width="13" height="13" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+            导入
+          </button>
+          <button class="as-icon" type="button" title="刷新">
+            <svg class="icon" width="14" height="14" aria-hidden="true"><use href="#ic-tabler-refresh-outline"></use></svg>
+          </button>
+        </div>
+
+        <!-- 类型筛选 -->
+        <div class="as-filter">
+          <button class="as-chip on" type="button" data-kind="all">全部<span class="as-n">17</span></button>
+          <button class="as-chip" type="button" data-kind="image">图片<span class="as-n">9</span></button>
+          <button class="as-chip" type="button" data-kind="scene">场景<span class="as-n">2</span></button>
+          <button class="as-chip" type="button" data-kind="audio">音频<span class="as-n">2</span></button>
+          <button class="as-chip" type="button" data-kind="script">脚本<span class="as-n">3</span></button>
+          <button class="as-chip" type="button" data-kind="prefab">预制体<span class="as-n">1</span></button>
+        </div>
+
+        <div class="as-scroll">
+
+          <!-- scenes -->
+          <section class="as-dir" data-dir="scenes">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">scenes</span>
+              <span class="as-dir-n">2</span>
+              <span class="as-drop-hint">松开导入到 assets/scenes</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 scenes"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card" type="button" data-ext=".scene">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#eef2f8"/>
+                      <g stroke="#c3cede" stroke-width="1"><path d="M0 24h104M0 48h104M26 0v72M52 0v72M78 0v72"/></g>
+                      <rect x="30" y="28" width="20" height="16" rx="2" fill="#7aa2d8"/>
+                      <rect x="56" y="34" width="16" height="10" rx="2" fill="#a9c2e4"/>
+                      <circle cx="22" cy="20" r="5" fill="#2457f5" opacity=".85"/>
+                    </svg>
+                    <span class="as-ext">.scene</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">Main</span><span class="as-sub">12 节点 · 6.2 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".scene">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#eef2f8"/>
+                      <g stroke="#c3cede" stroke-width="1"><path d="M0 36h104M52 0v72"/></g>
+                      <rect x="12" y="42" width="26" height="14" rx="2" fill="#8fb3dd"/>
+                      <rect x="60" y="16" width="30" height="12" rx="2" fill="#7aa2d8"/>
+                      <circle cx="82" cy="52" r="6" fill="#a9c2e4"/>
+                    </svg>
+                    <span class="as-ext">.scene</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">Level01</span><span class="as-sub">34 节点 · 18 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 scenes">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- textures -->
+          <section class="as-dir" data-dir="textures">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">textures</span>
+              <span class="as-dir-n">7</span>
+              <span class="as-drop-hint">松开导入到 assets/textures</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 textures"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card on" type="button" data-ext=".png" data-uuid="8f3a2c1e">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <defs><linearGradient id="sky1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7fb4d8"/><stop offset="1" stop-color="#cfe4ea"/></linearGradient></defs>
+                      <rect width="104" height="72" fill="url(#sky1)"/>
+                      <path d="M0 44l18-14 14 10 16-18 18 16 14-10 24 14v30H0z" fill="#2f6b47"/>
+                      <path d="M0 56l22-10 16 8 20-12 20 10 26-8v28H0z" fill="#1d3a2a"/>
+                      <circle cx="82" cy="16" r="7" fill="#f4f8e8" opacity=".9"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">bg_forest</span><span class="as-sub">1024² · 214 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#2b2f3a"/>
+                      <circle cx="52" cy="24" r="11" fill="#e8eef7"/>
+                      <path d="M52 36c9 0 15 7 15 16v20H37V52c0-9 6-16 15-16z" fill="#e8eef7"/>
+                      <path d="M52 40c5 0 9 4 9 9v5H43v-5c0-5 4-9 9-9z" fill="#9fb3cd"/>
+                      <rect x="0" y="62" width="104" height="10" fill="#1d2029"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">hero_idle</span><span class="as-sub">256×256 · 38 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#3a6b3f"/>
+                      <g fill="#4e8a52"><rect x="0" y="0" width="24" height="18"/><rect x="48" y="0" width="24" height="18"/><rect x="24" y="18" width="24" height="18"/><rect x="72" y="18" width="24" height="18"/><rect x="0" y="36" width="24" height="18"/><rect x="48" y="36" width="24" height="18"/><rect x="24" y="54" width="24" height="18"/><rect x="72" y="54" width="24" height="18"/></g>
+                      <g fill="#3f7344"><rect x="24" y="0" width="24" height="18"/><rect x="72" y="0" width="24" height="18"/><rect x="0" y="18" width="24" height="18"/><rect x="48" y="18" width="24" height="18"/><rect x="24" y="36" width="24" height="18"/><rect x="72" y="36" width="24" height="18"/><rect x="0" y="54" width="24" height="18"/><rect x="48" y="54" width="24" height="18"/></g>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">tile_grass</span><span class="as-sub">128×128 · 9 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f1f4f9"/>
+                      <rect x="18" y="24" width="68" height="24" rx="6" fill="#2457f5"/>
+                      <rect x="18" y="24" width="68" height="12" rx="6" fill="#3a6bff"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">ui_button</span><span class="as-sub">192×64 · 5 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f6f1e6"/>
+                      <circle cx="52" cy="36" r="22" fill="#e0c48a"/>
+                      <circle cx="52" cy="36" r="13" fill="#c9a866"/>
+                      <circle cx="52" cy="36" r="5" fill="#8f7440"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">coin_gold</span><span class="as-sub">128×128 · 11 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#2b3a4a"/>
+                      <path d="M0 52l26-16 18 10 22-20 20 14 18-8v40H0z" fill="#41566b"/>
+                      <path d="M0 62l30-10 22 8 24-12 28 10v14H0z" fill="#2f4256"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">bg_cave</span><span class="as-sub">1024² · 186 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#eef4ec"/>
+                      <rect x="10" y="46" width="84" height="8" rx="4" fill="#9ec49a"/>
+                      <rect x="26" y="30" width="8" height="18" fill="#6a9a66"/>
+                      <rect x="40" y="22" width="8" height="26" fill="#6a9a66"/>
+                      <rect x="54" y="34" width="8" height="14" fill="#6a9a66"/>
+                      <rect x="68" y="26" width="8" height="22" fill="#6a9a66"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">prop_fence</span><span class="as-sub">256×128 · 24 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 textures">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- textures / ui -->
+          <section class="as-dir" data-dir="textures/ui">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">textures <i>/ ui</i></span>
+              <span class="as-dir-n">2</span>
+              <span class="as-drop-hint">松开导入到 assets/textures/ui</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 textures/ui"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#e6ebf3"/>
+                      <rect x="12" y="10" width="80" height="52" rx="8" fill="#ffffff" stroke="#cdd7e5"/>
+                      <rect x="20" y="18" width="34" height="6" rx="3" fill="#c3cede"/>
+                      <rect x="20" y="30" width="64" height="4" rx="2" fill="#e2e8f0"/>
+                      <rect x="20" y="38" width="52" height="4" rx="2" fill="#e2e8f0"/>
+                      <rect x="20" y="48" width="22" height="9" rx="4" fill="#2457f5"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">panel_bg</span><span class="as-sub">512×384 · 44 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".png">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f4f7fb"/>
+                      <path d="M40 24l22 12-22 12z" fill="none" stroke="#0f172a" stroke-width="3" stroke-linejoin="round"/>
+                      <circle cx="52" cy="36" r="20" fill="none" stroke="#2457f5" stroke-width="2.5"/>
+                    </svg>
+                    <span class="as-ext">.png</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">icon_play</span><span class="as-sub">64×64 · 2 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 textures/ui">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- audio -->
+          <section class="as-dir" data-dir="audio">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">audio</span>
+              <span class="as-dir-n">2</span>
+              <span class="as-drop-hint">松开导入到 assets/audio</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 audio"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card" type="button" data-ext=".mp3">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#eef2f8"/>
+                      <g fill="#2457f5" opacity=".85">
+                        <rect x="6" y="30" width="3" height="12" rx="1.5"/><rect x="12" y="24" width="3" height="24" rx="1.5"/><rect x="18" y="32" width="3" height="8" rx="1.5"/><rect x="24" y="18" width="3" height="36" rx="1.5"/><rect x="30" y="28" width="3" height="16" rx="1.5"/><rect x="36" y="14" width="3" height="44" rx="1.5"/><rect x="42" y="26" width="3" height="20" rx="1.5"/><rect x="48" y="20" width="3" height="32" rx="1.5"/><rect x="54" y="30" width="3" height="12" rx="1.5"/><rect x="60" y="16" width="3" height="40" rx="1.5"/><rect x="66" y="28" width="3" height="16" rx="1.5"/><rect x="72" y="22" width="3" height="28" rx="1.5"/><rect x="78" y="32" width="3" height="8" rx="1.5"/><rect x="84" y="26" width="3" height="20" rx="1.5"/><rect x="90" y="30" width="3" height="12" rx="1.5"/><rect x="96" y="34" width="3" height="4" rx="1.5"/>
+                      </g>
+                    </svg>
+                    <span class="as-ext">.mp3</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">bgm_main</span><span class="as-sub">1:48 · 2.6 MB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".wav">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#eef2f8"/>
+                      <g fill="#0f8f8e" opacity=".9">
+                        <rect x="14" y="34" width="3" height="4" rx="1.5"/><rect x="20" y="22" width="3" height="28" rx="1.5"/><rect x="26" y="10" width="3" height="52" rx="1.5"/><rect x="32" y="26" width="3" height="20" rx="1.5"/><rect x="38" y="32" width="3" height="8" rx="1.5"/><rect x="44" y="34" width="3" height="4" rx="1.5"/><rect x="50" y="34" width="3" height="4" rx="1.5"/><rect x="56" y="34" width="3" height="4" rx="1.5"/><rect x="62" y="34" width="3" height="4" rx="1.5"/><rect x="68" y="32" width="3" height="8" rx="1.5"/><rect x="74" y="28" width="3" height="16" rx="1.5"/><rect x="80" y="34" width="3" height="4" rx="1.5"/>
+                      </g>
+                    </svg>
+                    <span class="as-ext">.wav</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">sfx_jump</span><span class="as-sub">0:00.3 · 46 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 audio">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- scripts -->
+          <section class="as-dir" data-dir="scripts">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">scripts</span>
+              <span class="as-dir-n">3</span>
+              <span class="as-drop-hint">松开导入到 assets/scripts</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 scripts"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card" type="button" data-ext=".ts">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f4f7fb"/>
+                      <g fill="#b9c6da"><rect x="10" y="12" width="40" height="4" rx="2"/><rect x="10" y="22" width="60" height="4" rx="2"/><rect x="18" y="32" width="52" height="4" rx="2"/><rect x="18" y="42" width="34" height="4" rx="2"/><rect x="10" y="52" width="46" height="4" rx="2"/></g>
+                      <rect x="10" y="22" width="12" height="4" rx="2" fill="#2457f5"/>
+                    </svg>
+                    <span class="as-ext">.ts</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">GameManager</span><span class="as-sub">4.1 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".ts">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f4f7fb"/>
+                      <g fill="#b9c6da"><rect x="10" y="14" width="52" height="4" rx="2"/><rect x="10" y="24" width="34" height="4" rx="2"/><rect x="18" y="34" width="56" height="4" rx="2"/><rect x="10" y="44" width="44" height="4" rx="2"/></g>
+                      <rect x="18" y="34" width="16" height="4" rx="2" fill="#0f8f8e"/>
+                    </svg>
+                    <span class="as-ext">.ts</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">PlayerController</span><span class="as-sub">6.8 KB</span></span>
+                </button>
+                <button class="as-card" type="button" data-ext=".ts">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f4f7fb"/>
+                      <g fill="#b9c6da"><rect x="10" y="16" width="44" height="4" rx="2"/><rect x="18" y="26" width="50" height="4" rx="2"/><rect x="10" y="36" width="36" height="4" rx="2"/><rect x="10" y="46" width="58" height="4" rx="2"/></g>
+                    </svg>
+                    <span class="as-ext">.ts</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">AudioBus</span><span class="as-sub">2.2 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 scripts">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- prefabs -->
+          <section class="as-dir" data-dir="prefabs">
+            <div class="as-dir-head">
+              <svg class="icon" width="15" height="15" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+              <span class="as-dir-name">prefabs</span>
+              <span class="as-dir-n">1</span>
+              <span class="as-drop-hint">松开导入到 assets/prefabs</span>
+              <div class="as-spacer"></div>
+              <div class="as-arrows">
+                <button class="as-arrow" type="button" data-scroll="-1" title="向左"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+                <button class="as-arrow" type="button" data-scroll="1" title="向右"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+              </div>
+              <button class="as-dir-add" type="button" title="导入到 prefabs"><svg class="icon" width="14" height="14" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            </div>
+            <div class="as-strip-wrap">
+              <div class="as-strip">
+                <button class="as-card" type="button" data-ext=".prefab">
+                  <span class="as-thumb">
+                    <svg class="as-art" viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+                      <rect width="104" height="72" fill="#f4f7fb"/>
+                      <rect x="22" y="22" width="60" height="30" rx="4" fill="#dbe4f0" stroke="#9fb3cd" stroke-dasharray="3 3"/>
+                      <rect x="34" y="32" width="16" height="12" rx="2" fill="#0f8f8e"/>
+                      <rect x="56" y="32" width="14" height="12" rx="2" fill="#8fb3dd"/>
+                    </svg>
+                    <span class="as-ext">.prefab</span>
+                  </span>
+                  <span class="as-body"><span class="as-name">Enemy</span><span class="as-sub">7 节点 · 3.4 KB</span></span>
+                </button>
+                <button class="as-card-add" type="button" title="导入到 prefabs">
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+                  <span class="as-add-t"><b>拖入</b>或点击</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+        <!-- 空目录：一行芯片收尾 ------------------------------------------
+             真实新项目里 resources / textures 之类常常一个文件都没有。
+             这里不放一整条空带子，只留可点可拖的芯片。 -->
+        <div class="as-empty" id="as-empty">
+          <button class="as-empty-chip" type="button" data-dir="resources" title="导入到 assets/resources">
+            <svg class="icon" width="13" height="13" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+            resources
+            <span class="as-plus">+</span>
+          </button>
+          <button class="as-empty-chip" type="button" data-dir="materials" title="导入到 assets/materials">
+            <svg class="icon" width="13" height="13" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+            materials
+            <span class="as-plus">+</span>
+          </button>
+          <button class="as-empty-chip" type="button" data-dir="models" title="导入到 assets/models">
+            <svg class="icon" width="13" height="13" aria-hidden="true"><use href="#ic-tabler-folder-open-outline"></use></svg>
+            models
+            <span class="as-plus">+</span>
+          </button>
+        </div>
+
+        </div>
+
+        <!-- 选中详情：底部窄条，不抢版面 -->
+        <div class="as-detail">
+          <span class="as-detail-thumb">
+            <svg viewBox="0 0 104 72" preserveAspectRatio="none" aria-hidden="true">
+              <defs><linearGradient id="sky2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7fb4d8"/><stop offset="1" stop-color="#cfe4ea"/></linearGradient></defs>
+              <rect width="104" height="72" fill="url(#sky2)"/>
+              <path d="M0 44l18-14 14 10 16-18 18 16 14-10 24 14v30H0z" fill="#2f6b47"/>
+              <path d="M0 56l22-10 16 8 20-12 20 10 26-8v28H0z" fill="#1d3a2a"/>
+              <circle cx="82" cy="16" r="7" fill="#f4f8e8" opacity=".9"/>
+            </svg>
+          </span>
+          <span class="as-detail-main">
+            <span class="as-detail-name">bg_forest.png</span>
+            <span class="as-detail-meta">textures · 1024×1024 · 214 KB · uuid 8f3a2c1e</span>
+          </span>
+          <button class="as-btn" type="button">用作背景</button>
+          <button class="as-icon" type="button" title="在文件管理器中显示"><svg class="icon" width="13" height="13" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg></button>
+        </div>
+
+        <!-- 兜底：拖到空白处 = 进 assets/ 根 -->
+        <div class="as-root-drop">
+          <svg class="icon" width="26" height="26" aria-hidden="true"><use href="#ic-tabler-upload-outline"></use></svg>
+          <span>松开导入到 assets/</span>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+<script>
+  // 只做三件交互：横向滚动、选中、拖入落点高亮。没有后端，拖进来不真的写文件。
+  (function () {
+    var root = document.querySelector('[data-slot="main"] .as');
+    if (!root) return;
+
+    // 筛选条：窄栏里会溢出，滑到最右时撤掉右侧渐隐（否则最后一颗看着像被吃掉）
+    var filterBar = root.querySelector('.as-filter');
+    if (filterBar) {
+      function syncFilterMask() {
+        var max = filterBar.scrollWidth - filterBar.clientWidth;
+        filterBar.toggleAttribute('data-at-end', max > 0 && filterBar.scrollLeft >= max - 1);
+      }
+      filterBar.addEventListener('scroll', syncFilterMask, { passive: true });
+      window.addEventListener('resize', syncFilterMask);
+      syncFilterMask();
+    }
+
+    // 目录头的左右箭头 → 滚动它下面那条带，并按滚动位置收起没用的那一侧
+    root.querySelectorAll('.as-dir').forEach(function (dir) {
+      var strip = dir.querySelector('.as-strip');
+      // 溢出不到一张卡的 1/4 就算「装得下」：这种假横滑滚一下就到底，
+      // 箭头闪一下又消失，比不给箭头更让人困惑。右侧渐隐已经提示「还有」。
+      var SLACK = 26;
+      function syncArrows() {
+        var max = strip.scrollWidth - strip.clientWidth;
+        dir.toggleAttribute('data-fit', max <= SLACK);
+        dir.toggleAttribute('data-at-start', strip.scrollLeft <= 1);
+        dir.toggleAttribute('data-at-end', strip.scrollLeft >= max - 1);
+      }
+      strip.addEventListener('scroll', syncArrows, { passive: true });
+      window.addEventListener('resize', syncArrows);
+      // 筛选会隐藏一部分卡片，溢出量随之改变，箭头状态必须重算
+      dir.addEventListener('as-refit', syncArrows);
+      syncArrows();
+
+      // 桌面端鼠标没有横向滚轮：把竖向滚轮翻译成横向滚动，
+      // 否则用户只能按住 Shift 或拖滚动条，横滑等于不存在。
+      strip.addEventListener('wheel', function (e) {
+        var max = strip.scrollWidth - strip.clientWidth;
+        if (max <= SLACK) return; // 装得下就交还给页面纵向滚动
+        // Ctrl+滚轮 是浏览器缩放，不是滚动。拦下来会让整个页面无法缩放，
+        // 无障碍上算硬伤（放大镜用户就是靠它）。
+        if (e.ctrlKey) return;
+        // deltaMode 1=按行、2=按页：Firefox 给的就是行，直接把 deltaY 当像素用，
+        // 滚 3 行只挪 3px，看起来像「滚了没反应」。换算成像素再走。
+        var unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? strip.clientWidth : 1;
+        var d = (Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * unit;
+        if (!d) return;
+        // 先算目标位置再决定拦不拦：CSS 有 scroll-behavior:smooth，
+        // 赋值后立刻回读 scrollLeft 拿到的还是旧值，用回读判断会永远放行。
+        var next = Math.max(0, Math.min(max, strip.scrollLeft + d));
+        if (next === strip.scrollLeft) return; // 已经到头，让页面继续纵向滚
+        e.preventDefault();
+        // scroll-snap 的吸附阈值是「超过半张卡才前进」，实测请求 48px 会被吸回 0。
+        // 滚轮是连续微调，跟吸附的翻页语义冲突：不临时关掉，小格滚轮就永远弹回。
+        // 停止滚动 180ms 后恢复，箭头点击的整页翻页仍然保留吸附。
+        strip.style.scrollSnapType = 'none';
+        clearTimeout(strip.__snapTimer);
+        strip.__snapTimer = setTimeout(function () { strip.style.scrollSnapType = ''; }, 180);
+        // 滚轮要即时跟手，不能走 smooth 动画
+        strip.scrollTo({ left: next, behavior: 'instant' });
+      }, { passive: false });
+
+      dir.querySelectorAll('.as-arrow').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var step = 112 * 2; // 两个卡片宽，正好翻一页
+          strip.scrollBy({ left: step * Number(btn.dataset.scroll), behavior: 'smooth' });
+        });
+      });
+    });
+
+    // 点卡片 → 单选，同时刷新底部详情条（没有选中时整条隐藏，不白占高度）
+    var detail = root.querySelector('.as-detail');
+    var detailName = detail.querySelector('.as-detail-name');
+    var detailMeta = detail.querySelector('.as-detail-meta');
+    var detailThumb = detail.querySelector('.as-detail-thumb');
+
+    function select(card) {
+      root.querySelectorAll('.as-card.on').forEach(function (o) { o.classList.remove('on'); });
+      card.classList.add('on');
+      root.classList.add('has-sel');
+      // 详情条是「唯一显示完整文件名的地方」：卡片名省了扩展名，这里补回来
+      detailName.textContent = card.querySelector('.as-name').textContent + (card.dataset.ext || '');
+      // meta 拼法：目录 · 卡片副标题（尺寸或时长 + 大小）· uuid
+      // uuid 来自真实接口的 entry.meta.uuid，是「这个资源到底是哪一个」的唯一凭证，
+      // 排查重复资源、脚本引用错对象时全靠它，不能只留在 HTML 占位里。
+      var dir = card.closest('.as-dir');
+      var dirName = dir ? dir.dataset.dir : 'assets';
+      var sub = card.querySelector('.as-sub');
+      var parts = [dirName];
+      if (sub) parts.push(sub.textContent);
+      if (card.dataset.uuid) parts.push('uuid ' + card.dataset.uuid);
+      detailMeta.textContent = parts.join(' · ');
+      // 缩略图直接借用卡片里那张 SVG，保证两处看到的是同一张图
+      var art = card.querySelector('.as-thumb svg');
+      detailThumb.innerHTML = art ? art.outerHTML : '';
+    }
+
+    // 「点击文件增加」：双击卡片直接送进当前场景。
+    // 单击只选中（要能看清信息、要能用键盘浏览），双击才是「加进去」——
+    // 但只在详情条的按钮上做一次「已加入」反馈，避免双击误加。
+    var addBtn = detail.querySelector('.as-btn');
+    var addTimer = null;
+    function addToScene(card) {
+      if (!card) return;
+      select(card);
+      var name = card.querySelector('.as-name').textContent;
+      var label = addBtn.dataset.label || (addBtn.dataset.label = addBtn.textContent);
+      addBtn.textContent = '已加入 ✓';
+      addBtn.disabled = true;
+      root.classList.add('just-added');
+      if (addTimer) clearTimeout(addTimer);
+      addTimer = setTimeout(function () {
+        addBtn.textContent = label;
+        addBtn.disabled = false;
+        root.classList.remove('just-added');
+      }, 1400);
+      // 真实插件里这里换成 postMessage 给宿主，原型只留可见反馈
+      console.log('[assets] 加入场景:', name + (card.dataset.ext || ''));
+    }
+    addBtn.addEventListener('click', function () {
+      addToScene(root.querySelector('.as-card.on'));
+    });
+    root.querySelectorAll('.as-card').forEach(function (card) {
+      card.addEventListener('click', function () { select(card); });
+      card.addEventListener('dblclick', function (e) { e.preventDefault(); addToScene(card); });
+    });
+
+    var preset = root.querySelector('.as-card.on');
+    if (preset) select(preset);
+
+    // 每节末尾的虚线卡写着「导入到 xxx」，就必须真能点。
+    // 用一个隐藏的 file input 承接：真实插件里换成上传接口，这里只留可见反馈。
+    var picker = document.createElement('input');
+    picker.type = 'file';
+    picker.multiple = true;
+    picker.hidden = true;
+    root.appendChild(picker);
+    var pickerDir = null;
+    picker.addEventListener('change', function () {
+      var n = picker.files ? picker.files.length : 0;
+      if (n > 0) flash(pickerDir, '已导入 ' + n + ' 个文件 ✓');
+      picker.value = '';
+    });
+    // 卡片上短暂显示结果，跟「已加入 ✓」同一套反馈语言
+    function flash(el, text) {
+      if (!el) return;
+      var label = el.dataset.label || (el.dataset.label = el.textContent.trim());
+      el.textContent = text;
+      el.disabled = true;
+      setTimeout(function () { el.textContent = label; el.disabled = false; }, 1400);
+    }
+    root.querySelectorAll('.as-card-add').forEach(function (card) {
+      card.addEventListener('click', function () {
+        pickerDir = card;
+        picker.click();
+      });
+    });
+
+    // 拖入：光标落在哪一节，那一节就是目标；落在空白处是 assets/ 根
+    var target = null;
+    function setTarget(dir) {
+      if (target === dir) return;
+      if (target) target.classList.remove('is-target');
+      target = dir;
+      if (target) target.classList.add('is-target');
+      root.classList.toggle('is-root-drag', dir === null);
+    }
+    root.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      var dir = e.target.closest ? e.target.closest('.as-dir') : null;
+      setTarget(dir);
+    });
+    // relatedTarget 为 null 有两种情况：拖到自己的子元素上，或拖出了浏览器窗口。
+    // 前者绝不能清高亮（真实拖拽里这是常态，一清一设会闪），后者由下面的
+    // dragend/drop 兜底。所以这里只在「确实移到了 root 外的元素」时才清。
+    root.addEventListener('dragleave', function (e) {
+      if (e.relatedTarget === null) return;
+      if (!root.contains(e.relatedTarget)) setTarget(undefined);
+    });
+    // 拖出窗口时 dragleave 的 relatedTarget 就是 null，高亮会留在界面上。
+    // dragend 在拖拽结束时一定会触发，用它收尾；drop 也清一次。
+    document.addEventListener('dragend', function () { setTarget(undefined); });
+    root.addEventListener('drop', function (e) { e.preventDefault(); setTarget(undefined); });
+
+    // 空目录芯片：点 = 往这个目录导入，拖进来 = 落在它身上
+    var emptyBar = root.querySelector('#as-empty');
+    if (emptyBar) {
+      emptyBar.querySelectorAll('.as-empty-chip').forEach(function (chip) {
+        chip.addEventListener('click', function () {
+          pickerDir = chip;
+          picker.click();
+        });
+      });
+      // 芯片区也要参与拖拽：dragover 冒泡到 root 时 closest('.as-dir') 是 null，
+      // 会被当成「拖到空白 = assets 根」，于是高亮整页而不是某颗芯片。
+      emptyBar.addEventListener('dragover', function (e) {
+        var chip = e.target.closest ? e.target.closest('.as-empty-chip') : null;
+        emptyBar.querySelectorAll('.as-empty-chip').forEach(function (c) {
+          c.classList.toggle('is-hot', c === chip);
+        });
+      });
+      emptyBar.addEventListener('dragleave', function (e) {
+        if (e.relatedTarget && emptyBar.contains(e.relatedTarget)) return;
+        emptyBar.querySelectorAll('.as-empty-chip').forEach(function (c) {
+          c.classList.remove('is-hot');
+        });
+      });
+      emptyBar.addEventListener('drop', function (e) {
+        var chip = e.target.closest ? e.target.closest('.as-empty-chip') : null;
+        emptyBar.querySelectorAll('.as-empty-chip').forEach(function (c) {
+          c.classList.remove('is-hot');
+        });
+        if (!chip) return;
+        e.preventDefault();
+        e.stopPropagation();
+        flash(chip, '已导入 ✓');
+      });
+    }
+
+    // 顶部筛选：按扩展名把卡片分类，只显示匹配的那些。
+    // 空目录要整节隐藏，否则会留下一排只有标题和虚线卡的空带，
+    // 看起来像加载失败。
+    var KIND_EXT = {
+      image: ['.png', '.jpg', '.jpeg', '.webp', '.svg'],
+      scene: ['.scene'],
+      audio: ['.mp3', '.wav', '.ogg'],
+      script: ['.ts', '.js'],
+      prefab: ['.prefab'],
+    };
+    function kindOf(card) {
+      var ext = (card.dataset.ext || '').toLowerCase();
+      for (var k in KIND_EXT) {
+        if (KIND_EXT[k].indexOf(ext) !== -1) return k;
+      }
+      return 'other';
+    }
+    function applyFilter(kind) {
+      root.querySelectorAll('.as-dir').forEach(function (dir) {
+        var shown = 0;
+        dir.querySelectorAll('.as-card').forEach(function (card) {
+          var hit = kind === 'all' || kindOf(card) === kind;
+          card.hidden = !hit;
+          if (hit) shown++;
+        });
+        // 整节隐藏：没有卡片匹配时不占高度，但保留虚线导入卡所在的节
+        // 也没意义——导入本来就能从顶部做。
+        dir.hidden = kind !== 'all' && shown === 0;
+        // 卡片变了，箭头状态得跟着重算
+        dir.dispatchEvent(new Event('as-refit'));
+      });
+      // 顶部计数跟着实际数量走，避免「图片 9」但筛出来只有 7 张
+      var counts = { all: 0 };
+      root.querySelectorAll('.as-card').forEach(function (card) {
+        counts.all++;
+        var k = kindOf(card);
+        counts[k] = (counts[k] || 0) + 1;
+      });
+      root.querySelectorAll('.as-chip').forEach(function (chip) {
+        var n = chip.querySelector('.as-n');
+        if (n) n.textContent = counts[chip.dataset.kind] || 0;
+      });
+    }
+    root.querySelectorAll('.as-chip').forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        root.querySelectorAll('.as-chip.on').forEach(function (o) { o.classList.remove('on'); });
+        chip.classList.add('on');
+        applyFilter(chip.dataset.kind);
+      });
+    });
+
+    // #drag=textures → 直接把「拖到该目录上」的样子演出来，方便截图与评审
+    if (location.hash.indexOf('#drag=') === 0) {
+      setTarget(root.querySelector('.as-dir[data-dir="' + location.hash.slice(6) + '"]'));
+    }
+  })();
+</script>
+</body>
+</html>

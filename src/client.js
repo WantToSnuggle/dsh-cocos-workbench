@@ -50,6 +50,73 @@ window.__ModuleLoader__.load({
     /** Prefix every route of this plugin sits under. */
     const ROUTE_PREFIX = '/plugins/dsh-cocos-workbench'
 
+    /**
+     * 资源卡片拖进文档时用的自定义 MIME。
+     *
+     * 必须和「系统文件拖入」区分开：两者的 `dataTransfer.types` 里都有东西，
+     * 但处理方式完全相反——资源卡片写相对路径**引用**（图还在 assets/ 里，
+     * 游戏要打包它），系统文件要**复制**进 `game-design/images/`（它本来
+     * 不在项目里，不复制就是一条指不出文件的路径）。用 `Files` 判断会把
+     * 两者混成一件事。
+     */
+    const ASSET_DRAG_TYPE = 'application/x-dsh-cocos-asset'
+
+    /**
+     * `dataTransfer.types` 里有没有我们能处理的东西。
+     *
+     * `dragover` 阶段读不到 `getData`（浏览器只在 `drop` 时给内容，防的是
+     * 网页在悬停时偷数据），所以判断「该不该接这次拖放」只能靠 types。
+     */
+    function hasDroppablePayload(types) {
+      if (types === null || types === undefined) return false
+      const list = Array.prototype.slice.call(types)
+      return list.indexOf(ASSET_DRAG_TYPE) >= 0 || list.indexOf('Files') >= 0
+    }
+
+    /** 从拖放落点反查它在第几块。`null` 表示落在块之外，按文档末尾处理。 */
+    function dropSlotIndex(target) {
+      if (target === null || target === undefined || typeof target.closest !== 'function') return null
+      const slot = target.closest('[data-docs-index]')
+      if (slot === null || slot === undefined) return null
+      const index = Number(slot.getAttribute('data-docs-index'))
+      return Number.isFinite(index) ? index : null
+    }
+
+    /** 图片 alt：文件名去掉扩展名。`]` 会把 `![...]` 提前闭合，换成 `_`。 */
+    function imageAltFromPath(path) {
+      const base = String(path === undefined || path === null ? '' : path).replace(/\\/g, '/').split('/').pop()
+      const stem = String(base === undefined ? '' : base).replace(/\.[^.]+$/, '')
+      const label = (stem === '' ? String(base === undefined ? '' : base) : stem).replace(/[\[\]]/g, '_').trim()
+      return label === '' ? '图片' : label
+    }
+
+    /**
+     * 把若干行图片 markdown 插进 `text`，返回新文本。
+     *
+     * 图片**前后各保证两个换行**，让它独占一段：GDDKit 的文档里写明，图片
+     * 夹在文字中间时导出 PDF 会退化成 alt 文本。这里顺手把插入点两侧多余的
+     * 空行收掉，免得每插一张图就多出一串空行。
+     *
+     * `afterIndex` 为 `null` 时追加到文档末尾。
+     */
+    function insertImageMarkdown(text, markdowns, afterIndex) {
+      if (markdowns.length === 0) return text
+      let out = text
+      let anchor = afterIndex
+      for (const markdown of markdowns) {
+        const current = docBlocks(out)
+        const block = anchor === null || current[anchor] === undefined ? null : current[anchor]
+        const at = block === null ? out.length : block.charEnd
+        const head = out.slice(0, at).replace(/\n*$/, '')
+        const tail = out.slice(at).replace(/^\n*/, '')
+        out = (head === '' ? '' : head + '\n\n') + markdown + (tail === '' ? '' : '\n\n' + tail)
+        // 第二张起一律追加到末尾：插完一张，后面所有块的索引都变了，
+        // 继续用旧索引会插错地方。
+        anchor = null
+      }
+      return out
+    }
+
     /** Locale namespace; the bundled copy is registered below, with a literal fallback. */
     const NS = 'dsh-cocos-workbench'
 
@@ -102,7 +169,23 @@ window.__ModuleLoader__.load({
     const NO_PROJECT_POLL_MS = 5000
 
     /** Extensions the resource page renders as a thumbnail. */
-    const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
+    const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.bmp', '.avif', '.svg', '.ico']
+
+    /**
+     * 矢量图：缩略图要用 `contain` 而不是 `cover`。
+     *
+     * 位图裁掉边缘通常还认得出是什么，矢量图（图标、UI 稿）被裁掉一半就
+     * 只剩几个色块——它本来就是为了「完整看清形状」才存的。
+     */
+    const VECTOR_EXTENSIONS = ['.svg']
+
+    /**
+     * 资源页递归展开的最大层数。
+     *
+     * 资产目录正常只有 3~4 层；这里限 6 层是为了挡住 `library/` 之类被误放进
+     * `assets/` 的深树——递归没有上限时，一个成百上千层的目录会让整页卡死。
+     */
+    const ASSET_MAX_DEPTH = 6
 
     /** `<style>` element id, so a re-evaluated bundle rewrites instead of duplicating. */
     const STYLE_ID = 'dsh-cocos-workbench-workbench-styles'
@@ -272,18 +355,99 @@ window.__ModuleLoader__.load({
       // hint 会继承 label-primary，浅色主题里比 error.message 还亮，层级整个颠倒。
       '.cw-err-hint { margin-top: 4px; }',
       '.cw-md.cw-err-hint { color: var(--dsw-alias-label-secondary, inherit); }',
-      '.cw-tree { font-size: 12px; }',
-      '.cw-node { display: flex; align-items: center; gap: 6px; height: 24px; padding-right: 8px; border-radius: 4px; cursor: default; }',
-      '.cw-node:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
-      '.cw-node-dir { cursor: pointer; }',
-      '.cw-caret { width: 12px; flex: 0 0 auto; opacity: .6; font-size: 10px; text-align: center; }',
-      '.cw-node-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-      '.cw-node-size { color: var(--dsw-alias-label-caption, inherit); font-variant-numeric: tabular-nums; white-space: nowrap; }',
       '.cw-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.4)); opacity: .75; white-space: nowrap; }',
-      '.cw-meta { color: var(--dsw-alias-label-caption, inherit); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); white-space: nowrap; }',
-      '.cw-split { display: flex; min-height: 0; height: 100%; }',
-      '.cw-split-tree { flex: 1 1 55%; min-width: 0; overflow: auto; }',
-      '.cw-split-preview { flex: 0 0 40%; border-left: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }',
+      // ── 资源页 ────────────────────────────────────────────────────────────
+      // 单列、按目录分节、每节一条横向滑动带。不做左右两栏：右栏一次只能放一个
+      // 文件，而目录里的东西通常成批看（找一张能用的图、比较两张纹理）。
+      // 滚动交给外层 .cw-body，这里不设 height:100%——父级是 overflow:auto 时
+      // 百分比高度会塌成内容高度，内层滚动区反过来把卡片压扁。
+      '.cw-assets { display: flex; flex-direction: column; }',
+      '.cw-asset-sec { padding-bottom: 2px; }',
+      '.cw-asset-head { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 2px; }',
+      '.cw-asset-dir { font-size: 12px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-asset-n { font-size: 11px; color: var(--dsw-alias-label-caption, inherit); font-variant-numeric: tabular-nums; }',
+      '.cw-asset-arrows { display: flex; gap: 2px; margin-left: auto; }',
+      '.cw-asset-arrow { width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary, inherit); font: inherit; line-height: 1; cursor: pointer; }',
+      '.cw-asset-arrow:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
+      // 箭头在 = 那一侧还有内容；滚到头就收起来。触摸板上没有 hover，
+      // 「这条能横向滑」只能靠常显的箭头说出来。
+      '.cw-asset-sec[data-at-start] .cw-asset-arrow[data-dir="-1"] { visibility: hidden; }',
+      '.cw-asset-sec[data-at-end] .cw-asset-arrow[data-dir="1"] { visibility: hidden; }',
+      '.cw-asset-sec[data-fit] .cw-asset-arrows { visibility: hidden; }',
+      '.cw-asset-strip { display: flex; gap: 8px; padding: 2px 2px 10px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-snap-type: x proximity; scroll-behavior: smooth; }',
+      '.cw-asset-strip::-webkit-scrollbar { display: none; }',
+      '.cw-asset-card { flex: 0 0 104px; width: 104px; align-self: flex-start; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow: hidden; scroll-snap-align: start; }',
+      '.cw-asset-card:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 55%, transparent); }',
+      '.cw-asset-card-on { border-color: var(--dsw-alias-brand-primary, #5686fe); box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary, #5686fe); }',
+      '.cw-asset-thumb { flex: none; height: 72px; display: flex; align-items: center; justify-content: center; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); position: relative; overflow: hidden; }',
+      '.cw-asset-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }',
+      // 矢量图不裁：图标和 UI 稿的价值就在于完整形状。
+      '.cw-asset-thumb[data-vector] img { object-fit: contain; padding: 8px; }',
+      // 非图片文件的占位：以前这里是整块空白，看起来像「加载失败」，
+      // 其实只是没有图可显示。放一个类型名，一眼能分清「这是脚本」和「图坏了」。
+      '.cw-asset-glyph { font-size: 19px; font-weight: 600; line-height: 1; letter-spacing: .04em; color: var(--dsw-alias-label-caption, inherit); opacity: .5; font-family: var(--ds-font-family-code, ui-monospace, monospace); text-transform: uppercase; }',
+      '.cw-asset-ext { position: absolute; left: 4px; bottom: 4px; padding: 0 4px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff; font-size: 10px; line-height: 15px; font-family: var(--ds-font-family-code, ui-monospace, monospace); }',
+      // 引用状态角标：右上角，和左下的扩展名角标对角，两个都不挡中间的图。
+      // 两色二分——黄＝未使用（可能可以清理），绿＝已使用（正在用）。
+      // 黄色用暖色而不是红色：它是一条提示，不是错误。
+      '.cw-asset-unused-badge { position: absolute; right: 4px; top: 4px; padding: 0 4px; border-radius: 4px; background: rgba(0,0,0,.62); color: #ffd28a; font-size: 10px; line-height: 15px; }',
+      '.cw-asset-used-badge { position: absolute; right: 4px; top: 4px; padding: 0 4px; border-radius: 4px; background: rgba(0,0,0,.62); color: #7ee0a0; font-size: 10px; line-height: 15px; }',
+      // 未使用的卡片整体压暗一档：扫一眼就能看出哪几张是「没人用」的，
+      // 但压得不够狠会看不出，压得太狠会让缩略图失去辨认能力。
+      // 已使用的保持原亮度，两档一暗一亮，对比才立得住。
+      '.cw-asset-card-unused .cw-asset-thumb { opacity: .55; }',
+      '.cw-asset-body { padding: 5px 6px 6px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
+      // 名字不带扩展名：角标已经写明类型，重复占位只会把长文件名挤成省略号。
+      '.cw-asset-name { font-size: 12px; line-height: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-asset-sub { font-size: 11px; line-height: 15px; color: var(--dsw-alias-label-caption, inherit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }',
+      // 选中详情条吸在底部：跟着列表末尾走的话，选完还要往下翻才看得到。
+      '.cw-asset-detail { position: sticky; bottom: 0; display: flex; align-items: center; gap: 8px; margin-top: 4px; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); border-radius: 8px; background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.06)); backdrop-filter: blur(6px); }',
+      '.cw-asset-detail-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; }',
+      '.cw-asset-detail-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      // 双击放大：面板只有 104px 宽，认不出图画的是什么。
+      // 用 fixed 盖住整个视口而不是盖住面板——否则大图仍然被 636px 的侧栏裁掉。
+      '.cw-lightbox { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; background: rgba(0,0,0,.78); backdrop-filter: blur(3px); }',
+      '.cw-lightbox-img { max-width: 92vw; max-height: 78vh; object-fit: contain; border-radius: 6px; box-shadow: 0 12px 48px rgba(0,0,0,.5); background: rgba(255,255,255,.04); }',
+      '.cw-lightbox-bar { display: flex; align-items: center; gap: 10px; max-width: 92vw; padding: 6px 10px; border-radius: 8px; background: rgba(255,255,255,.10); color: #fff; font-size: 12px; }',
+      '.cw-lightbox-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }',
+      '.cw-lightbox-meta { color: rgba(255,255,255,.72); font-variant-numeric: tabular-nums; }',
+      '.cw-lightbox-close { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: rgba(255,255,255,.16); color: #fff; font: inherit; line-height: 1; cursor: pointer; }',
+      '.cw-lightbox-close:hover { background: rgba(255,255,255,.28); }',
+      // 放大时禁止背后的列表跟着滚（滚轮在灯箱里常常没东西可滚，会直接漏到下面）。
+      '.cw-assets[data-lightbox] { overflow: hidden; }',
+      '.cw-asset-detail-meta { font-size: 11px; color: var(--dsw-alias-label-caption, inherit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--ds-font-family-code, ui-monospace, monospace); }',
+      // 筛选条：一行 chips，计数写在自己身上。不折叠、不弹菜单——侧栏本来就窄。
+      '.cw-asset-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 0 8px; }',
+      '.cw-asset-chip { height: 22px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); border-radius: 11px; background: transparent; color: inherit; font: inherit; font-size: 11px; line-height: 1; cursor: pointer; opacity: .72; }',
+      '.cw-asset-chip:hover { opacity: 1; }',
+      '.cw-asset-chip-on { opacity: 1; border-color: var(--dsw-alias-brand-primary, currentColor); color: var(--dsw-alias-brand-primary, currentColor); }',
+      // 虚线卡 = 导入入口。和普通卡片刻意长得不一样：一个是「看看这个」，
+      // 一个是「把文件放进来」，用同一个样子会让用户双击着试。
+      '.cw-asset-add { flex: 0 0 104px; width: 104px; align-self: stretch; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; padding: 0; border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,.45)); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-caption, inherit); font: inherit; font-size: 11px; line-height: 15px; cursor: pointer; scroll-snap-align: start; }',
+      '.cw-asset-add:hover { border-color: var(--dsw-alias-brand-primary, currentColor); color: var(--dsw-alias-brand-primary, currentColor); }',
+      '.cw-asset-add-plus { font-size: 18px; line-height: 18px; }',
+      // 拖入高亮：整节亮起来，而不是只亮卡片——落点是「这一节」，不是某一格。
+      '.cw-asset-sec[data-drop] .cw-asset-strip { outline: 2px dashed var(--dsw-alias-brand-primary, #5686fe); outline-offset: -3px; border-radius: 8px; }',
+      '.cw-asset-sec[data-drop] .cw-asset-head { color: var(--dsw-alias-brand-primary, #5686fe); }',
+      '.cw-asset-sec[data-drop] .cw-asset-strip { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 8%, transparent); }',
+      // 导入进度/结果：一行小字，出现在所属那一节的标题下。
+      '.cw-asset-note { padding: 0 2px 8px; font-size: 11px; line-height: 15px; color: var(--dsw-alias-label-caption, inherit); }',
+      '.cw-asset-note-bad { color: var(--dsw-alias-label-error, #d93025); }',
+      // 空目录的导入入口，紧跟在目录名和计数后面，读起来是一句话：
+      // 「audio 0　拖入或点此导入」。不要 margin-left:auto —— 面板宽起来之后
+      // 它会飞到最右端，离目录名几百像素，看着像两个不相干的东西。
+      // 做得像文字而不是按钮：它是这一行的补充说明，不该和目录名抢注意力。
+      '.cw-asset-drop-hint { padding: 1px 6px; border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,.45)); border-radius: 6px; background: transparent; color: var(--dsw-alias-label-caption, inherit); font: inherit; font-size: 11px; line-height: 16px; cursor: pointer; }',
+      '.cw-asset-drop-hint:hover { border-color: var(--dsw-alias-brand-primary, #5686fe); color: var(--dsw-alias-brand-primary, #5686fe); }',
+      // 空目录收成的一行芯片。换行而不是横向滚动：这一行是「还剩哪些地方能放」，
+      // 藏起来就失去意义了。窄面板下自然折成两排。
+      '.cw-asset-empty { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 2px 12px; }',
+      '.cw-asset-empty-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,.45)); border-radius: 6px; background: transparent; color: var(--dsw-alias-label-caption, inherit); font: inherit; font-size: 11px; line-height: 16px; cursor: pointer; max-width: 100%; }',
+      '.cw-asset-empty-chip:hover { border-color: var(--dsw-alias-brand-primary, #5686fe); color: var(--dsw-alias-brand-primary, #5686fe); }',
+      '.cw-asset-empty[data-drop] .cw-asset-empty-chip { border-color: var(--dsw-alias-brand-primary, #5686fe); }',
+      '.cw-asset-empty-chip[data-hot] { border-style: solid; border-color: var(--dsw-alias-brand-primary, #5686fe); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 10%, transparent); color: var(--dsw-alias-brand-primary, #5686fe); }',
+      '.cw-asset-empty-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-asset-empty-plus { font-size: 13px; line-height: 13px; }',
       // ── 文档页 ────────────────────────────────────────────────────────────
       // 左列比资源页窄一些：文档名通常只有几个字，正文才是要看的东西。
       '.cw-docs { display: flex; min-height: 0; height: 100%; }',
@@ -339,6 +503,20 @@ window.__ModuleLoader__.load({
       // 单个块的包裹层。`position: relative` 让块内的绝对定位元素有参照，
       // 也让「点这一块进编辑」有一个明确的命中区域（包括块的外边距）。
       '.cw-docs-slot { position: relative; }',
+      // 拖放落点高亮：一条贯穿的虚线，比整块变色更安静，也不会盖住文字。
+      '.cw-docs-flow-drop .cw-docs-slot:hover { outline: 1px dashed var(--dsw-alias-brand-primary, currentColor); outline-offset: 3px; border-radius: 4px; }',
+      '.cw-docs-slot-drop { outline: 1px dashed var(--dsw-alias-brand-primary, currentColor); outline-offset: 3px; border-radius: 4px; }',
+      // 文档里的图：max-width 100% 防止大图撑破版心，`height: auto` 保住比例。
+      // `display: block` 是必须的——行内元素底部会留一条基线缝隙，看起来像
+      // 图没对齐。
+      '.cw-md-img { display: block; max-width: 100%; height: auto; border-radius: 4px; margin: 4px 0; }',
+      '.cw-md-figure { margin: 10px 0; }',
+      '.cw-md-figure > .cw-md-img { margin: 0; }',
+      '.cw-md-figure figcaption { margin-top: 4px; font-size: 12px; opacity: 0.66; text-align: center; }',
+      // 加载失败：给一条带原路径的虚线框。空白 <img> 看起来像「还在加载」，
+      // 而它其实永远不会加载出来了——把路径显出来，用户才知道该修哪一条。
+      '.cw-md-img[data-failed] { min-height: 40px; padding: 10px; border: 1px dashed color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 30%, transparent); border-radius: 4px; background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 3%, transparent); }',
+      '.cw-md-img[data-failed]::after { content: "图片无法加载"; font-size: 12px; opacity: 0.6; }',
       // 块内的编辑框：视觉上要尽量贴近渲染结果，否则一进编辑态整页就跳一下。
       // 字体用等宽（编辑源码时要看清 `**`、`|` 这些标记），但左右不留 padding——
       // 外层 `.cw-docs-flow` 已经有 12px，再补一层会让文字横移。
@@ -403,7 +581,6 @@ window.__ModuleLoader__.load({
       '.cw-docs-empty .cw-btn-primary { font-size: 14px; font-weight: 500; line-height: 22px; height: 36px; padding: 0 16px; border-radius: var(--dsw-radius-md, 12px); border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 14%, transparent); color: var(--dsw-alias-brand-primary, inherit); }',
       // 悬停加深到 22%，和 .cw-btn-run:hover 同一档，避免两条 CTA 悬停反馈不一致。
       '.cw-docs-empty .cw-btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary, #5686fe)) 22%, transparent); }',
-      '.cw-thumb { max-width: 100%; max-height: 260px; object-fit: contain; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.3)); border-radius: 6px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08)); }',
       // 壳还没画出第一帧时的底色跟宿主正文底一致；壳自己的页面背景由它收到主题消息后决定。
       '.cw-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: var(--dsw-alias-bg-base, #fff); }',
       // 待机手机壳：「游戏」页没运行时正文里唯一的东西。外形照 src/preview/device.ts 的真机壳
@@ -564,12 +741,72 @@ window.__ModuleLoader__.load({
         + '}',
       '@keyframes cw-idle-spin { to { transform: rotate(360deg); } }',
       '@keyframes cw-idle-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }',
+      // 场景页：一棵只读的**横向**卡片树（根在左、子节点往右展开），父子之间用直角折线连起来。
+      //
+      // 为什么不用纵向缩进列表：节点卡片里要放贴图缩略图，卡片有固定高度，纵向列表
+      // 每行就占掉 100px 上下，一棵十几个节点的场景要滚好几屏才看得完。横向展开时
+      // 兄弟节点纵向堆叠，一屏能同时看到更多层。
+      //
+      // 连线用纯 CSS 的 border 画，不用 SVG：SVG 要 JS 量每个节点的坐标，窗口一变
+      // 就得重算，而侧栏宽度是会跟着拖动的。
+      '.cw-scene { display: flex; flex-direction: column; }',
+      '.cw-scene-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-bottom: 8px; }',
+      '.cw-scene-meta { color: var(--dsw-alias-label-secondary, inherit); font-size: 12px; white-space: nowrap; }',
+      // 横向树在窄栏里一定比栏宽：320px 只放得下两层卡片。让它横向溢出、由外层
+      // .cw-body 出滚动条，而不是把卡片压到看不清——压到 60px 宽时名字只剩两三个
+      // 字，等于没名字。这里不自己开滚动容器：本仓库的资源页也是这么做的，外层
+      // 已经是 overflow:auto，再套一层只会在窄栏里出现两条互不相干的滚动条。
+      '.cw-scene-canvas { padding: 4px 0 8px; }',
+      // max-content 而不是 min-content：min-content 允许 flex 把卡片压窄到内容
+      // 的最小宽度，卡片上的 92px 就守不住了。
+      '.cw-scene-forest { display: flex; flex-direction: column; gap: 10px; width: max-content; }',
+      // align-items: center 是连线能对齐的前提：它让卡片垂直居中于整棵子树，
+      // 于是「子树的中点」= 「卡片的中点」，折线才能接在卡片正中。
+      '.cw-scene-branch { display: flex; align-items: center; min-width: 0; }',
+      '.cw-scene-card { flex: 0 0 auto; width: 92px; display: flex; flex-direction: column; border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35)); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.06)); overflow: hidden; }',
+      '.cw-scene-card:hover { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 55%, transparent); }',
+      // 缩略图区固定 92×58：高度不跟图片走，否则一张竖图会把整行撑高、折线错位。
+      '.cw-scene-shot { position: relative; height: 58px; display: flex; align-items: center; justify-content: center; background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,.1)); overflow: hidden; }',
+      '.cw-scene-shot img { width: 100%; height: 100%; object-fit: contain; display: block; }',
+      '.cw-scene-shot-none { font-size: 18px; line-height: 1; color: var(--dsw-alias-label-caption, inherit); opacity: .75; }',
+      // 折叠角标贴在缩略图右下角：卡片只有 92px 宽，单独占一行会多出十几像素高度，
+      // 而卡片高度是折线对齐的基准，越矮越稳。
+      '.cw-scene-fold { position: absolute; right: 2px; bottom: 1px; padding: 0 3px; border-radius: 4px; background: var(--dsw-alias-bg-overlay, rgba(0,0,0,.45)); color: var(--dsw-alias-label-primary-inverse, #fff); font-size: 9px; line-height: 12px; }',
+      '.cw-scene-card-open { cursor: pointer; }',
+      '.cw-scene-label { padding: 3px 5px 2px; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-scene-icons { display: flex; align-items: center; gap: 2px; padding: 0 5px 3px; color: var(--dsw-alias-label-secondary, inherit); font-size: 11px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", var(--dsw-font-family, inherit); }',
+      '.cw-scene-icon { cursor: help; }',
+      '.cw-scene-off { opacity: .45; }',
+      '.cw-scene-more { color: var(--dsw-alias-label-caption, inherit); }',
+      // 子节点容器：竖排。每个子项自己留 24px 左边距，折线画在那 24px 里。
+      '.cw-scene-kids { position: relative; display: flex; flex-direction: column; }',
+      // 父卡片右边缘 → 竖线的第一段横线（0..12px）。容器垂直居中于父卡片，
+      // 所以容器的 50% 就是父卡片的中线，这一段接上去折线才是完整的「├」。
+      '.cw-scene-kids::before { content: ""; position: absolute; left: 0; top: 50%; width: 12px; height: 1px; background: var(--dsw-alias-border-l2, rgba(128,128,128,.45)); }',
+      '.cw-scene-kid { position: relative; padding-left: 24px; }',
+      // 每个子项的横线：从竖线位置（12px）画到卡片左边（24px）。
+      '.cw-scene-kid::before { content: ""; position: absolute; left: 12px; top: 50%; width: 12px; height: 1px; background: var(--dsw-alias-border-l2, rgba(128,128,128,.45)); }',
+      // 竖线拆到每个子项自己身上，而不是在容器上画一根贯穿的：贯穿的话线头会
+      // 冲出第一个和最后一个子项的中线各半张卡片高，看起来像断掉的线。拆开之后
+      // 首个子项只画下半段、最后一个只画上半段，竖线正好从第一张卡片的中线连到
+      // 最后一张卡片的中线。
+      '.cw-scene-kid::after { content: ""; position: absolute; left: 12px; top: 0; bottom: 0; width: 1px; background: var(--dsw-alias-border-l2, rgba(128,128,128,.45)); }',
+      '.cw-scene-kid:first-child::after { top: 50%; }',
+      '.cw-scene-kid:last-child::after { bottom: 50%; }',
+      // 独生子同时命中上面两条，竖线高度收成 0 自己消失；横线改成从父卡片右边缘
+      // 直连过去，中间不留折点。
+      '.cw-scene-kid:only-child::before { left: 0; width: 24px; }',
       '@container (max-width: 560px) {'
         + '.cw-tabs, .cw-status, .cw-actions, .cw-runline, .cw-tools { padding-left: 8px; padding-right: 8px; }'
         + '.cw-status { gap: 6px; }'
-        + '.cw-split { flex-direction: column; }'
-        + '.cw-split-tree, .cw-split-preview { flex: 0 0 auto; width: 100%; max-height: 50%; border-left: 0; }'
-        + '.cw-split-tree { border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }'
+        // 资源页在窄侧栏里把卡片缩到 88px：104px 时一屏只露两张半，滑动变得太琐碎。
+        + '.cw-asset-card { flex-basis: 88px; width: 88px; }'
+        // 末尾的虚线占位卡原来是写死的 104px，不跟着收——320px 栏里它比真资源卡
+        // 还宽，主次颠倒：找文件的人先看到的是「导入」而不是文件。收到 64px 后
+        // 一屏能多露半张真资源，占位卡退到末尾不抢位置。文字「导入」只有两字
+        // （22px），64px 里放得下，不用像设计稿那样隐藏标签。
+        + '.cw-asset-add { flex-basis: 64px; width: 64px; }'
+        + '.cw-asset-thumb { height: 62px; }'
         // 文档页在窄侧栏里也上下叠：左列压到 40% 高，正文占剩下的。
         + '.cw-docs { flex-direction: column; }'
         + '.cw-docs-list { flex: 0 0 auto; max-height: 38%; border-right: 0; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); }'
@@ -654,7 +891,10 @@ window.__ModuleLoader__.load({
      */
     async function api(path, init) {
       const options = Object.assign({ credentials: 'same-origin' }, init || {})
-      if (options.body !== undefined && typeof options.body !== 'string') {
+      // Blob（含 File）是二进制，序列化成 JSON 只会得到 `{}` 然后把文件内容丢掉。
+      // 资产上传走的就是这条路：字节原样进 body。
+      const isBinary = typeof Blob !== 'undefined' && options.body instanceof Blob
+      if (options.body !== undefined && typeof options.body !== 'string' && !isBinary) {
         options.body = JSON.stringify(options.body)
         options.headers = Object.assign({ 'content-type': 'application/json' }, options.headers || {})
       }
@@ -740,9 +980,87 @@ window.__ModuleLoader__.load({
         .join(':')
     }
 
+    /** Epoch ms as `12-10 09:48`, or `—`. 场景页用：秒级精度对「文件变了吗」没有意义。 */
+    function formatMtime(ms) {
+      if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return '—'
+      const date = new Date(ms)
+      const part = value => String(value).padStart(2, '0')
+      return part(date.getMonth() + 1) + '-' + part(date.getDate()) + ' ' + part(date.getHours()) + ':' + part(date.getMinutes())
+    }
+
+    /**
+     * 场景节点上一类组件对应的图标。
+     *
+     * 图标只是让「这个节点上挂了什么」在扫一眼时能分辨，类型名放在 `title` 里：
+     * 窄栏下把 `cc.BoxCollider` 这种名字写出来，一行就只剩名字没有节点名了。
+     *
+     * 全部用单色几何符号，不用彩色 emoji。实测过：12px 下 🏷 / 📷 这类 emoji
+     * 在 Windows 上糊成一小块灰方，既认不出是什么、也不跟主题色（深色主题里
+     * 一片刺眼的彩色）；而 ▣ / ▶ / ◈ 这类几何符号在任意字号下都是清晰单色。
+     *
+     * 认不出的组件分两种：`cc.` 开头的内置组件用 `•`（不知道就画个点，不猜），
+     * 其余是脚本组件——它们在 `.scene` 里的类型名是一段压缩 uuid（例如
+     * `e5b1d0FZBFKZbRcXy0HhLpX`），从文件里根本看不出脚本叫什么，只能标成 `⚙`。
+     */
+    function sceneIconOf(type) {
+      const known = {
+        'cc.Label': '¶', 'cc.RichText': '¶',
+        'cc.Sprite': '▣', 'cc.SpriteFrame': '▣',
+        'cc.Button': '⊙',
+        'cc.Camera': '◎',
+        'cc.Canvas': '▢',
+        'cc.Widget': '▤',
+        'cc.Animation': '▶',
+        'cc.AudioSource': '♪',
+        'cc.ParticleSystem2D': '✳',
+        'cc.TiledMap': '▦',
+        'cc.ScrollView': '⇕',
+        'cc.ProgressBar': '▭',
+        'cc.Slider': '⇔',
+        'cc.Toggle': '☑',
+        'cc.EditBox': '⌗',
+        'cc.VideoPlayer': '▷',
+        'cc.Mask': '◧',
+        'cc.Graphics': '✎',
+        'cc.MeshRenderer': '◈',
+        'cc.SkinnedMeshRenderer': '◈',
+        'cc.DirectionalLight': '✷',
+        'cc.SphereLight': '✷',
+        'cc.SpotLight': '✷',
+      }
+      if (Object.prototype.hasOwnProperty.call(known, type)) return known[type]
+      if (type.indexOf('Light') !== -1) return '✷'
+      if (type.indexOf('cc.') === 0) return '•'
+      return '⚙'
+    }
+
+    /**
+     * 画在树上但不算「这个节点有什么功能」的组件。
+     *
+     * `cc.UITransform` 几乎每个 UI 节点都有、`cc.Node` 是节点自身，把它们列出来
+     * 会让每个节点都挂一排图标，真正有信息量的 `cc.Sprite` / 脚本反而被淹没。
+     */
+    const SCENE_QUIET_COMPONENTS = ['cc.UITransform', 'cc.Node']
+
+    /** 一个节点最多画几个组件图标；多出来的收成 `+N`。 */
+    const SCENE_MAX_ICONS = 4
+
     /** True when an extension is one the resource page can thumbnail. */
     function isImageExtension(ext) {
       return typeof ext === 'string' && IMAGE_EXTENSIONS.indexOf(ext.toLowerCase()) !== -1
+    }
+
+    /**
+     * 去掉扩展名，`Main.scene` → `Main`。
+     *
+     * 卡片上不再重复扩展名：缩略图右下角的角标已经写明类型，占着同一行只会
+     * 把长文件名挤成省略号。详情条仍显示完整名。
+     */
+    function stripExtension(name) {
+      if (typeof name !== 'string') return ''
+      const dot = name.lastIndexOf('.')
+      // 隐藏文件（`.meta`）整名就是扩展名，去掉会变成空串。
+      return dot > 0 ? name.slice(0, dot) : name
     }
 
     /**
@@ -791,15 +1109,73 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 独占一行的图片：`![alt](path)`，前后只有空白。
+     *
+     * `[^\]\n]*` 而不是 `.*`：alt 里不该有 `]`，允许了会让
+     * `![a](x) 和 ![b](y)` 这种两图同行的情况被贪心匹配成一整行。
+     * 路径允许空（`![]()` 是合法的 Markdown，渲染成占位框）。
+     */
+    const IMAGE_LINE = /^\s*!\[[^\]\n]*\]\([^)\n]*\)\s*$/
+
+    /**
+     * 解析 `![alt](src)` 的 src 与 alt。
+     *
+     * 不处理 `![alt](src "title")` 的 title：CommonMark 允许，但设计文档里
+     * 几乎没人写，而支持它要给这里加一层引号解析、给拖放加一层转义。
+     * title 会被当成 src 的一部分，渲染时因找不到文件而显示占位框——
+     * 用户看得见、改得动，比默默丢掉好。
+     */
+    function parseImageLine(line) {
+      const match = /^\s*!\[([^\]\n]*)\]\(([^)\n]*)\)\s*$/.exec(line)
+      if (match === null) return null
+      return { alt: match[1].trim(), src: match[2].trim() }
+    }
+
+    /**
+     * 把文档里的图片相对路径变成能取到字节的 URL。
+     *
+     * 三种来源，判定顺序有讲究：
+     *
+     * 1. `http(s)://`、`data:` —— 原样返回，浏览器自己取。
+     * 2. `../assets/...` 或以 `assets/` 开头 —— 走 `/assets/raw`。这是
+     *    「从资源页拖进来」的写法：引用游戏资源，不复制。
+     * 3. 其余（`images/xxx.png`）—— 走 `/docs/image`，即文档自带的素材。
+     *
+     * 相对路径以**文档所在目录**（`game-design/`）为基准，不是项目根。
+     * 这与 Obsidian/MiaoYan 一致：`![](images/a.png)` 里那个 `images/`
+     * 就在 `.md` 旁边，整目录拷走文档照样能读。
+     */
+    function resolveDocImageUrl(src, project) {
+      const raw = String(src === undefined || src === null ? '' : src).trim()
+      if (raw === '') return null
+      if (/^(?:https?|data):/i.test(raw)) return raw
+      // 统一成正斜杠再判断：Windows 用户手写 `..\assets\a.png` 也该认。
+      const normalised = raw.replace(/\\/g, '/')
+      const encodedProject = encodeURIComponent(project)
+      const relative = normalised.replace(/^\.\//, '')
+      // 前缀不能省：面板的所有路由都挂在 ROUTE_PREFIX 下，写成 `/assets/raw`
+      // 会打到宿主的根路径上，得到一个和面板无关的 404。
+      if (/^\.\.\/assets\//.test(relative) || /^assets\//.test(relative)) {
+        const insideAssets = relative.replace(/^\.\.\//, '')
+        return ROUTE_PREFIX + '/assets/raw?project=' + encodedProject + '&path=' + encodeURIComponent(insideAssets)
+      }
+      return ROUTE_PREFIX + '/docs/image?project=' + encodedProject + '&path=' + encodeURIComponent(relative)
+    }
+
+    /**
      * 行内标记：`code`、**strong**、*em*、[text](url)，以及反斜杠转义。
      *
      * 逐字符扫描而不是用正则：未闭合的标记在这里天然退化成字面量（用户看到的是自己
      * 写的星号），不会像贪婪正则那样把后半段文字整段吃掉。
      */
-    function renderInline(source, keyPrefix, depth) {
+    function renderInline(source, keyPrefix, depth, project) {
       const text = typeof source === 'string' ? source : ''
       const level = typeof depth === 'number' ? depth : 0
       const prefix = typeof keyPrefix === 'string' ? keyPrefix : 'md'
+      // 渲染图片要拼 URL，拼 URL 要知道是哪个项目。它从 `renderMarkdown` 一路
+      // 传下来；不传时（错误提示、环境说明这些纯文字）图片降级成占位框，
+      // 反正那些地方本来也没有图片。
+      const ctxProject = typeof project === 'string' ? project : ''
       let seq = 0
       const nodes = []
       let buffer = ''
@@ -833,7 +1209,7 @@ window.__ModuleLoader__.load({
           const end = rest.indexOf('**', 2)
           if (end > 2) {
             flush()
-            const inner = renderInline(rest.slice(2, end), nextKey('b'), level + 1)
+            const inner = renderInline(rest.slice(2, end), nextKey('b'), level + 1, ctxProject)
             nodes.push(h('strong', { key: nextKey('sb') }, inner))
             index += end + 2
             continue
@@ -843,10 +1219,40 @@ window.__ModuleLoader__.load({
           const end = rest.indexOf('*', 1)
           if (end > 1) {
             flush()
-            const inner = renderInline(rest.slice(1, end), nextKey('i'), level + 1)
+            const inner = renderInline(rest.slice(1, end), nextKey('i'), level + 1, ctxProject)
             nodes.push(h('em', { key: nextKey('si') }, inner))
             index += end + 1
             continue
+          }
+        }
+        // 图片必须排在链接**前面**：`![]()` 和 `[]()` 只差开头一个 `!`，
+        // 先判链接的话 `!` 会被当成普通字符输出，然后剩下的 `[alt](src)`
+        // 被渲染成一个链接——用户看到的是一段带下划线的文字，不是图。
+        if (rest.charAt(0) === '!' && rest.slice(1, 2) === '[') {
+          const close = rest.indexOf(']', 2)
+          if (close > 1 && rest.charAt(close + 1) === '(') {
+            const end = rest.indexOf(')', close + 2)
+            if (end > close + 1) {
+              const alt = rest.slice(2, close).trim()
+              const src = rest.slice(close + 2, end).trim()
+              if (isSafeMarkdownUrl(src)) {
+                flush()
+                nodes.push(h('img', {
+                  key: nextKey('img'),
+                  className: 'cw-md-img',
+                  src: resolveDocImageUrl(src, ctxProject),
+                  alt: alt,
+                  title: alt === '' ? undefined : alt,
+                  loading: 'lazy',
+                }))
+                // `+=` 不能省成 `=`：`end` 是相对 `rest` 的偏移，而 `index`
+                // 相对整段 `text`。写成 `index = end + 1` 时，第二张图起
+                // index 会**倒退**（12 → 11），于是同一个位置被反复匹配、
+                // 永远走不到字符串末尾——整页渲染直接死循环吃满内存。
+                index += end + 1
+                continue
+              }
+            }
           }
         }
         if (rest.charAt(0) === '[') {
@@ -858,7 +1264,7 @@ window.__ModuleLoader__.load({
               const url = rest.slice(close + 2, end).trim()
               if (isSafeMarkdownUrl(url)) {
                 flush()
-                const inner = renderInline(label, nextKey('a'), level + 1)
+                const inner = renderInline(label, nextKey('a'), level + 1, ctxProject)
                 nodes.push(h('a', {
                   key: nextKey('sa'),
                   href: url,
@@ -1019,6 +1425,19 @@ window.__ModuleLoader__.load({
           continue
         }
 
+        // 独占一行的图片：`![alt](path)` 前后没有别的文字。
+        //
+        // 必须**先于**段落判断，否则它会被当成普通段落、走行内解析，
+        // 于是渲染出来的 `<img>` 被裹在 `<p>` 里，和 GDDKit 那套
+        // 「图片必须独占段落才能正确导出 PDF」的约定正好相反。
+        // 块内只有一个 `![]()` 时才算图片块；混排（`文字 ![]() 文字`）
+        // 仍然走段落 + 行内解析，那是另一回事。
+        if (IMAGE_LINE.test(line)) {
+          push(start, start + 1, 'image')
+          index = start + 1
+          continue
+        }
+
         if (/^\s{0,3}#{1,4}\s+/.test(line)) {
           push(start, start + 1, 'heading')
           index = start + 1
@@ -1162,11 +1581,46 @@ window.__ModuleLoader__.load({
      */
     function renderBlock(block, ctx) {
       const slugs = ctx === undefined || ctx === null || ctx.slugs === undefined ? null : ctx.slugs
+      const project = ctx === undefined || ctx === null || typeof ctx.project !== 'string' ? '' : ctx.project
       const key = 'md-b' + block.start
       const slice = block.source.split('\n')
       const prefix = kind => 'md-' + kind + block.start
 
       if (block.kind === 'blank') return null
+
+      // 独占一行的图片。`![]()` 的路径解析见 `resolveDocImageUrl`：
+      // 相对路径以 `game-design/` 为基准，`../assets/` 则指向游戏资源。
+      //
+      // 找不到文件时不渲染成空白：给一个带原路径的占位框。空白会让人以为
+      // 「图被删了」，而实际往往只是路径写错了一个字——把路径显示出来，
+      // 用户一眼就能对照修改。
+      if (block.kind === 'image') {
+        const parsed = parseImageLine(slice[0])
+        if (parsed === null) return null
+        const url = resolveDocImageUrl(parsed.src, project)
+        if (url === null) return null
+        return h('figure', { key: key, className: 'cw-md-figure' },
+          h('img', {
+            className: 'cw-md-img',
+            src: url,
+            alt: parsed.alt,
+            loading: 'lazy',
+            // 加载失败时把 `<img>` 换成占位框。React 里直接改 className 不生效，
+            // 所以用 state 会牵扯到整个渲染器；这里用一个最小的 DOM 操作：
+            // 记下失败状态，下一次渲染自然会走占位分支。
+            onError: event => {
+              const img = event.currentTarget
+              if (img === null || img === undefined) return
+              img.setAttribute('data-failed', '')
+              const parent = img.parentNode
+              if (parent !== null && parent !== undefined) parent.setAttribute('data-failed', '')
+            },
+          }),
+          parsed.alt === ''
+            ? null
+            : h('figcaption', null, parsed.alt),
+        )
+      }
 
       // 代码块：`slice[0]` 是开 fence，闭合时最后一行也是 fence。内容原样保留，
       // 不解析里面的任何标记——这正是代码块的意义。
@@ -1191,12 +1645,12 @@ window.__ModuleLoader__.load({
           slugs.set(base, count + 1)
           id = count === 0 ? base : base + '-' + (count + 1)
         }
-        return h('h' + match[1].length, { key: key, id: id === '' ? undefined : id }, renderInline(text, prefix('h')))
+        return h('h' + match[1].length, { key: key, id: id === '' ? undefined : id }, renderInline(text, prefix('h'), 0, project))
       }
 
       if (block.kind === 'quote') {
         const quoted = slice.map(line => line.replace(/^\s{0,3}>\s?/, ''))
-        return h('blockquote', { key: key }, renderInline(quoted.join(' '), prefix('q')))
+        return h('blockquote', { key: key }, renderInline(quoted.join(' '), prefix('q'), 0, project))
       }
 
       if (block.kind === 'list') {
@@ -1207,7 +1661,7 @@ window.__ModuleLoader__.load({
         })
         const tag = ordered ? 'ol' : 'ul'
         return h(tag, { key: key }, items.map((text, itemIndex) =>
-          h('li', { key: 'md-li' + block.start + '-' + itemIndex }, renderInline(text, 'md-li' + block.start + '-' + itemIndex))))
+          h('li', { key: 'md-li' + block.start + '-' + itemIndex }, renderInline(text, 'md-li' + block.start + '-' + itemIndex, 0, project))))
       }
 
       // 表格：`slice[0]` 表头、`slice[1]` 分隔行、其后是数据行。列数按表头算，
@@ -1223,7 +1677,7 @@ window.__ModuleLoader__.load({
         const cellOf = (tag, text, rowIndex, column) => h(tag, {
           key: 'md-' + tag + block.start + '-' + rowIndex + '-' + column,
           style: cellStyle(column),
-        }, renderInline(text, 'md-' + tag + block.start + '-' + rowIndex + '-' + column))
+        }, renderInline(text, 'md-' + tag + block.start + '-' + rowIndex + '-' + column, 0, project))
         return h('div', { key: key, className: 'cw-md-table-wrap' },
           h('table', null,
             h('thead', null,
@@ -1238,7 +1692,7 @@ window.__ModuleLoader__.load({
 
       // 段落：块边界已经把「吃到空行或下一个块级开头」做完了，这里整块就是一段。
       // 行间换行合成一个空格，是 markdown 的软换行。
-      return h('p', { key: key }, renderInline(slice.join(' '), prefix('p')))
+      return h('p', { key: key }, renderInline(slice.join(' '), prefix('p'), 0, project))
     }
 
     /**
@@ -1247,13 +1701,13 @@ window.__ModuleLoader__.load({
      * 单独暴露出来是给块级编辑器用的：编辑器要把每个块包进自己的可编辑容器，
      * 只能拿到元素数组自己拼，不能要一个已经包好的 `div.cw-md`。
      */
-    function renderMarkdownBlocks(text) {
+    function renderMarkdownBlocks(text, project) {
       const source = text.length > MARKDOWN_MAX_CHARS
         ? text.slice(0, MARKDOWN_MAX_CHARS) + '\n\n（内容过长，后面的部分没有渲染）'
         : text
       const nodes = []
       // 标题 id 的去重计数跨块共享，所以按文档顺序传同一个 Map。
-      const ctx = { slugs: new Map() }
+      const ctx = { slugs: new Map(), project: project }
       docBlocks(source).forEach(block => {
         const node = renderBlock(block, ctx)
         if (node !== null) nodes.push(node)
@@ -1263,13 +1717,19 @@ window.__ModuleLoader__.load({
 
     function renderMarkdown(text, extraProps) {
       const extra = extraProps || {}
+      // 渲染图片要知道是哪个项目（拼 `/assets/raw?project=` 用）。它不作为
+      // DOM 属性传下去——`project` 不是合法的 HTML attribute，写进 root 会
+      // 变成一个无意义的自定义属性，还会被 React 警告。单独取出来。
+      const project = typeof extra.project === 'string' ? extra.project : ''
+      const attrs = Object.assign({}, extra)
+      delete attrs.project
       // `cw-md` 始终在类名里：调用处只追加自己的类（例如 cw-err-hint 的外边距），
       // 不会因为传了 className 就把作用域样式整个顶掉。
-      const root = Object.assign({}, extra, {
-        className: extra.className === undefined ? 'cw-md' : 'cw-md ' + extra.className,
+      const root = Object.assign({}, attrs, {
+        className: attrs.className === undefined ? 'cw-md' : 'cw-md ' + attrs.className,
       })
       if (typeof text !== 'string' || text === '') return h('div', root)
-      return h('div', root, renderMarkdownBlocks(text))
+      return h('div', root, renderMarkdownBlocks(text, project))
     }
 
     // -----------------------------------------------------------------------
@@ -1430,7 +1890,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 标签页，按画出来的顺序；第一个也是默认停在的那一页。 */
-    const TABS = [['game', '游戏'], ['docs', '文档'], ['assets', '资源'], ['params', '参数']]
+    const TABS = [['game', '游戏'], ['docs', '文档'], ['assets', '资源'], ['scene', '场景'], ['params', '参数']]
     /** 游戏页「方向」下拉框的选项。 */
     const ORIENTATIONS = [['landscape', '横屏'], ['portrait', '竖屏']]
     /** 项目下拉框里「选择文件夹…」那一项的值：不会和任何真实路径撞上。 */
@@ -2390,10 +2850,15 @@ window.__ModuleLoader__.load({
                 ? h(ParamsPage, { key: state.project, state, onChanged: loadState })
                 : null,
               tab === 'assets'
-                ? h(AssetsPage, { key: state.project, state })
+                ? h(AssetsPage, { key: state.project, state, prompt: promptProps })
                 : null,
               tab === 'docs'
                 ? h(DocsPage, { key: state.project, state, prompt: promptProps })
+                : null,
+              // 场景页同样按项目重挂载：树和下拉框都只对一个项目成立，换项目不重挂
+              // 会把上一个项目的场景结构留在屏幕上。
+              tab === 'scene'
+                ? h(ScenePage, { key: state.project, state })
                 : null,
             )
             : null,
@@ -4182,142 +4647,861 @@ window.__ModuleLoader__.load({
     /** Root of the tree, relative to the project. */
     const ASSETS_ROOT = 'assets'
 
+    /**
+     * 资源页的筛选档位。
+     *
+     * 分档而不是按扩展名逐个数：侧栏里能放下的 chips 就那么几个，而用户
+     * 真正会问的是「图在哪」「脚本在哪」，不是「有几个 .prefab」。
+     * `other` 是兜底档，它的存在让「全部 = 各档之和」成立——否则没被
+     * 任何一档收走的文件会从界面上凭空消失。
+     */
+    const ASSET_FILTERS = [
+      { id: 'all', label: '全部', exts: null },
+      { id: 'image', label: '图片', exts: ['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.bmp', '.avif', '.svg', '.ico'] },
+      { id: 'scene', label: '场景', exts: ['.scene', '.prefab'] },
+      { id: 'script', label: '脚本', exts: ['.ts', '.js', '.json'] },
+      { id: 'other', label: '其他', exts: null },
+      // 按引用状态筛，不是按扩展名：这两档问的是「哪些文件在用 / 没人用」，
+      // 和上面四档是正交的两件事，所以单独放 chip 而不是塞进筛选逻辑里。
+      //
+      // 「已使用」收 `used` 和 `pathOnly` 两档。`pathOnly` 严格说没被 uuid 引用，
+      // 但它就在 `resources/` 下，运行时随时可能被 `resources.load()` 按路径加载
+      // ——在用户心里它显然属于「在用」，归到「未使用」会让他去删一张正在用的图。
+      // 没有 `.meta` 的文件两档都不进：它还没被 Cocos 导入，谈不上用没用。
+      { id: 'used', label: '已使用', exts: null },
+      { id: 'unused', label: '未使用', exts: null },
+    ]
+    /** 文件属于哪一档；`other` 是「谁都没收」的意思，不能靠 exts 判断。 */
+    function assetKindOf(entry) {
+      const ext = typeof entry.ext === 'string' ? entry.ext.toLowerCase() : ''
+      for (const filter of ASSET_FILTERS) {
+        if (filter.id === 'all' || filter.id === 'other' || filter.exts === null) continue
+        if (filter.exts.indexOf(ext) !== -1) return filter.id
+      }
+      return 'other'
+    }
+
+    /**
+     * 一个文件是否落在当前档位里。
+     *
+     * `used` / `unused` 不是扩展名档，要看 `usage`（path → 引用状态）才知道，
+     * 所以从外面传进来而不是在这里读 state：这个函数是模块级的，读不到页面状态。
+     * `usage` 为 null（还没拉到或拉失败）时这两档一个都不匹配——宁可显示空，
+     * 也不要把所有文件都塞进其中一档。
+     */
+    function matchesFilter(entry, filterId, usage) {
+      if (filterId === 'used') {
+        if (usage === null) return false
+        const kind = usage[entry.path]
+        return kind === 'used' || kind === 'pathOnly'
+      }
+      if (filterId === 'unused') return usage !== null && usage[entry.path] === 'unused'
+      return filterId === 'all' || assetKindOf(entry) === filterId
+    }
+
+    /**
+     * 详情栏里那句「这张图现在算什么」，替掉原来那行裸 uuid。
+     *
+     * 三档，和 `usage` 的三种状态一一对应，但说人话：
+     * - `unused` → 「没有被任何场景用到」。这句话是让人决定要不要删的，所以
+     *   必须能确定地这么说；扫描查的是 uuid 反查，结论可靠。
+     * - `pathOnly` → 明说「可能被代码按路径加载」。**不能**简化成「未使用」：
+     *   `resources/` 下的图正是游戏运行时 `resources.load` 的对象，标成没用
+     *   会让人去删一张正在用的图。
+     * - `used` → 「场景里用了 N 处」。N 是**不同文件数**，不是出现次数：
+     *   一个场景里同一个 uuid 写五遍仍然是「一处」。
+     *
+     * 没有计数时（旧数据或扫描失败）退回不带数字的说法，而不是显示「0 处」
+     * ——「0 处」和「未使用」是两句话，前者会让人以为查过了。
+     */
+    function usageLineOf(entry, usage, counts) {
+      if (usage === null) return '正在统计引用…'
+      const kind = usage[entry.path]
+      if (kind === 'used') {
+        const count = counts === null || counts === undefined ? undefined : counts[entry.path]
+        return typeof count === 'number' && count > 0
+          ? '场景里用了 ' + count + ' 处'
+          : '场景里有引用'
+      }
+      if (kind === 'pathOnly') return '没有场景引用，但可能被代码按路径加载'
+      if (kind === 'unused') return '没有被任何场景或预制体用到'
+      // 没有 .meta 的文件不在统计里（扫描只认有 .meta 的），这不是「未使用」，
+      // 是「还没被 Cocos 导入」——两种情况用户要做的事完全不同。
+      return entry.meta === undefined ? '还没有被 Cocos 导入，场景里引用不到它' : '正在统计引用…'
+    }
+
     /** The 资源 tab: an expandable tree plus a thumbnail pane. */
     function AssetsPage(props) {
       const project = props.state && props.state.project ? props.state.project : null
+      /**
+       * 宿主递进来的输入框能力。
+       *
+       * 这里必须写 `props.prompt` 而不能只写 `prompt`：后者在浏览器里会解析成
+       * `window.prompt`（内置弹窗函数），它既没有 `inputActions` 也没有
+       * `sessionId`，于是三级递送一路降级到剪贴板，用户点了按钮却发现输入框
+       * 还是空的。
+       */
+      const prompt = props.prompt === undefined || props.prompt === null ? {} : props.prompt
+      /**
+       * 输入框状态在组件顶层读。
+       *
+       * `prompt.useInput` / `prompt.useConversation` 都是 `useSyncExternalStore`，
+       * 只能在组件顶层调用：放进 `askAgent` 这种事件处理器会违反 hook 规则。
+       * 挂载期间这两个函数的身份稳定，所以下面的调用顺序不会在渲染之间变化。
+       */
+      const readInput = typeof prompt.useInput === 'function' ? prompt.useInput : null
+      const readConversation = typeof prompt.useConversation === 'function' ? prompt.useConversation : null
+      const phase = typeof readInput === 'function' ? readInput(selectPhase) : 'plain'
+      const draft = typeof readInput === 'function' ? readInput(selectDraft) : ''
+      const conversation = typeof readConversation === 'function' ? readConversation(selectConversation) : null
       const [dirs, setDirs] = useState({})
-      const [expanded, setExpanded] = useState({ [ASSETS_ROOT]: true })
       const [selected, setSelected] = useState(null)
+      /** 当前档位，`all` 表示不筛。 */
+      const [filter, setFilter] = useState('all')
+      /**
+       * 正在放大查看的图片；`null` 表示没开灯箱。
+       *
+       * 和 `selected` 分开：选中是「我要看它的路径/uuid」，放大是「我要看清
+       * 这张图」。双击放大时不该顺手改掉详情条里选中的东西。
+       */
+      const [zoom, setZoom] = useState(null)
+      /**
+       * 每个目录的导入状态：`{ busy, note, bad }`。
+       *
+       * 按目录分开记而不是一个全局的「上传中」：多文件拖进来时用户要知道
+       * 是哪个目录在收、哪个目录失败了，一个全局提示说不清这件事。
+       */
+      const [uploads, setUploads] = useState({})
+      /**
+       * 每个资源的引用状态：`{ [path]: 'used' | 'pathOnly' | 'unused' }`。
+       *
+       * 单独一份、独立加载：它是「这张图有没有人用」的答案，和目录列表是两件
+       * 事。拉不到就只是没有角标，不能因此让整页报错——资源页的主要用途是
+       * 看文件，角标是补充。
+       */
+      const [usage, setUsage] = useState(null)
+      /**
+       * 每个资源被几个文件引用：`{ [path]: number }`。
+       *
+       * 只给详情栏的「场景里用了 N 处」用。和 `usage` 分开的理由见 `loadUsage`。
+       */
+      const [usageCount, setUsageCount] = useState({})
+      /** 已发起过请求的目录：递归加载时同一个目录只能问一次。 */
+      const loaded = React.useRef({})
+      /** 每条横向滑动带的 DOM，用来算箭头和滚一屏。 */
+      const stripRefs = React.useRef({})
+      const rootRef = React.useRef(null)
+      /** 隐藏的文件选择器：虚线卡点它，用户选完文件走同一条上传路径。 */
+      const fileInputRef = React.useRef(null)
+      /** 点击虚线卡时记住是哪一节，选完文件才知道往哪放。 */
+      const pendingDirRef = React.useRef(null)
 
+      /**
+       * 加载一个目录，并把 listing 交回给调用者。
+       *
+       * 返回值是给递归用的：上一层要知道这个目录有哪些子目录，才决定往哪走。
+       * 状态里那份是给渲染用的，两者不能互相替代——状态要等下一次渲染才读得到。
+       */
       const loadDir = useCallback(async path => {
         setDirs(previous => Object.assign({}, previous, { [path]: { loading: true, listing: null, error: null } }))
         try {
           const suffix = project ? '&project=' + encodeURIComponent(project) : ''
           const listing = await api('/assets?path=' + encodeURIComponent(path) + suffix)
           setDirs(previous => Object.assign({}, previous, { [path]: { loading: false, listing, error: null } }))
+          return listing
         } catch (error) {
           setDirs(previous => Object.assign({}, previous, { [path]: { loading: false, listing: null, error } }))
+          return null
+        }
+      }, [project])
+
+      /**
+       * 从 assets/ 往下把所有目录铺开。
+       *
+       * 这一页不折叠：一眼看到全部资产，比「点开一层看一层」快得多，也正是
+       * 去掉左右两栏之后腾出来的地方该干的事。代价是请求数跟着目录数走，
+       * 所以每层限 4 个并发——深树里几十个目录一次打出去会被浏览器的同源
+       * 连接数排队，反而更慢。
+       */
+      const loadTree = useCallback(async (path, depth) => {
+        if (loaded.current[path] === true) return
+        loaded.current[path] = true
+        const listing = await loadDir(path)
+        if (listing === null || depth >= ASSET_MAX_DEPTH) return
+        const children = listing.entries.filter(entry => entry.kind === 'dir')
+        for (let index = 0; index < children.length; index += 4) {
+          await Promise.all(children.slice(index, index + 4).map(entry => loadTree(entry.path, depth + 1)))
+        }
+      }, [loadDir])
+
+      /**
+       * 拉一次引用统计，把结果摊成 `{ [path]: kind }`。
+       *
+       * 失败时静默留空：角标是补充信息，为它弹一条错误条会把「文件都看得到」
+       * 这件正事盖掉。用户点刷新会再试一次。
+       *
+       * 引用**次数**单独存一份 `usageCount`，不和 `usage` 合并成一个对象：
+       * `usage` 的形状（path → kind 字符串）已经被筛选逻辑和回归用例按值依赖，
+       * 把它改成对象要动三处调用点外加一个测试夹具，而次数只有详情栏一个
+       * 消费者。两份 state 各喂一个消费者，比一份 state 迁就两个形状便宜。
+       */
+      const loadUsage = useCallback(async () => {
+        try {
+          const suffix = project ? '?project=' + encodeURIComponent(project) : ''
+          const report = await api('/assets/usage' + suffix)
+          const map = {}
+          const counts = {}
+          for (const item of report.assets) {
+            map[item.path] = item.kind
+            if (typeof item.usedBy === 'number') counts[item.path] = item.usedBy
+          }
+          setUsage(map)
+          setUsageCount(counts)
+        } catch {
+          setUsage(null)
+          setUsageCount({})
         }
       }, [project])
 
       useEffect(() => {
-        loadDir(ASSETS_ROOT)
-      }, [loadDir])
+        loadTree(ASSETS_ROOT, 0)
+      }, [loadTree])
 
-      const toggle = useCallback(path => {
-        setExpanded(previous => {
-          const next = Object.assign({}, previous)
-          if (next[path]) {
-            delete next[path]
-          } else {
-            next[path] = true
-            const known = dirs[path]
-            if (known === undefined || known.listing === null) loadDir(path)
+      useEffect(() => {
+        loadUsage()
+      }, [loadUsage])
+
+      /** 刷新：连「已加载」一起清掉，否则递归会在第一层就原地返回。 */
+      const refresh = useCallback(() => {
+        loaded.current = {}
+        setDirs({})
+        setSelected(null)
+        loadTree(ASSETS_ROOT, 0)
+        loadUsage()
+      }, [loadTree, loadUsage])
+
+      /**
+       * 把一批文件传进一个目录，然后重读那一节。
+       *
+       * 逐文件发而不是打成一个包：失败要能逐文件说清楚（哪个名字被拒、为什么），
+       * 而一个多文件包失败时服务端只能整体拒绝，用户得自己猜是哪一个。
+       *
+       * 重名不覆盖：服务端会加 `-1` 后缀并回报 `renamed`，这里把改名如实说出来
+       * ——静默改名和静默覆盖一样糟，用户下次按原名找不到文件。
+       */
+      const uploadFiles = useCallback(async (dirPath, fileList) => {
+        const files = Array.prototype.slice.call(fileList || [])
+        if (files.length === 0) return
+        setUploads(previous => Object.assign({}, previous, { [dirPath]: { busy: true, note: '正在导入 ' + files.length + ' 个文件…', bad: false } }))
+        const renamed = []
+        const failed = []
+        let done = 0
+        for (const file of files) {
+          try {
+            const query = '?path=' + encodeURIComponent(dirPath)
+              + '&name=' + encodeURIComponent(file.name)
+              + (project ? '&project=' + encodeURIComponent(project) : '')
+            const written = await api('/assets/upload' + query, { method: 'POST', body: file })
+            if (written.renamed) renamed.push(file.name + ' → ' + written.name)
+            done += 1
+            setUploads(previous => Object.assign({}, previous, {
+              [dirPath]: { busy: true, note: '正在导入 ' + done + '/' + files.length + '…', bad: false },
+            }))
+          } catch (error) {
+            failed.push(file.name + '：' + (error && error.message ? error.message : String(error)))
           }
-          return next
-        })
-      }, [dirs, loadDir])
+        }
+        // 结果分三档：全成、部分成、全败。部分成功最容易被当成失败，要写清楚。
+        const bad = failed.length > 0
+        const parts = []
+        if (done > 0) parts.push('已导入 ' + done + ' 个')
+        if (renamed.length > 0) parts.push('重名改名：' + renamed.join('、'))
+        if (failed.length > 0) parts.push('失败 ' + failed.length + ' 个：' + failed.join('；'))
+        setUploads(previous => Object.assign({}, previous, { [dirPath]: { busy: false, note: parts.join('　'), bad } }))
+        // 只重读这一节：整棵树重来会把其它节的滚动位置一起清掉。
+        loaded.current[dirPath] = false
+        await loadDir(dirPath)
+        // 刚导进来的文件还没有 .meta，扫描会把它算成「未使用」——但更糟的是它
+        // 可能压根没被扫到。重扫一次，让角标反映的是磁盘现在的样子。
+        await loadUsage()
+      }, [project, loadDir, loadUsage])
 
-      /** One directory level, plus its expanded children. */
-      const renderDir = (path, depth) => {
+      /** 点虚线卡：记住目标目录，再开文件选择器。 */
+      const pickFiles = dirPath => {
+        pendingDirRef.current = dirPath
+        const input = fileInputRef.current
+        if (input === null) return
+        input.value = ''
+        input.click()
+      }
+
+      /**
+       * 详情栏里那句提示词，以及把它送进输入框的结果。
+       *
+       * `null` 表示还没点过；`{ status, text }` 是点过之后的状态，用来在按钮
+       * 旁边说清「填进去了」还是「复制好了，自己粘」——两种结果用户要做的事
+       * 完全不同，不能用同一句话糊过去。
+       */
+      const [ask, setAsk] = useState(null)
+
+      /**
+       * 把「用这张图」写成一句话，交给输入框。
+       *
+       * 复用 `deliverInstallPrompt` 的三级递送（setDraft → 请求初始化 → 剪贴板），
+       * 而不是自己往 textarea 里写：那段代码已经处理了「输入框里已有用户写的
+       * 东西时不许覆盖」和「提交中不许插字」两件事，重写一遍必然漏掉其中一条。
+       *
+       * 提示词里带的是**路径**不是 uuid：用户看得懂路径，能自己改；uuid 只有
+       * 机器认，写进去等于让人对着一串十六进制发呆。
+       */
+      const askAgent = useCallback(async entry => {
+        // 完整模版，可直接发送，也可改。
+        //
+        // 为什么不写死用途（「做关卡背景」之类）：同一张图可能是背景、图标、
+        // 粒子纹理或材质贴图，机器猜不准；猜错了 agent 会照着做错事，比不说更糟。
+        // 所以模版只给事实（路径），把用途交给 agent 先提方案、用户再确认。
+        //
+        // 为什么要求「先说明再动手」：资源挂错位置比孤儿更糟——看起来已用上，
+        // 反而没人再查。让 agent 先报计划，用户一眼就能看出它理解得对不对。
+        const text = '用 ' + entry.path + ' 。先说明你打算怎么用它、放在哪个场景的哪个节点，我确认后再动手。'
+        setAsk({ status: 'busy', text: text })
+        try {
+          const result = await deliverInstallPrompt({
+            text: text,
+            inputActions: prompt.inputActions,
+            phase: phase,
+            draft: draft,
+            requestDraftInitialization: requestInitializationOf(conversation, prompt.sessionId),
+            copy: copyText,
+          })
+          // `reason` 要一起存：`copied` 有「草稿里已有内容」和「宿主没有 setDraft」
+          // 两种来源，用户要采取的动作完全不同，只说「已复制」会让他以为是前者。
+          setAsk({ status: result.outcome, reason: result.reason, text: text })
+        } catch {
+          setAsk({ status: 'failed', reason: null, text: text })
+        }
+      }, [conversation, draft, phase, prompt])
+
+      /**
+       * 把「滚到哪一端」写回 section 的 data 属性，箭头靠它决定露不露面。
+       *
+       * 直接改 DOM 而不是走 state：一次滚动要同步十几条带子，每条都 setState
+       * 会把整页重渲染一遍，滚起来会卡。
+       */
+      const syncArrows = useCallback(path => {
+        const strip = stripRefs.current[path]
+        if (strip === null || strip === undefined) return
+        const section = strip.parentNode
+        if (section === null) return
+        const max = strip.scrollWidth - strip.clientWidth
+        // 内容没超出一屏：两个箭头都是噪音，整组藏掉。
+        if (max <= 1) {
+          section.setAttribute('data-fit', '')
+          return
+        }
+        section.removeAttribute('data-fit')
+        if (strip.scrollLeft <= 1) section.setAttribute('data-at-start', '')
+        else section.removeAttribute('data-at-start')
+        if (strip.scrollLeft >= max - 1) section.setAttribute('data-at-end', '')
+        else section.removeAttribute('data-at-end')
+      }, [])
+
+      const syncAllArrows = useCallback(() => {
+        for (const path of Object.keys(stripRefs.current)) syncArrows(path)
+      }, [syncArrows])
+
+      // 面板可以被拖宽，窗口不一定跟着 resize：观察自己的盒子而不是 window。
+      useEffect(() => {
+        const node = rootRef.current
+        if (node === null || typeof ResizeObserver === 'undefined') return undefined
+        const observer = new ResizeObserver(syncAllArrows)
+        observer.observe(node)
+        return () => observer.disconnect()
+      }, [syncAllArrows])
+
+      /** 滚一屏（留 80px 让用户知道停在哪），`dir` 为 -1/1。 */
+      const nudge = (path, dir) => {
+        const strip = stripRefs.current[path]
+        if (strip === null || strip === undefined) return
+        strip.scrollBy({ left: dir * Math.max(strip.clientWidth - 80, 120), behavior: 'smooth' })
+      }
+
+      /**
+       * 滚轮在横滑带上改成横滚。
+       *
+       * 三条都是实测踩出来的，不是防御性编程：
+       *   - `ctrlKey` 必须早退。Ctrl+滚轮是浏览器缩放，拦下来会让用户在这个
+       *     面板上永远放不大，而这恰恰是需要放大看缩略图的人最常做的事。
+       *   - `deltaMode` 要换算。Firefox 报的是行（1）或页（2），把 3 行当成
+       *     3px 会让滚轮看起来完全没反应。
+       *   - 滚完要临时关掉 `scroll-snap`。吸附会把小于半张卡的位移吸回原点，
+       *     实测请求 48px 弹回 0px，于是小幅滚动永远无效。
+       */
+      const onStripWheel = event => {
+        const strip = event.currentTarget
+        // Ctrl+滚轮留给浏览器缩放。
+        if (event.ctrlKey) return
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1
+        const delta = (Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit
+        if (delta === 0) return
+        // 已经到头了就把事件交还给页面，别把纵向滚动也吃掉。
+        const max = strip.scrollWidth - strip.clientWidth
+        if ((delta < 0 && strip.scrollLeft <= 0) || (delta > 0 && strip.scrollLeft >= max)) return
+        event.preventDefault()
+        strip.style.scrollSnapType = 'none'
+        strip.scrollLeft += delta
+        timers.clearTimeout(strip.__snapTimer)
+        strip.__snapTimer = timers.setTimeout(() => { strip.style.scrollSnapType = '' }, 180)
+      }
+
+      /**
+       * 一个目录一节：标题行 + 横向滑动带。
+       *
+       * 子目录不进带子，各占一节——带子里的卡片是「可以点、可以拖」的东西，
+       * 混进目录会让这两种动作都失去明确的含义。
+       */
+      /**
+       * 真正空的叶子目录收进末尾一行芯片，不再各占一节。
+       *
+       * 新项目 6 个目录里常常 5 个是空的，每个空目录画一整节（标题 28px +
+       * 虚线落点 96px + 间距）就是 620px——半屏花在 5 个一模一样的
+       * 「拖入或点此导入」上，有内容的那一节反而被挤到屏幕外。
+       *
+       * 收成一行 34px 之后，「哪些目录还能放东西」一眼看全，入口一个没少：
+       * 点击就地导入，拖拽落在芯片上。
+       *
+       * 每次渲染重建，不能提到组件外：它记录的是这一次渲染的目录状态。
+       */
+      const emptyDirs = []
+
+      const renderSection = (path, label) => {
         const entry = dirs[path]
+        const allFiles = entry !== undefined && entry.listing !== null
+          ? entry.listing.entries.filter(node => node.kind === 'file')
+          : []
+        // 筛选只作用在显示上：计数报的是这一节的全部文件，不是筛剩的。
+        // 「这个目录有 12 个文件、当前档位显示 3 个」比「这个目录有 3 个」
+        // 有用得多——后者会让人以为文件丢了。
+        const files = allFiles.filter(node => matchesFilter(node, filter, usage))
+        const children = entry !== undefined && entry.listing !== null
+          ? entry.listing.entries.filter(node => node.kind === 'dir')
+          : []
+        /**
+         * 筛选时整节藏掉，不再画「这个目录里没有符合当前筛选的文件」。
+         *
+         * 筛选的目的是聚焦：点「图片 1」应该只剩有图片的那一节，而不是滚过 6 个
+         * 空壳才找到它。空目录在「全部」档下保留——它是新文件的导入入口，
+         * 藏掉就没地方拖了；一旦选了具体档位，空目录本来也没有可匹配的东西。
+         *
+         * 注意只跳过**本节自己**，不能连子目录一起跳：根目录 assets 通常没有直接
+         * 文件，图片全在 textures/ 里，整棵子树一起 return 会让筛选结果一片空白。
+         */
+        const hideSelf = filter !== 'all' && files.length === 0
+        const upload = uploads[path]
         const rows = []
-        if (entry === undefined || (entry.loading && entry.listing === null)) {
-          rows.push(h('div', { key: path + ':loading', className: 'cw-empty', style: { paddingLeft: (depth * 14 + 18) + 'px' } }, '加载中…'))
-          return rows
-        }
-        if (entry.error !== null) {
-          rows.push(h('div', { key: path + ':error', style: { paddingLeft: (depth * 14 + 18) + 'px' } },
-            h(ErrorBar, { error: entry.error })))
-          return rows
-        }
-        const listing = entry.listing
-        if (listing.entries.length === 0) {
-          rows.push(h('div', { key: path + ':empty', className: 'cw-empty', style: { paddingLeft: (depth * 14 + 18) + 'px' } }, '（空目录）'))
-        }
-        for (const node of listing.entries) {
-          const isDir = node.kind === 'dir'
-          const open = isDir && expanded[node.path] === true
-          rows.push(h('div', {
-            key: node.path,
-            className: isDir ? 'cw-node cw-node-dir' : 'cw-node',
-            style: { paddingLeft: (depth * 14 + 6) + 'px' },
-            onClick: isDir
-              ? () => toggle(node.path)
-              : () => setSelected(node),
-            title: node.path,
+
+        /**
+         * 拖放判定。
+         *
+         * 落点用 `closest('.cw-asset-sec')` 反查，而不是逐节挂监听：节是嵌套的
+         * （子目录的节在父节里面），逐节挂会同时命中好几层。
+         *
+         * `dragleave` 有两个必须处理的边界：拖到子元素上时 `relatedTarget`
+         * 是那个子元素（不是离开本节，要忽略），拖出窗口时 `relatedTarget`
+         * 是 null（确实离开了，要清掉高亮）。只看前者会让高亮拖出窗口后卡住。
+         */
+        const dropProps = {
+          onDragOver: event => {
+            // 没有 files 的拖动（拖一段选中的文字）不该点亮整节。
+            if (!event.dataTransfer || Array.prototype.indexOf.call(event.dataTransfer.types || [], 'Files') === -1) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'copy'
+            event.currentTarget.setAttribute('data-drop', '')
           },
-          h('span', { className: 'cw-caret' }, isDir ? (open ? '▾' : '▸') : ''),
-          h('span', { className: 'cw-node-name' }, node.name),
-          node.meta !== undefined
-            ? h('span', { className: 'cw-tag' }, node.meta.importer)
+          onDragLeave: event => {
+            const next = event.relatedTarget
+            // 拖到本节内部的子元素上：还在本节里，高亮留着。
+            if (next !== null && next !== undefined && event.currentTarget.contains(next)) return
+            event.currentTarget.removeAttribute('data-drop')
+          },
+          onDrop: event => {
+            if (!event.dataTransfer) return
+            event.preventDefault()
+            event.currentTarget.removeAttribute('data-drop')
+            uploadFiles(path, event.dataTransfer.files)
+          },
+        }
+
+        // 真正空的叶子目录（没文件、没子目录）不进 rows，收进末尾那一行芯片。
+        // 空目录的导入入口仍然在：芯片本身就是落点，点击就地选文件。
+        // 有子目录的空目录照常画节——它下面还有东西，不是空壳。
+        //
+        // `loaded` 这层判断不能省：目录还在加载时 listing 是 null，文件和子目录
+        // 都是空数组，光看长度会把它当成空目录收进芯片行，加载完再跳回来。
+        const loaded = entry !== undefined && entry.listing !== null
+        if (loaded && allFiles.length === 0 && children.length === 0) {
+          // 只在「全部」档收集：选了具体档位时芯片不出现，否则筛选结果里
+          // 会多出一排和筛选无关的入口。
+          if (filter === 'all') emptyDirs.push({ path, label })
+          return rows
+        }
+
+        // 本节自己没有匹配项就只画子目录，标题行整块省掉（它下面什么也没有）。
+        // 子目录仍然照常递归——图片往往在 textures/ 里，根目录本身常常是空的。
+        if (!hideSelf) {
+          rows.push(h('div', Object.assign({ key: path, className: 'cw-asset-sec' }, dropProps),
+          h('div', { className: 'cw-asset-head' },
+            h('span', { className: 'cw-asset-dir', title: path }, label),
+            h('span', { className: 'cw-asset-n' },
+              entry === undefined || entry.loading
+                ? '…'
+                : filter === 'all' || files.length === allFiles.length
+                  ? String(allFiles.length)
+                  : files.length + '/' + allFiles.length),
+            // 空目录没有内容可翻页，箭头的位置让给导入入口：整节压成一行，
+            // 拖入靠整节高亮，点击靠这个按钮——两种入口都还在。
+            // 之前空目录是一整块虚线落点，7 个目录里 5 个是空的就把半屏吃掉了。
+            allFiles.length === 0
+              ? h('button', {
+                className: 'cw-asset-drop-hint',
+                type: 'button',
+                title: '导入文件到这个目录',
+                onClick: () => pickFiles(path),
+              }, '拖入或点此导入')
+              : h('span', { className: 'cw-asset-arrows' },
+                h('button', {
+                  className: 'cw-asset-arrow',
+                  type: 'button',
+                  'data-dir': '-1',
+                  title: '向左',
+                  onClick: () => nudge(path, -1),
+                }, '‹'),
+                h('button', {
+                  className: 'cw-asset-arrow',
+                  type: 'button',
+                  'data-dir': '1',
+                  title: '向右',
+                  onClick: () => nudge(path, 1),
+                }, '›'),
+              ),
+          ),
+          entry !== undefined && entry.error !== null
+            ? h('div', { style: { padding: '2px 2px 10px' } }, h(ErrorBar, { error: entry.error }))
             : null,
-          node.meta !== undefined
-            ? h('span', { className: 'cw-meta' }, node.meta.uuid.slice(0, 8))
-            : null,
-          node.kind === 'file'
-            ? h('span', { className: 'cw-node-size' }, formatBytes(node.size))
-            : null,
-          node.mtimeMs !== undefined
-            ? h('span', { className: 'cw-node-size' }, formatTime(node.mtimeMs))
+          upload === undefined
+            ? null
+            : h('div', { className: upload.bad ? 'cw-asset-note cw-asset-note-bad' : 'cw-asset-note' }, upload.note),
+          entry === undefined || entry.loading
+            ? h('div', { className: 'cw-empty', style: { padding: '4px 2px 12px' } }, '加载中…')
+            : allFiles.length === 0
+              // 空目录已经压成标题行里的一行提示，这里不再占一块：导入入口在标题行右侧，
+              // 拖放靠整节高亮。再画一块虚线落点等于把刚省下的高度又花回去。
+              ? null
+              : files.length === 0
+                // 目录里有文件，但当前档位一个都没有：这不是空目录，别说成空的。
+                ? h('div', { className: 'cw-empty', style: { padding: '4px 2px 12px' } }, '这个目录里没有符合当前筛选的文件。')
+                : h('div', {
+                  className: 'cw-asset-strip',
+                  ref: node => {
+                    if (node === null) delete stripRefs.current[path]
+                    else stripRefs.current[path] = node
+                  },
+                  onScroll: () => syncArrows(path),
+                  onWheel: onStripWheel,
+                }, files.map(node => renderCard(node)).concat([renderAddCard(path)])),
+          entry !== undefined && entry.listing !== null && entry.listing.truncated
+            ? h('div', { className: 'cw-empty', style: { padding: '0 2px 10px' } }, '目录过大，只列出了一部分。')
             : null,
           ))
-          if (isDir && open) rows.push(...renderDir(node.path, depth + 1))
         }
-        if (listing.truncated) {
-          rows.push(h('div', { key: path + ':truncated', className: 'cw-empty', style: { paddingLeft: (depth * 14 + 18) + 'px' } },
-            '目录过大，只列出了一部分。'))
-        }
+
+        for (const child of children) rows.push(...renderSection(child.path, child.name))
         return rows
       }
 
-      return h('div', { className: 'cw-split' },
-        h('div', { className: 'cw-split-tree' },
-          h('div', { className: 'cw-row', style: { padding: '0 0 8px' } },
-            h('span', { className: 'cw-hint' }, '项目 assets/（只读：不重命名、不删除、不导入）'),
-            h('span', { className: 'cw-spacer' }),
+      /**
+       * 带子末尾的虚线卡：导入入口。
+       *
+       * 和普通卡片刻意长得不一样——普通卡片是「点我看详情」，这张是「把文件放进来」。
+       * 用同一个样子会让用户双击着试，然后以为坏了。
+       */
+      const renderAddCard = path => h('button', {
+        key: path + '\u0000add',
+        className: 'cw-asset-add',
+        type: 'button',
+        title: '导入文件到这个目录',
+        onClick: () => pickFiles(path),
+      },
+        h('span', { className: 'cw-asset-add-plus' }, '+'),
+        h('span', {}, '导入'),
+      )
+
+      /** 一张卡片：缩略图（或扩展名占位）+ 名字 + 大小。 */
+      const renderCard = node => {
+        const isOn = selected !== null && selected.path === node.path
+        const isImage = isImageExtension(node.ext)
+        const isVector = typeof node.ext === 'string' && VECTOR_EXTENSIONS.indexOf(node.ext.toLowerCase()) !== -1
+        // 引用状态三分支：`unused` 打黄标、`used`/`pathOnly` 打绿标、其余不打。
+        //
+        // `pathOnly`（`resources/` 下、可能被 `resources.load` 按路径加载）算已使用：
+        // 它看着像没用，实际上常常正是游戏里动态加载的那张图，标成「未使用」会让
+        // 人去删一个正在用的文件。
+        //
+        // `usage` 还没拉到（null）或文件没有 `.meta`（扫描只认有 .meta 的）时不打标：
+        // 这时候「有没有被用」是未知，不是「没有」。标成未使用会误导人删文件。
+        const status = usage === null ? null : usage[node.path]
+        const unused = status === 'unused'
+        const used = status === 'used' || status === 'pathOnly'
+        return h('button', {
+          key: node.path,
+          className: (isOn ? 'cw-asset-card cw-asset-card-on' : 'cw-asset-card') + (unused ? ' cw-asset-card-unused' : ''),
+          type: 'button',
+          title: unused
+            ? node.path + '（没有被任何场景或预制体引用）'
+            : used ? node.path + '（已被引用）' : isImage ? node.path + '（双击放大）' : node.path,
+          // 卡片里要显示去掉扩展名的名字，但拖动/详情要的是完整名，存在 dataset 上。
+          'data-path': node.path,
+          'data-ext': node.ext === undefined ? '' : node.ext,
+          onClick: () => setSelected(isOn ? null : node),
+          // 只有图片才值得放大；双击非图片卡片不该弹出一个空白灯箱。
+          onDoubleClick: isImage ? () => setZoom(node) : undefined,
+          // 拖到设计文档里插图。自定义 MIME 带上面板前缀，文档页据此区分
+          // 「这是本面板的资源」和「这是从系统拖来的文件」——后者要复制进
+          // game-design/images/，前者只写相对路径引用，两者处理方式相反。
+          //
+          // 非图片不设 draggable：拖一个 .scene 进文档没有任何意义，
+          // 而可拖的卡片会在按下时产生一个拖拽阴影，让点选变迟钝。
+          draggable: isImage ? 'true' : undefined,
+          onDragStart: isImage
+            ? event => {
+              if (!event.dataTransfer) return
+              event.dataTransfer.effectAllowed = 'copy'
+              event.dataTransfer.setData(ASSET_DRAG_TYPE, node.path)
+              // 也写一份 text/plain：拖到面板外（例如输入框）时至少是个路径，
+              // 比什么都不发生强。
+              event.dataTransfer.setData('text/plain', node.path)
+            }
+            : undefined,
+        },
+          h('div', isVector ? { className: 'cw-asset-thumb', 'data-vector': '' } : { className: 'cw-asset-thumb' },
+            isImage
+              ? h('img', { src: rawAssetUrl(node.path, project), alt: node.name, loading: 'lazy' })
+              // 没有图可显示时给个类型名，否则空框看起来像加载失败。
+              : h('span', { className: 'cw-asset-glyph' },
+                node.ext === undefined ? '?' : node.ext.replace(/^\./, '').slice(0, 4)),
+            node.ext === undefined
+              ? null
+              : h('span', { className: 'cw-asset-ext' }, node.ext),
+            // 角标放缩略图右上角，和左下的扩展名角标对角，两个都不挡中间的图。
+            unused
+              ? h('span', { className: 'cw-asset-unused-badge' }, '未使用')
+              : used ? h('span', { className: 'cw-asset-used-badge' }, '已使用') : null,
+          ),
+          h('div', { className: 'cw-asset-body' },
+            h('span', { className: 'cw-asset-name' }, stripExtension(node.name)),
+            h('span', { className: 'cw-asset-sub' }, formatBytes(node.size)),
+          ),
+        )
+      }
+
+      const total = Object.keys(dirs).reduce((sum, path) => {
+        const entry = dirs[path]
+        if (entry === undefined || entry.listing === null) return sum
+        return sum + entry.listing.entries.filter(node => node.kind === 'file').length
+      }, 0)
+
+      /** 各档位各有几个文件，写在 chip 上。 */
+      const counts = {}
+      for (const item of ASSET_FILTERS) counts[item.id] = 0
+      for (const path of Object.keys(dirs)) {
+        const entry = dirs[path]
+        if (entry === undefined || entry.listing === null) continue
+        for (const node of entry.listing.entries) {
+          if (node.kind !== 'file') continue
+          counts.all += 1
+          // `used` / `unused` 单独数：它们和扩展名档是两套判定，不能用 assetKindOf。
+          // 没有 `.meta` 的文件不进这两档（扫描只认有 .meta 的），所以用 else-if
+          // 保证一个文件不会同时被数进两边。
+          if (usage !== null) {
+            const kind = usage[node.path]
+            if (kind === 'used' || kind === 'pathOnly') counts.used += 1
+            else if (kind === 'unused') counts.unused += 1
+          }
+          counts[assetKindOf(node)] += 1
+        }
+      }
+
+      return h('div', Object.assign({ className: 'cw-assets', ref: rootRef }, zoom === null ? {} : { 'data-lightbox': '' }),
+        h('div', { className: 'cw-row', style: { padding: '0 0 6px' } },
+          h('span', { className: 'cw-hint' },
+            '项目 assets/　' + total + ' 个文件　·　可拖入或点「+ 导入」'),
+          h('span', { className: 'cw-spacer' }),
+          h('button', { className: 'cw-btn cw-btn-sm', type: 'button', onClick: refresh }, '刷新'),
+        ),
+        // 空档位的 chip 也留着（置灰不可点）：chip 一个个消失会让这一行
+        // 在筛选时不停重排，用户点第二下会点到别的东西上。
+        h('div', { className: 'cw-asset-filters' },
+          ASSET_FILTERS.map(item => h('button', {
+            key: item.id,
+            className: filter === item.id ? 'cw-asset-chip cw-asset-chip-on' : 'cw-asset-chip',
+            type: 'button',
+            disabled: counts[item.id] === 0,
+            style: counts[item.id] === 0 ? { opacity: .35, cursor: 'default' } : undefined,
+            onClick: () => setFilter(item.id),
+          }, item.label + ' ' + counts[item.id])),
+        ),
+        // 一个隐藏的选择器服务所有节：点哪一节的虚线卡，`pendingDirRef`
+        // 就记住哪一节，选完文件从 `onChange` 走同一条上传路径。
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          multiple: true,
+          style: { display: 'none' },
+          onChange: event => {
+            const dirPath = pendingDirRef.current
+            pendingDirRef.current = null
+            if (dirPath === null) return
+            uploadFiles(dirPath, event.target.files)
+          },
+        }),
+        renderSection(ASSETS_ROOT, 'assets'),
+        // 空目录芯片行：一行换行排开，点就地导入、拖落在芯片上。
+        // 位置在根节之后、详情条之前——它是「还有哪些地方能放东西」的补充，
+        // 不是主内容，所以排在所有有内容的节下面。
+        emptyDirs.length === 0
+          ? null
+          : h('div', {
+            className: 'cw-asset-empty',
+            onDragOver: event => {
+              if (!event.dataTransfer || Array.prototype.indexOf.call(event.dataTransfer.types || [], 'Files') === -1) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = 'copy'
+            },
+          }, emptyDirs.map(item => h('button', {
+            key: item.path,
+            className: 'cw-asset-empty-chip',
+            type: 'button',
+            'data-path': item.path,
+            title: '导入文件到 ' + item.path,
+            onClick: () => pickFiles(item.path),
+            onDragOver: event => {
+              if (!event.dataTransfer || Array.prototype.indexOf.call(event.dataTransfer.types || [], 'Files') === -1) return
+              // 必须停在这里：不停的话 dragover 会冒泡到根节，整棵 assets 都亮起来，
+              // 用户以为文件会落到 assets 根而不是这个芯片上。
+              event.preventDefault()
+              event.stopPropagation()
+              event.dataTransfer.dropEffect = 'copy'
+              event.currentTarget.setAttribute('data-hot', '')
+            },
+            onDragLeave: event => {
+              const next = event.relatedTarget
+              if (next !== null && next !== undefined && event.currentTarget.contains(next)) return
+              event.currentTarget.removeAttribute('data-hot')
+            },
+            onDrop: event => {
+              if (!event.dataTransfer) return
+              event.preventDefault()
+              event.stopPropagation()
+              event.currentTarget.removeAttribute('data-hot')
+              uploadFiles(item.path, event.dataTransfer.files)
+            },
+          },
+          h('span', { className: 'cw-asset-empty-name' }, item.label),
+          h('span', { className: 'cw-asset-empty-plus' }, '+'),
+          ))),
+        selected === null
+          ? null
+          : h('div', { className: 'cw-asset-detail' },
+            h('div', { className: 'cw-asset-detail-main' },
+              h('span', { className: 'cw-asset-detail-name' }, selected.name),
+              h('span', { className: 'cw-asset-detail-meta' },
+                selected.path + '　' + formatBytes(selected.size)
+                  + (selected.meta !== undefined ? '　' + selected.meta.importer : '')),
+              // 引用次数顶掉原来那行裸 uuid。uuid 是排查问题的开发者凭据，
+              // 用户看到只会问「这是什么」；「用了 N 处」是他真正关心的答案，
+              // 而且它决定了下一句该不该劝他别再留着这张图。
+              h('span', { className: 'cw-asset-detail-meta' }, usageLineOf(selected, usage, usageCount)),
+            ),
+            // 图不能点进去用，那就把「用它」变成一句话递到输入框里。
+            // 只对图片显示：场景和脚本的用法没有通用说法，替用户编一句会误导。
+            selected.ext !== undefined && isImageExtension(selected.ext)
+              ? h('button', {
+                className: 'cw-btn cw-btn-sm',
+                type: 'button',
+                disabled: ask !== null && ask.status === 'busy',
+                onClick: () => { askAgent(selected) },
+              }, ask !== null && ask.status === 'busy' ? '正在填入…' : '让 AI 用这张图')
+              : null,
             h('button', {
               className: 'cw-btn cw-btn-sm',
               type: 'button',
-              onClick: () => {
-                setDirs({})
-                setExpanded({ [ASSETS_ROOT]: true })
-                loadDir(ASSETS_ROOT)
-              },
-            }, '刷新'),
+              onClick: () => setSelected(null),
+            }, '关闭'),
+            // 递送结果单独一行，不塞进按钮文字：按钮宽度会跳，而且「复制好了
+            // 自己粘」和「填进去了」要让用户做不同的事，得说清楚。
+            ask === null || ask.status === 'busy'
+              ? null
+              : h('span', { className: 'cw-asset-detail-meta' },
+                ask.status === 'applied'
+                  ? '已填进输入框，可以改完再发。'
+                  : ask.status === 'copied'
+                    // 三种降级原因分开说：用户要采取的动作不一样。
+                    ? ask.reason === 'draft-exists'
+                      ? '输入框里已有内容，没覆盖：提示词已复制，自行粘贴。'
+                      : ask.reason === 'busy'
+                        ? '正在发送中，没法插入：提示词已复制，等这条发完再粘贴。'
+                        : '宿主没有可写入的输入框：提示词已复制，自行粘贴。'
+                    : '没能写进输入框，也没能复制。'),
           ),
-          h('div', { className: 'cw-tree' }, renderDir(ASSETS_ROOT, 0)),
-        ),
-        h('div', { className: 'cw-split-preview' },
-          selected === null
-            ? h('div', { className: 'cw-empty' }, '选一个文件看详情；图片会显示缩略图。')
-            : h('div', null,
-              h('div', { className: 'cw-kv' },
-                h('span', { className: 'cw-kv-k' }, '名称'),
-                h('span', { className: 'cw-kv-v' }, selected.name),
-                h('span', { className: 'cw-kv-k' }, '路径'),
-                h('span', { className: 'cw-kv-v' }, selected.path),
-                h('span', { className: 'cw-kv-k' }, '大小'),
-                h('span', { className: 'cw-kv-v' }, formatBytes(selected.size)),
-                h('span', { className: 'cw-kv-k' }, '修改'),
-                h('span', { className: 'cw-kv-v' }, formatTime(selected.mtimeMs)),
-                selected.meta !== undefined
-                  ? h('span', { className: 'cw-kv-k' }, 'uuid')
-                  : null,
-                selected.meta !== undefined
-                  ? h('span', { className: 'cw-kv-v' }, selected.meta.uuid)
-                  : null,
-                selected.meta !== undefined
-                  ? h('span', { className: 'cw-kv-k' }, 'importer')
-                  : null,
-                selected.meta !== undefined
-                  ? h('span', { className: 'cw-kv-v' }, selected.meta.importer + (selected.meta.imported ? '（已导入）' : '（未导入）'))
-                  : null,
-              ),
-              isImageExtension(selected.ext)
-                ? h('img', { className: 'cw-thumb', src: rawAssetUrl(selected.path, project), alt: selected.name })
-                : null,
-            ),
+        // 灯箱放在最后：它是 fixed 定位，DOM 顺序只影响读屏顺序，
+        // 排在内容之后才符合「这是对当前内容的放大」这层关系。
+        zoom === null ? null : renderLightbox(zoom, project, () => setZoom(null)),
+      )
+    }
+
+    /**
+     * 双击放大的灯箱。
+     *
+     * 点背景、点关闭、按 Esc 都能退出。Esc 挂在自己的 `onKeyDown` 上而不是
+     * document 上：灯箱一出现就 `focus()` 到自身，键盘事件自然会先到这里，
+     * 不必和页面里别的 document 级快捷键抢。
+     *
+     * `project` 与 `close` 都由调用方传入：这里不在 `AssetsPage` 作用域内，
+     * 拿不到它的 state 和闭包。
+     */
+    function renderLightbox(node, project, close) {
+      return h('div', {
+        className: 'cw-lightbox',
+        // tabIndex 让它能接住键盘；-1 表示不进入 Tab 序列。
+        tabIndex: -1,
+        ref: element => {
+          if (element !== null && element !== undefined) element.focus()
+        },
+        onClick: event => {
+          // 点图片本身不关，点空白处才关：想凑近看细节时手一滑就关掉很恼人。
+          if (event.target === event.currentTarget) close()
+        },
+        onKeyDown: event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            close()
+          }
+        },
+      },
+        h('img', {
+          className: 'cw-lightbox-img',
+          src: rawAssetUrl(node.path, project),
+          alt: node.name,
+        }),
+        h('div', { className: 'cw-lightbox-bar' },
+          h('span', { className: 'cw-lightbox-name', title: node.path }, node.name),
+          h('span', { className: 'cw-lightbox-meta' }, formatBytes(node.size)),
+          h('button', {
+            className: 'cw-lightbox-close',
+            type: 'button',
+            title: '关闭（Esc）',
+            onClick: close,
+          }, '×'),
         ),
       )
     }
@@ -4424,6 +5608,10 @@ window.__ModuleLoader__.load({
       const [doc, setDoc] = useState(null)
       const [docError, setDocError] = useState(null)
       const [draft, setDraft] = useState('')
+      /** 拖放悬停在哪一块上；`null` 表示没在拖，或落在块外（按末尾处理）。 */
+      const [dropAt, setDropAt] = useState(null)
+      /** 拖放处理中（复制文件要等网络），期间忽略第二次拖入。 */
+      const [dropping, setDropping] = useState(false)
       const [saving, setSaving] = useState(false)
       const [saveError, setSaveError] = useState(null)
       const [notice, setNotice] = useState(null)
@@ -4675,7 +5863,7 @@ window.__ModuleLoader__.load({
        * 顺序从零开始走，复用同一个 Map 会让第二次渲染从上次留下的计数继续加，
        * id 变成 `-2`、`-3`……越刷越偏。
        */
-      const slugCtx = { slugs: new Map() }
+      const slugCtx = { slugs: new Map(), project: project }
 
       // 「是否正在编辑」的布尔形态。下面几个 effect 的依赖只能写它，不能写
       // `editing` 对象本身：`commitBlock` 每敲一个字都会换一个新对象，拿它当
@@ -4845,6 +6033,96 @@ window.__ModuleLoader__.load({
         setSelStart(Math.max(0, caret - target.charStart))
         setSelEnd(Math.max(0, caret - target.charStart))
       }, [blocks, draft, doc, remember, selected])
+
+      /**
+       * 把拖进文档的东西变成 markdown 图片行。
+       *
+       * 两种来源分开处理，这是整套联动的核心决定：
+       *
+       * - 从资源页拖来的卡片：图已经在 `assets/` 里，写一条相对路径**引用**。
+       *   不复制——游戏要打包的正是那一份，复制出来的副本改了不会同步。
+       * - 从系统拖来的文件：它不在项目里，不复制就是一条指不出文件的路径。
+       *   复制进 `game-design/images/` 再写 `images/xxx.png`。这类多半是
+       *   参考图、竞品截图，本来就不该进游戏包。
+       *
+       * 任何一项失败都不静默：失败的会汇总进 `notice`。
+       */
+      const insertDropped = useCallback(async (dataTransfer, afterIndex) => {
+        if (dataTransfer === null || dataTransfer === undefined) return
+        const markdowns = []
+        const failures = []
+
+        const assetPath = dataTransfer.getData(ASSET_DRAG_TYPE)
+        if (typeof assetPath === 'string' && assetPath !== '') {
+          // `assets/textures/hero.png` → `../assets/textures/hero.png`。
+          // 文档在 `game-design/` 里，上一层才是项目根。
+          const relative = assetPath.replace(/\\/g, '/')
+          markdowns.push('![' + imageAltFromPath(relative) + '](../' + relative + ')')
+        }
+
+        const files = dataTransfer.files === undefined || dataTransfer.files === null
+          ? []
+          : Array.prototype.slice.call(dataTransfer.files)
+        for (const file of files) {
+          // 只收图片：拖一个 .scene 进来写一条 `![](x.scene)` 只会得到一个破图。
+          if (file.type === undefined || file.type.indexOf('image/') !== 0) {
+            failures.push(file.name + '：不是图片')
+            continue
+          }
+          try {
+            const saved = await api('/docs/asset?project=' + encodeURIComponent(project) + '&name=' + encodeURIComponent(file.name), {
+              method: 'POST',
+              headers: { 'content-type': file.type },
+              body: file,
+            })
+            markdowns.push('![' + imageAltFromPath(saved.name) + '](' + saved.relativePath + ')')
+            // 重名退让过：告诉用户实际存成了什么，否则他会去找一个不存在的文件名。
+            if (saved.renamed === true) failures.push(file.name + '：同名已存在，存为 ' + saved.name)
+          } catch (error) {
+            failures.push(file.name + '：' + (error && error.message ? error.message : String(error)))
+          }
+        }
+
+        if (markdowns.length > 0) {
+          const next = insertImageMarkdown(draft, markdowns, afterIndex)
+          setDraft(next)
+          remember(selected, doc, next)
+        }
+        setNotice(failures.length === 0 ? null : failures.join('；'))
+      }, [draft, doc, project, remember, selected])
+
+      const onDocsDragOver = useCallback(event => {
+        if (!hasDroppablePayload(event.dataTransfer === undefined ? null : event.dataTransfer.types)) return
+        // 不 preventDefault 的话浏览器拒绝这次 drop，`onDrop` 根本不会触发。
+        event.preventDefault()
+        if (event.dataTransfer !== undefined && event.dataTransfer !== null) {
+          event.dataTransfer.dropEffect = 'copy'
+        }
+        setDropAt(dropSlotIndex(event.target))
+      }, [])
+
+      const onDocsDragLeave = useCallback(event => {
+        // 在块之间移动也会触发 dragleave。只有指针真的离开了整块区域
+        // （relatedTarget 不在 flow 里）才收掉高亮，否则高亮会一路闪。
+        const next = event.relatedTarget
+        if (next !== null && next !== undefined && flowRef.current !== null && flowRef.current !== undefined
+          && typeof flowRef.current.contains === 'function' && flowRef.current.contains(next)) return
+        setDropAt(null)
+      }, [])
+
+      const onDocsDrop = useCallback(async event => {
+        if (!hasDroppablePayload(event.dataTransfer === undefined ? null : event.dataTransfer.types)) return
+        event.preventDefault()
+        const afterIndex = dropSlotIndex(event.target)
+        setDropAt(null)
+        if (dropping) return
+        setDropping(true)
+        try {
+          await insertDropped(event.dataTransfer, afterIndex)
+        } finally {
+          setDropping(false)
+        }
+      }, [dropping, insertDropped])
 
       const save = useCallback(async () => {
         if (project === null || selected === null || doc === null || saving) return
@@ -5594,8 +6872,13 @@ window.__ModuleLoader__.load({
           // textarea，源码就是字符串，完全不经过浏览器的富文本管线。
           h('div', { className: 'cw-docs-body', ref: bodyRef },
             h('div', {
-              className: 'cw-docs-flow cw-md',
+              className: 'cw-docs-flow cw-md' + (dropAt !== null ? ' cw-docs-flow-drop' : ''),
               ref: flowRef,
+              // 图片拖放：从资源页拖卡片进来写相对路径引用，从系统拖文件进来
+              // 先复制到 game-design/images/ 再写路径。具体分流在 insertDropped。
+              onDragOver: onDocsDragOver,
+              onDragLeave: onDocsDragLeave,
+              onDrop: onDocsDrop,
               // 渲染态下的选区读法与原来的预览一致：渲染出来的是真 DOM，没有
               // textarea 的 selectionStart 可读，只能现读 window.getSelection()。
               //
@@ -5657,7 +6940,11 @@ window.__ModuleLoader__.load({
                       : block.kind === 'code' ? ' cw-docs-blockeditor-code'
                         : block.kind === 'list' ? ' cw-docs-blockeditor-list'
                           : ''
-                  return h('div', { key: 'blk-' + index, className: 'cw-docs-slot cw-docs-slot-editing' },
+                  return h('div', {
+                    key: 'blk-' + index,
+                    className: 'cw-docs-slot cw-docs-slot-editing' + (dropAt === index ? ' cw-docs-slot-drop' : ''),
+                    'data-docs-index': index,
+                  },
                     h('textarea', {
                       className: 'cw-docs-blockeditor' + kindClass,
                       ref: editorRef,
@@ -5716,13 +7003,15 @@ window.__ModuleLoader__.load({
                   // 用户就没法在段落之间插入新内容。
                   return h('div', {
                     key: 'blk-' + index,
-                    className: 'cw-docs-slot cw-docs-slot-blank',
+                    className: 'cw-docs-slot cw-docs-slot-blank' + (dropAt === index ? ' cw-docs-slot-drop' : ''),
+                    'data-docs-index': index,
                     onClick: () => startEditing(index, 0),
                   })
                 }
                 return h('div', {
                   key: 'blk-' + index,
-                  className: 'cw-docs-slot',
+                  className: 'cw-docs-slot' + (dropAt === index ? ' cw-docs-slot-drop' : ''),
+                  'data-docs-index': index,
                   onClick: event => {
                     // 点块内任何位置都进编辑态。`offset` 用 0（块首）还是块尾，
                     // 取决于点的是不是这一块的「空白区域」——但算字符偏移需要
@@ -5782,6 +7071,270 @@ window.__ModuleLoader__.load({
       // 菜单挂在最外层而不是列表里：列表有 `overflow: auto`，`position: fixed`
       // 的子元素在滚动容器里定位仍然是相对视口，但会被裁掉——放到外面最稳。
       return h('div', { className: 'cw-docs' }, left, right, menuNode)
+    }
+
+    // -----------------------------------------------------------------------
+    // 场景页：一棵只读的横向节点树（根在左，子节点往右展开）。
+    // -----------------------------------------------------------------------
+
+    /**
+     * 一个节点卡片 + 它右边那一列子节点。
+     *
+     * 递归渲染而不是像纵向树那样先摊平：横向展开时每张卡片自带整棵子树，
+     * 子树的垂直中点就是卡片的中点（靠 CSS 的 `align-items: center`），
+     * 折线才能接在卡片正中——摊平成一串行就没有「子树」这个概念了。
+     *
+     * `path` 是折叠状态用的 key（`r/0/2` 这种按索引拼出来的串），不显示。
+     */
+    function SceneBranch(props) {
+      const node = props.node
+      const project = props.project
+      const collapsedSet = props.collapsed
+      const onToggle = props.onToggle
+      const path = props.path
+
+      const name = typeof node.name === 'string' && node.name !== '' ? node.name : '(未命名)'
+      const inactive = node.active === false
+      const components = Array.isArray(node.components) ? node.components : []
+      // 先按「要不要画」筛一遍再截断。`rest` 必须从筛完的列表算：否则
+      // cc.UITransform 这类刻意不画的组件也会被算进「+N」，几乎每个 UI 节点都会
+      // 挂一个毫无意义的 +1，把真正多出来的组件淹掉。
+      const visible = components
+        .filter(component => component !== null && typeof component === 'object'
+          && typeof component.type === 'string'
+          && SCENE_QUIET_COMPONENTS.indexOf(component.type) === -1)
+      const shown = visible.slice(0, SCENE_MAX_ICONS)
+      const rest = visible.length - shown.length
+      // 服务端只给「有贴图的节点」带 thumbnail；没这个字段就是没有贴图，画个空框，
+      // 不要拿空串去拼 URL——那会请求到 /assets/raw?path= 然后挂一张破图。
+      const thumbnail = typeof node.thumbnail === 'string' && node.thumbnail !== '' ? node.thumbnail : null
+      const childList = (Array.isArray(node.children) ? node.children : [])
+        .filter(child => child !== null && typeof child === 'object')
+      const open = childList.length > 0 && !collapsedSet.has(path)
+
+      const card = h('div', {
+        className: 'cw-scene-card'
+          + (childList.length > 0 ? ' cw-scene-card-open' : '')
+          + (inactive ? ' cw-scene-off' : ''),
+        title: name + (inactive ? '（未激活，运行时不会出现在场景里）' : ''),
+        onClick: childList.length > 0 ? () => onToggle(path) : undefined,
+      },
+        h('div', { className: 'cw-scene-shot' },
+          thumbnail === null
+            ? h('span', { className: 'cw-scene-shot-none', 'aria-hidden': 'true' }, '□')
+            : h('img', {
+                src: rawAssetUrl(thumbnail, project),
+                alt: '',
+                loading: 'lazy',
+                draggable: false,
+              }),
+          // 折叠标记做成缩略图右下角的小角标：卡片本身只有 92px 宽，单独一行
+          // 放折叠箭头会再吃掉十几像素高度，而卡片的高度是要对齐折线的。
+          childList.length > 0
+            ? h('span', { className: 'cw-scene-fold' }, (open ? '▾ ' : '▸ ') + childList.length)
+            : null,
+        ),
+        h('div', { className: 'cw-scene-label' }, name),
+        shown.length === 0 && rest <= 0
+          ? null
+          : h('div', { className: 'cw-scene-icons' },
+              shown.map((component, index) => h('span', {
+                key: index,
+                className: 'cw-scene-icon' + (component.enabled === false ? ' cw-scene-off' : ''),
+                title: component.type + (component.enabled === false ? '（已禁用）' : ''),
+              }, sceneIconOf(component.type))),
+              rest > 0 ? h('span', { className: 'cw-scene-more' }, '+' + rest) : null),
+      )
+
+      if (!open) return h('div', { className: 'cw-scene-branch' }, card)
+
+      // 连线全部由 CSS 按「首/尾/独生子」自己挑画法，这里只给结构。
+      const kids = h('div', { className: 'cw-scene-kids' },
+        childList.map((child, index) => h('div', { key: index, className: 'cw-scene-kid' },
+          h(SceneBranch, {
+            node: child,
+            path: path + '/' + index,
+            project: project,
+            collapsed: collapsedSet,
+            onToggle: onToggle,
+          }))))
+
+      return h('div', { className: 'cw-scene-branch' }, card, kids)
+    }
+
+    /**
+     * 「场景」页。
+     *
+     * 数据来自 `GET /scene/list`（有哪些场景、上次看的是哪个）和
+     * `GET /scene/tree`（树）。服务端读的是磁盘上的 `.scene` 文件，不是编辑器
+     * 内存，所以这里显示的是**已经落盘**的结构：agent 改完没保存时看不到，页顶的
+     * mtime 就是用来分辨这件事的（保存过，时间就变了）。
+     *
+     * 只读是设计决定，不是没做完：一旦能编辑，就会有人用它编辑，然后发现改出来的
+     * 和编辑器不一致。要改场景就让 agent 改。
+     */
+    function ScenePage(props) {
+      const project = props.state && props.state.project ? props.state.project : null
+
+      const [listing, setListing] = useState(null)
+      const [listError, setListError] = useState(null)
+      const [selected, setSelected] = useState(null)
+      const [tree, setTree] = useState(null)
+      const [treeError, setTreeError] = useState(null)
+      const [loading, setLoading] = useState(false)
+      /** 折叠起来的节点（key 是摊平时拼出来的路径）。默认全展开。 */
+      const [collapsed, setCollapsed] = useState(() => new Set())
+      /** 「重新读取」按钮按一次加一，用来强制再取一次树。 */
+      const [reloadSeq, setReloadSeq] = useState(0)
+      /**
+       * 列表只用来做「第一次进页面该显示哪个场景」的种子。
+       *
+       * 必须是 ref 而不是 state：种子只能在列表第一次到达时生效一次，之后用户
+       * 选了什么就是什么。写成 state 的话，每次列表对象变化都会把用户的选择
+       * 覆盖回服务端记着的那个。
+       */
+      const seeded = React.useRef(false)
+
+      useEffect(() => {
+        if (project === null) return undefined
+        let alive = true
+        setListing(null)
+        setListError(null)
+        api('/scene/list?project=' + encodeURIComponent(project))
+          .then(data => { if (alive) setListing(data) })
+          .catch(error => { if (alive) setListError(error) })
+        return () => { alive = false }
+      }, [project])
+
+      // 种子：优先用服务端记着的那个（刷新页面后还在），没有就退到列表第一个——
+      // 打开页面就有东西看，比先逼用户选一次再显示要好。
+      useEffect(() => {
+        if (listing === null || seeded.current) return
+        seeded.current = true
+        const remembered = typeof listing.selected === 'string' ? listing.selected : null
+        const first = Array.isArray(listing.scenes) && listing.scenes.length > 0 ? listing.scenes[0].path : null
+        setSelected(remembered !== null ? remembered : first)
+      }, [listing])
+
+      useEffect(() => {
+        if (project === null || selected === null) {
+          setTree(null)
+          return undefined
+        }
+        let alive = true
+        setLoading(true)
+        setTreeError(null)
+        api('/scene/tree?project=' + encodeURIComponent(project) + '&path=' + encodeURIComponent(selected))
+          .then(data => {
+            if (!alive) return
+            setTree(data)
+            setLoading(false)
+          })
+          .catch(error => {
+            if (!alive) return
+            setTreeError(error)
+            setLoading(false)
+          })
+        return () => { alive = false }
+      }, [project, selected, reloadSeq])
+
+      const pick = useCallback(next => {
+        if (typeof next !== 'string' || next === '') return
+        setSelected(next)
+        // 换场景时把折叠状态清掉：新场景的节点路径和旧的对不上，留着只会让人
+        // 看到几处莫名其妙收起来的子树。
+        setCollapsed(new Set())
+        // 记住选中项交给服务端：它按工作区存，刷新页面后还在（验收第 7 条）。
+        // 记不住不影响这一次查看，所以失败不弹错，下一次打开退回第一个场景。
+        api('/scene/select?project=' + encodeURIComponent(project), { method: 'POST', body: { path: next } })
+          .catch(() => {})
+      }, [project])
+
+      const toggle = useCallback(key => {
+        setCollapsed(previous => {
+          const next = new Set(previous)
+          if (next.has(key)) next.delete(key)
+          else next.add(key)
+          return next
+        })
+      }, [])
+
+      const roots = tree !== null && Array.isArray(tree.roots) ? tree.roots : []
+
+      if (project === null) {
+        return h('div', { className: 'cw-docs-empty' },
+          h('div', { className: 'cw-empty' }, '还没有选择项目。先在「游戏」页选一个 Cocos 项目。'))
+      }
+
+      if (listError !== null) {
+        return h('div', { className: 'cw-docs-empty' }, h(ErrorBar, { error: listError }))
+      }
+
+      if (listing === null) {
+        return h('div', { className: 'cw-docs-empty' }, h('div', { className: 'cw-empty' }, '加载中…'))
+      }
+
+      const scenes = Array.isArray(listing.scenes) ? listing.scenes : []
+
+      if (scenes.length === 0) {
+        return h('div', { className: 'cw-docs-empty' },
+          h('div', { className: 'cw-empty' }, '这个项目的 assets/ 里还没有 .scene 文件。让 agent 建一个场景，或先在 Cocos Creator 里新建再回来。'))
+      }
+
+      const bar = h('div', { className: 'cw-scene-bar' },
+        h('label', { className: 'cw-label', style: { minWidth: 'auto' } }, '场景',
+          h('select', {
+            className: 'cw-select',
+            value: selected === null ? '' : selected,
+            'aria-label': '场景',
+            onChange: event => pick(event.target.value),
+          }, scenes.map(entry => h('option', {
+            key: entry.path,
+            value: entry.path,
+            title: entry.path,
+          }, entry.dir === '' ? entry.name : entry.dir + '/' + entry.name)))),
+        tree === null
+          ? null
+          : h('span', {
+              className: 'cw-scene-meta',
+              title: tree.path + ' · ' + formatBytes(tree.sizeBytes),
+            }, formatMtime(tree.mtimeMs) + ' · ' + tree.nodeCount + ' 个节点'),
+        h('button', {
+          className: 'cw-btn cw-btn-sm',
+          type: 'button',
+          disabled: loading,
+          onClick: () => setReloadSeq(seq => seq + 1),
+          // 悬浮说明为什么需要这个按钮：读的是磁盘，编辑器里改了没保存就看不到。
+          title: '重新读一遍文件。编辑器里改了但没保存的改动，这里看不到。',
+        }, loading ? '读取中…' : '重新读取'),
+      )
+
+      let body
+      if (treeError !== null) {
+        body = h(ErrorBar, { error: treeError })
+      } else if (tree === null) {
+        body = h('div', { className: 'cw-empty' }, '加载中…')
+      } else if (roots.length === 0) {
+        body = h('div', { className: 'cw-empty' }, '这个场景还没有节点。')
+      } else {
+        body = h('div', { className: 'cw-scene-canvas' },
+          h('div', { className: 'cw-scene-forest' },
+            roots.map((root, index) => h(SceneBranch, {
+              key: index,
+              node: root,
+              path: 'r/' + index,
+              project: project,
+              collapsed: collapsed,
+              onToggle: toggle,
+            }))))
+        if (tree.truncated === true) {
+          body = h('div', null,
+            body,
+            h('div', { className: 'cw-empty' }, '节点太多，只显示了前 ' + tree.nodeCount + ' 个。'))
+        }
+      }
+
+      return h('div', { className: 'cw-scene' }, bar, body)
     }
 
     // -----------------------------------------------------------------------

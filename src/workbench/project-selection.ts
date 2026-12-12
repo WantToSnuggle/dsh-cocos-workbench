@@ -87,6 +87,48 @@ export function selectedProjects(): string[] {
 }
 
 /**
+ * 场景页当前看的是哪个场景。
+ *
+ * 键是「工作区 + 项目」而不是只有工作区：场景路径是项目内的相对路径，
+ * 同一个工作区换项目之后 `assets/Main.scene` 指的是另一个文件，只按工作区
+ * 记会把上一个项目的场景名带过来。
+ *
+ * 与项目选择一样是内存表，不落盘：它是「这一轮在看哪个场景」，重启后回到
+ * 「列表里的第一个」才是对的。刷新页面不影响它，所以验收里那条「刷新后
+ * 仍然保留」靠的就是这里。
+ */
+const sceneSelections = new Map<string, string>()
+
+/** 组合出场景选择的键。项目路径为空时用空串，与 {@link PROCESS_SCOPE} 同义。 */
+function sceneKey(key: string, projectPath: string | null | undefined): string {
+  return `${key}\u0000${projectPath ?? ''}`
+}
+
+/**
+ * 读一个工作区（某个项目）记着的场景。
+ *
+ * @param key — 已归一化的工作区键；`undefined` 表示解析不出来，用进程那一格。
+ * @param projectPath — 项目绝对路径；省略时用进程那一格。
+ */
+export function sceneSelectionOf(key: string | undefined, projectPath: string | null | undefined): string | undefined {
+  return sceneSelections.get(sceneKey(key ?? PROCESS_SCOPE, projectPath))
+}
+
+/** 记下「这个工作区在这个项目里看的是哪个场景」。 */
+export function rememberSceneSelection(
+  key: string | undefined,
+  projectPath: string | null | undefined,
+  scenePath: string,
+): void {
+  sceneSelections.set(sceneKey(key ?? PROCESS_SCOPE, projectPath), scenePath)
+}
+
+/** 忘掉所有场景选择。测试用；生产路径上没有调用点。 */
+export function forgetAllSceneSelections(): void {
+  sceneSelections.clear()
+}
+
+/**
  * 一个会话属于哪个工作区。
  *
  * 与 `routes-tools.ts` 的 `workspaceOfSession()` 同一套判据，但这里只要键、不要原因：

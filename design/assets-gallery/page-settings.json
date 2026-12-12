@@ -1,0 +1,22 @@
+{
+  "screens": {
+    "assets-panel.html": {
+      "original": {
+        "kind": "dshplugin",
+        "size": "1280x800"
+      }
+    },
+    "assets-gallery-v2.html": {
+      "original": {
+        "kind": "dshplugin",
+        "size": "1280x800"
+      }
+    }
+  },
+  "devices": [
+    "1280x800",
+    "575x900",
+    "320x700"
+  ],
+  "format": "dsh-design-studio/page-settings@1"
+}

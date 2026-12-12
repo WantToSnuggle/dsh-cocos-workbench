@@ -33,9 +33,15 @@ function check(label, ok, detail) {
 /**
  * 从源码里切出一个函数的完整文本。
  *
- * 花括号计数跳过字符串与注释。正则字面量不单独识别——这些函数里的 `{`、`}` 在正则
- * 中都成对出现（`{0,3}`、`{1,4}`、`{3,}`），净增量是零；万一哪天不对，`new Function`
- * 编译会直接报语法错，不会静默通过。
+ * 花括号计数跳过字符串、注释和**正则字面量**。
+ *
+ * 正则必须单独识别：`raw.replace(/\\/g, '/')` 里那个正则含一个反斜杠，
+ * 不认正则的话会被当成「字符串开始」，于是后面所有的引号配对全部错位，
+ * 花括号计数提前归零、函数被截断成半截——报出来是一个语焉不详的
+ * `SyntaxError: Unexpected token ')'`，离真正的原因隔了十万八千里。
+ *
+ * 判定「`/` 是正则开头还是除号」用的是前一个有效字符：`)`、`]`、标识符、
+ * 数字之后的 `/` 是除号，其余（`(`、`,`、`=`、`:`、`return` 之后等）是正则。
  */
 function extractFunction(name) {
   const head = source.indexOf(`function ${name}(`)
@@ -43,6 +49,10 @@ function extractFunction(name) {
   const start = source.indexOf('{', source.indexOf(')', head))
   let depth = 0
   let state = 'code'
+  /** 上一个非空白字符，用来判断 `/` 是正则还是除号。 */
+  let prev = ''
+  /** 正则字面量里的字符类 `[...]` 内，`/` 不结束正则。 */
+  let inClass = false
   for (let i = start; i < source.length; i++) {
     const ch = source[i]
     const next = source[i + 1]
@@ -51,17 +61,30 @@ function extractFunction(name) {
       else if (ch === '"') state = 'double'
       else if (ch === '/' && next === '/') state = 'line'
       else if (ch === '/' && next === '*') state = 'block'
-      else if (ch === '{') depth++
+      else if (ch === '/' && !/[)\]A-Za-z0-9_$]/.test(prev)) {
+        state = 'regex'
+        inClass = false
+        continue
+      } else if (ch === '{') depth++
       else if (ch === '}') {
         depth--
         if (depth === 0) return source.slice(head, i + 1)
       }
+      if (ch.trim() !== '') prev = ch
     } else if (state === 'string') {
       if (ch === '\\') i++
       else if (ch === "'") state = 'code'
     } else if (state === 'double') {
       if (ch === '\\') i++
       else if (ch === '"') state = 'code'
+    } else if (state === 'regex') {
+      if (ch === '\\') i++
+      else if (ch === '[') inClass = true
+      else if (ch === ']') inClass = false
+      else if (ch === '/' && !inClass) {
+        state = 'code'
+        prev = '/'
+      }
     } else if (state === 'line') {
       if (ch === '\n') state = 'code'
     } else if (state === 'block') {
@@ -92,6 +115,13 @@ const sandbox = new Function(
   [
     'const MARKDOWN_MAX_CHARS = 20000',
     'const MARKDOWN_MAX_DEPTH = 8',
+    // 图片：`docBlocks` 用 IMAGE_LINE 判「这一行是独占一行的图片」，
+    // 漏抽就是 `ReferenceError: IMAGE_LINE is not defined`。这几个都是
+    // client.js 里的模块级 const，extractFunction 抽不到，只能照抄一份。
+    "const IMAGE_LINE = /^\\s*!\\[[^\\]\\n]*\\]\\([^)\\n]*\\)\\s*$/",
+    'const ROUTE_PREFIX = "/plugins/dsh-cocos-workbench"',
+    extractFunction('parseImageLine'),
+    extractFunction('resolveDocImageUrl'),
     extractFunction('isSafeMarkdownUrl'),
     extractFunction('renderInline'),
     extractFunction('isMarkdownBlockStart'),
@@ -110,11 +140,11 @@ const sandbox = new Function(
     extractFunction('renderBlock'),
     extractFunction('renderMarkdownBlocks'),
     extractFunction('renderMarkdown'),
-    'return { renderMarkdown, renderMarkdownBlocks, docBlocks, splitTableRow, isTableDelimiterRow, isTableStart, tableAlign }',
+    'return { renderMarkdown, renderMarkdownBlocks, docBlocks, splitTableRow, isTableDelimiterRow, isTableStart, tableAlign, resolveDocImageUrl, ROUTE_PREFIX }',
   ].join('\n'),
 )(makeH())
 
-const { renderMarkdown, splitTableRow, isTableDelimiterRow, isTableStart, tableAlign } = sandbox
+const { renderMarkdown, splitTableRow, isTableDelimiterRow, isTableStart, tableAlign, resolveDocImageUrl, ROUTE_PREFIX } = sandbox
 
 /** 深度优先找第一个满足条件的节点。 */
 function find(node, predicate) {
@@ -386,6 +416,118 @@ check(
     }
   })(),
   '6000+ 行',
+)
+
+// ---------------------------------------------------------------------------
+// 图片：独占一行的 `![](path)` 必须渲染成 <img>，且路径按来源分流。
+// ---------------------------------------------------------------------------
+
+check(
+  '独占一行的图片渲染成 img，不是段落也不是链接',
+  (() => {
+    const tree = renderMarkdown('![hero](../assets/textures/hero.png)')
+    const img = find(tree, isTag('img'))
+    if (img === null) return false
+    // 关键：不能同时还是个链接。`!` 分支若排在 `[` 之后，
+    // 这里会拿到一个 <a> 而不是 <img>。
+    return find(tree, isTag('a')) === null && img.props.src !== undefined
+  })(),
+  '![hero](...)',
+)
+
+check(
+  '图片在 figure 里（独占段落），不在 p 里',
+  (() => {
+    const tree = renderMarkdown('![hero](images/a.png)')
+    return find(tree, isTag('figure')) !== null && find(tree, isTag('p')) === null
+  })(),
+  'GDDKit 约定：图片独占段落才能正确导出 PDF',
+)
+
+check(
+  'alt 从方括号里取',
+  (() => {
+    const img = find(renderMarkdown('![战斗循环](images/a.png)'), isTag('img'))
+    return img !== null && img.props.alt === '战斗循环'
+  })(),
+  '中文 alt',
+)
+
+check(
+  '正文里的图片（不独占一行）仍走行内分支',
+  (() => {
+    const tree = renderMarkdown('前文 ![x](images/a.png) 后文')
+    const img = find(tree, isTag('img'))
+    // 行内图片必须在段落里，且前后文字都还在。
+    return img !== null && find(tree, isTag('p')) !== null
+  })(),
+  '行内 ![]() 不该吞掉整段',
+)
+
+check(
+  '同一行两个图片不会贪心成一个',
+  (() => {
+    const tree = renderMarkdown('![a](x.png) ![b](y.png)')
+    return findAll(tree, isTag('img')).length === 2
+  })(),
+  'IMAGE_LINE 用 [^\\]\\n]* 而不是 .*',
+)
+
+check(
+  '没有图片的普通段落不受影响',
+  (() => {
+    const tree = renderMarkdown('这一段没有图片，但有 [链接](https://example.com)。')
+    return find(tree, isTag('img')) === null && find(tree, isTag('a')) !== null
+  })(),
+  '负控：别把链接也当图片',
+)
+
+check(
+  'resolveDocImageUrl：assets 路径走 /assets/raw',
+  (() => {
+    const url = resolveDocImageUrl('../assets/textures/hero.png', 'P')
+    return url !== null && url.indexOf('/assets/raw') >= 0 && url.indexOf('path=assets%2Ftextures%2Fhero.png') >= 0
+  })(),
+  '../assets/ → assets/raw',
+)
+
+check(
+  'resolveDocImageUrl：本地图走 /docs/image',
+  (() => {
+    const url = resolveDocImageUrl('images/hero.png', 'P')
+    return url !== null && url.indexOf('/docs/image') >= 0
+  })(),
+  'images/ → docs/image',
+)
+
+check(
+  'resolveDocImageUrl：http 与 data 原样放行',
+  (() => {
+    return resolveDocImageUrl('https://x.test/a.png', 'P') === 'https://x.test/a.png'
+      && resolveDocImageUrl('data:image/png;base64,AA', 'P') === 'data:image/png;base64,AA'
+  })(),
+  '外链不代理',
+)
+
+check(
+  'resolveDocImageUrl：空路径返回 null',
+  (() => resolveDocImageUrl('   ', 'P') === null && resolveDocImageUrl(undefined, 'P') === null)(),
+  '不产出 `src=""`（浏览器会去请求当前页）',
+)
+
+check(
+  '所有生成的 URL 都带 ROUTE_PREFIX',
+  (() => {
+    // 少了前缀会打到宿主根路径，得到一个和面板无关的 404——前端看起来
+    // 就是「图加载不出来」，但和图片本身毫无关系。
+    const urls = [
+      resolveDocImageUrl('images/a.png', 'P'),
+      resolveDocImageUrl('../assets/a.png', 'P'),
+      resolveDocImageUrl('assets/a.png', 'P'),
+    ]
+    return urls.every(url => url === null || url.indexOf(ROUTE_PREFIX + '/') === 0)
+  })(),
+  '三个分支都不能漏前缀',
 )
 
 // ---------------------------------------------------------------------------

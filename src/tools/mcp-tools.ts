@@ -176,9 +176,14 @@ const statusTool = defineTool({
     }
     const service = getMcpService()
     const action = args.action ?? 'status'
-    // 工作区隔离：不带 `project` 时，只认本工作区记着的那个项目，绝不落到进程级默认值。
+    // 工作区隔离：与 `cocos_mcp_list` / `cocos_mcp_call` 走同一套解析——
+    // 显式 `project` > 本工作区记着的项目 > 配置文件里的显式默认。
+    //
+    // 这里曾经写成「有工作区才解析、否则一律 undefined」，于是没有 `exec.agent`
+    // 的调用（手工 Context 起插件的验证脚本、旧壳）即使插件配置了 `projectPath`
+    // 也会被判成「没选项目」，`action: 'start'` 直接失败。
     const workspace = workspaceKeyOfAgent(exec.agent)
-    const target = args.project ?? (workspace === undefined ? undefined : selectionOf(workspace) ?? undefined)
+    const target = resolveProjectPath(args.project, workspace)
 
     try {
       if (action === 'stop') {

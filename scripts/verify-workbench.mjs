@@ -573,11 +573,11 @@ try {
       && clientBundle.includes("const GUIDE_DESC ="),
     `TAB_TITLE=${/const TAB_TITLE = '([^']+)'/.exec(clientBundle)?.[1] ?? 'missing'}, GUIDE_DESC present=${clientBundle.includes('const GUIDE_DESC =')}`)
 
-  // 标签行的顺序是「游戏」「资源」「文档」「参数」（`TABS`），默认停在「游戏」。
-  const tabLabels = ["'游戏'", "'资源'", "'文档'", "'参数'"].filter(label => clientBundle.includes(label))
-  const tabOrder = clientBundle.includes("const TABS = [['game', '游戏'], ['docs', '文档'], ['assets', '资源'], ['params', '参数']]")
-  check('§10.2 the panel renders all four tab labels, in the order 游戏, 文档, 资源, 参数',
-    tabLabels.length === 4 && tabOrder, `found ${tabLabels.join(', ') || 'none'} order=${tabOrder}`)
+  // 标签行的顺序是「游戏」「文档」「资源」「场景」「参数」（`TABS`），默认停在「游戏」。
+  const tabLabels = ["'游戏'", "'文档'", "'资源'", "'场景'", "'参数'"].filter(label => clientBundle.includes(label))
+  const tabOrder = clientBundle.includes("const TABS = [['game', '游戏'], ['docs', '文档'], ['assets', '资源'], ['scene', '场景'], ['params', '参数']]")
+  check('§10.2 the panel renders all five tab labels, in the order 游戏, 文档, 资源, 场景, 参数',
+    tabLabels.length === 5 && tabOrder, `found ${tabLabels.join(', ') || 'none'} order=${tabOrder}`)
 
   // Negative controls: remove each new registration from a copy of the real
   // bundle and require the matching predicate to flip false. This proves each
@@ -1156,9 +1156,10 @@ Fiber.prototype.effect = function patchedEffect(execute, label) {
 }
 // One path per group, in registration order: state, project (two routes, one
 // group — either collision fails the group), run, settings, assets, docs (two
-// routes, one group), tools (two routes, one group). A group added to
-// `installWorkbenchRoutes` without a line here would make the "every group
-// failed" assertion below test something weaker than its name.
+// routes, one group), tools (two routes, one group), scene (three routes, one
+// group). A group added to `installWorkbenchRoutes` without a line here would
+// make the "every group failed" assertion below test something weaker than its
+// name.
 for (const path of [
   `${ROUTE_PREFIX}/state`,
   `${ROUTE_PREFIX}/projects`,
@@ -1167,6 +1168,7 @@ for (const path of [
   `${ROUTE_PREFIX}/assets`,
   `${ROUTE_PREFIX}/docs`,
   `${ROUTE_PREFIX}/tools`,
+  `${ROUTE_PREFIX}/scene/list`,
 ]) {
   FAILING_PATHS.add(path)
 }

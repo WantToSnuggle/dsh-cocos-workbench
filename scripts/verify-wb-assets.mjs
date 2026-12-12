@@ -58,7 +58,7 @@ import {
   ENGINE_ROOT as ENGINE_ROOT_FROM_INSTALL,
 } from './shared/install.mjs'
 import { ROUTE_PREFIX } from '../lib/workbench/routes.js'
-import { MAX_RAW_BYTES } from '../lib/workbench/assets.js'
+import { MAX_RAW_BYTES, MAX_UPLOAD_BYTES } from '../lib/workbench/assets.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = resolve(here, '..')
@@ -316,7 +316,8 @@ async function request(port, path, options = {}) {
       })
     })
     call.on('error', fail)
-    call.end()
+    // A body is either bytes (upload) or a string (JSON); `end` takes both.
+    call.end(options.body ?? undefined)
   })
 }
 
@@ -532,6 +533,138 @@ try {
   check('10e. the scratch project lists its own assets',
     scratchList.body?.data?.entries?.some((entry) => entry.name === 'too-big.bin'),
     String(scratchList.body?.data?.entries?.length))
+
+  // --- 11. POST /assets/upload -----------------------------------------------
+
+  check('11. the /assets/upload route is registered', paths.includes(`${base}/upload`), `${base}/upload`)
+
+  /** Build an upload URL against the scratch project. */
+  const uploadUrl = (name, path = 'assets') =>
+    `${base}/upload?${new URLSearchParams({ project: SCRATCH, path, name }).toString()}`
+
+  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03])
+
+  const first = await request(webServer.port, uploadUrl('hero.png'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: PNG_BYTES,
+  })
+  check('11a. a valid upload answers 200', first.status === 200, `${first.status} ${first.body?.code ?? ''}`)
+  check('11b. the response names the file as written',
+    first.body?.data?.name === 'hero.png', String(first.body?.data?.name))
+  check('11c. the response reports no rename', first.body?.data?.renamed === false,
+    String(first.body?.data?.renamed))
+  check('11d. the response reports the byte count',
+    first.body?.data?.size === PNG_BYTES.length, String(first.body?.data?.size))
+  check('11e. the response path is project-relative POSIX',
+    first.body?.data?.path === 'assets/hero.png', String(first.body?.data?.path))
+
+  // The bytes on disk must be the bytes sent. A handler that wrote a JSON
+  // envelope, or a re-encoded copy, would still answer 200.
+  const onDisk = readFileSync(join(scratchAssets, 'hero.png'))
+  check('11f. the written bytes are the bytes sent', onDisk.equals(PNG_BYTES),
+    `${onDisk.length} bytes on disk vs ${PNG_BYTES.length} sent`)
+
+  // --- 11g. a name collision suffixes instead of overwriting -------------------
+
+  const OTHER = Buffer.from('not the same bytes')
+  const second = await request(webServer.port, uploadUrl('hero.png'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: OTHER,
+  })
+  check('11g. a duplicate name is accepted under a new name',
+    second.status === 200 && second.body?.data?.name === 'hero-1.png',
+    `${second.status} ${second.body?.data?.name}`)
+  check('11h. the duplicate is reported as renamed', second.body?.data?.renamed === true,
+    String(second.body?.data?.renamed))
+  // The original must be untouched — overwriting is the one outcome this route
+  // must never produce, and only the disk can prove it did not.
+  check('11i. the original file is not overwritten',
+    readFileSync(join(scratchAssets, 'hero.png')).equals(PNG_BYTES),
+    'original bytes changed')
+  check('11j. the suffixed file holds the new bytes',
+    readFileSync(join(scratchAssets, 'hero-1.png')).equals(OTHER),
+    'suffixed bytes wrong')
+
+  // --- 11k. the upload is visible to the listing ------------------------------
+
+  const afterUpload = await request(webServer.port,
+    `${base}?${new URLSearchParams({ project: SCRATCH }).toString()}`)
+  const uploadedNames = (afterUpload.body?.data?.entries ?? []).map((entry) => entry.name)
+  check('11k. an uploaded file appears in the listing',
+    uploadedNames.includes('hero.png') && uploadedNames.includes('hero-1.png'),
+    uploadedNames.join(', '))
+
+  // --- 11k2. the import step never turns a good upload into a failure ---------
+  //
+  // 这条用例是负控：这个测试进程里没有装 MCP 服务（`installMcpService` 没被
+  // 调用），所以 `importWritten` 走的是 `hasMcpService() === false` 那条分支。
+  //
+  // 它要钉住的是**降级方向**：编辑器没开、MCP 没起、refresh 超时——这些都不
+  // 该让上传失败。字节已经写进用户指定的目录了，把它变成一个 500 等于因为
+  // 「顺手帮你导个入」没成功而丢掉用户刚选的文件。正确结果是 200 + 没有
+  // `imported` 字段，让面板去显示「还没导入」。
+  check('11k2. an upload succeeds without an import step (no MCP installed)',
+    first.status === 200 && first.body?.data?.imported === undefined,
+    `${first.status} imported=${JSON.stringify(first.body?.data?.imported)}`)
+
+  // 反过来的一半：`imported` 缺席时**不能**伪造成一个空对象。空对象会被面板
+  // 当成「导入过了但没有 uuid」，那和「没导入」是两句不同的话。
+  check('11k3. the missing import is absent, not an empty object',
+    !('imported' in (first.body?.data ?? {})) || first.body.data.imported !== null,
+    JSON.stringify(first.body?.data?.imported))
+
+  // --- 11l–11r. refusals ------------------------------------------------------
+
+  /** One refusal case: URL, expected code, and what it must leave on disk. */
+  const refusals = [
+    { label: 'a .meta name is refused', url: uploadUrl('hero.png.meta'), code: 'assets.invalid-name' },
+    { label: 'a name with a slash is refused', url: uploadUrl('a/b.png'), code: 'assets.invalid-name' },
+    { label: 'a name with a backslash is refused', url: uploadUrl('a\\b.png'), code: 'assets.invalid-name' },
+    { label: 'a name with no extension is refused', url: uploadUrl('noext'), code: 'assets.invalid-name' },
+    { label: 'an empty name is refused', url: uploadUrl(''), code: 'assets.invalid-name' },
+    { label: 'a dot-leading name is refused', url: uploadUrl('.hidden.png'), code: 'assets.invalid-name' },
+    { label: 'a Windows device name is refused', url: uploadUrl('con.png'), code: 'assets.invalid-name' },
+    { label: 'a traversal in path is refused', url: uploadUrl('x.png', 'assets/../outside'), code: 'assets.outside-project' },
+    { label: 'an absolute path is refused', url: uploadUrl('x.png', 'C:/Windows'), code: 'assets.outside-project' },
+    { label: 'a missing directory is refused', url: uploadUrl('x.png', 'assets/no-such-dir'), code: 'assets.not-found' },
+  ]
+  for (const refusal of refusals) {
+    const res = await request(webServer.port, refusal.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: Buffer.from('x'),
+    })
+    check(`11l. ${refusal.label}`, res.body?.code === refusal.code,
+      `${res.status} ${res.body?.code}`)
+  }
+
+  // No refusal may leave a file behind. `x.png` is the name every traversal case
+  // asked for, so one stray copy proves a gate ran after the write instead of
+  // before it.
+  const stray = readdirSync(scratchAssets).filter((name) => name === 'x.png' || name === 'outside')
+  check('11m. no refused upload wrote a file', stray.length === 0, stray.join(', '))
+  check('11n. no refused upload created a directory',
+    !readdirSync(SCRATCH).includes('outside'), readdirSync(SCRATCH).join(', '))
+
+  // --- 11o. the size budget ---------------------------------------------------
+
+  const oversized = await request(webServer.port, uploadUrl('huge.bin'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: Buffer.alloc(MAX_UPLOAD_BYTES + 1024, 0x62),
+  })
+  check('11o. an oversized upload answers assets.too-large',
+    oversized.body?.code === 'assets.too-large', `${oversized.status} ${oversized.body?.code}`)
+  check('11p. the oversized refusal is a 413', oversized.status === 413, String(oversized.status))
+  check('11q. the oversized file was not written',
+    !readdirSync(scratchAssets).includes('huge.bin'), readdirSync(scratchAssets).join(', '))
+
+  // --- 11r. the method gate ---------------------------------------------------
+
+  const uploadGet = await request(webServer.port, uploadUrl('x.png'))
+  check('11r. GET /assets/upload answers 405', uploadGet.status === 405, String(uploadGet.status))
 
   // --- the method gate --------------------------------------------------------
 

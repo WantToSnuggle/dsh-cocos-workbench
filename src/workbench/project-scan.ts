@@ -180,6 +180,14 @@ function creatorVerdict(parsed: Record<string, unknown>): ProjectVerdict & { ver
     return { ok: false, reason: 'not a Cocos project (no creator.version string)' }
   }
 
+  // `"unknow"` is Cocos Creator's own placeholder (spelled that way by the
+  // engine, not a typo here) for a `package.json` it scaffolded but never
+  // opened as a project. This repo carries exactly that value, and without this
+  // check it lists itself as a Cocos project and then shows an empty `assets/`.
+  if (version.trim().toLowerCase() === 'unknow') {
+    return { ok: false, reason: 'not a Cocos project (creator.version is the "unknow" placeholder)' }
+  }
+
   return { ok: true, version }
 }
 

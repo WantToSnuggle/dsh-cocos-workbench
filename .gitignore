@@ -2,6 +2,7 @@ node_modules/
 lib/
 .dsh-verify/
 .qa-artifacts/
+design/assets-gallery/shots/
 .qa-rel/
 *.tsbuildinfo
 *.tgz
@@ -9,6 +10,14 @@ lib/
 .agent-teams/
 .agents/
 .verify-t*/
+# Cocos 工程的运行产物。本仓库不是 Cocos 工程，但 cocos-cli 一旦把工作区当成工程
+# 打开过，就会在这里落下 temp/ 和 library/；不忽略的话它们会被误当成源码提交。
+temp/
+library/
+# 拖拽上传探测时留下的临时文件。
+.dsh-drop/
+# dsh CLI 起 Electron 时 crashpad 写的报错日志，不是源码。
+debug.log
 
 # CodeGraph 默认按目录名跳过 build/，但 src/build 是本仓库的源码（构建管理器与传输层），
 # 不是构建产物。这条取反是 CodeGraph 文档指定的 opt-in，把它拉回索引；对 git 是空操作。
