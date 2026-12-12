@@ -317,6 +317,28 @@ check('14d. a .meta whose importer is not "image" never becomes a thumbnail',
   !JSON.stringify(thumb).includes(SCRIPT_META.uuid),
   JSON.stringify(thumb).slice(0, 160))
 
+// 索引缓存：面板每切一次场景就请求一次树，不缓存的话每次都要把 assets/ 下的
+// .meta 全读一遍（实测 2000 个约 1 秒），切场景看起来像「点了没反应」。
+//
+// 断的是行为而不是耗时——耗时断言在快机器上会偶然通过。做法：把 hero 的 .meta
+// 换成另一个 uuid，缓存命中时树里仍是旧路径；带 fresh 再读，立刻变成新路径。
+const swappedMeta = { ...HERO_META, uuid: 'ec5517d3-0000-4000-8000-0000000000ff' }
+writeFileSync(join(assetsDir, 'textures', 'hero.png.meta'), JSON.stringify(swappedMeta, null, 2))
+const cachedRead = readSceneTree({ projectRoot: SCRATCH, path: 'assets/Thumb.scene' })
+const cachedHero = cachedRead.roots.find((node) => node.name === 'Hero')
+check('14f. a warm read reuses the index instead of rescanning every .meta',
+  cachedHero !== undefined && cachedHero.thumbnail === 'assets/textures/hero.png',
+  JSON.stringify(cachedHero === undefined ? null : cachedHero.thumbnail))
+
+const freshRead = readSceneTree({ projectRoot: SCRATCH, path: 'assets/Thumb.scene', fresh: true })
+const freshHero = freshRead.roots.find((node) => node.name === 'Hero')
+check('14g. fresh:true rebuilds the index so a replaced .meta shows up at once',
+  freshHero !== undefined && freshHero.thumbnail === undefined,
+  JSON.stringify(freshHero === undefined ? null : freshHero.thumbnail))
+
+// 还原，后面的用例还要用原 uuid。
+writeFileSync(join(assetsDir, 'textures', 'hero.png.meta'), JSON.stringify(HERO_META, null, 2))
+
 check('14e. a scene with no cc.Sprite pays nothing for the scan',
   // Main.scene 里一个 cc.Sprite 都没有，索引不该建；行为上表现为没有 thumbnail 字段。
   !JSON.stringify(main).includes('"thumbnail"'),

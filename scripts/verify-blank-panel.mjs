@@ -3176,6 +3176,12 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     const after = reload === undefined ? tree : await clickAndSettle(reload, rendered)
     const later = rendered.fetchStub.calls.filter((call) => call.indexOf('/scene/tree') !== -1).length
     check('L.19 pressing it fetches the tree again', later === before + 1, before + ' → ' + later)
+    // 「重新读取」要的是磁盘现在的样子，所以那一次请求得绕过服务端的缩略图
+    // 索引缓存；但切场景时不该绕过——缓存正是为了切场景快。
+    const reloadCall = rendered.fetchStub.calls.filter((call) => call.indexOf('/scene/tree') !== -1).pop()
+    check('L.19b a reload asks the server to rebuild its index, a plain read does not',
+      String(reloadCall).indexOf('fresh=1') !== -1,
+      String(reloadCall))
     check('L.20 it explains why it exists: unsaved editor changes are invisible',
       reload !== undefined && String(reload.props.title).indexOf('没保存') !== -1,
       reload === undefined ? 'no button' : JSON.stringify(reload.props.title))

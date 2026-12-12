@@ -10,6 +10,9 @@ design/assets-gallery/shots/
 .agent-teams/
 .agents/
 .verify-t*/
+# 验证脚本在 test-projects/ 下自建的临时 Cocos 工程：正常跑完会自己删掉，
+# 中途被打断会留下来。它们是生成物，不是源码。
+test-projects/
 # Cocos 工程的运行产物。本仓库不是 Cocos 工程，但 cocos-cli 一旦把工作区当成工程
 # 打开过，就会在这里落下 temp/ 和 library/；不忽略的话它们会被误当成源码提交。
 temp/

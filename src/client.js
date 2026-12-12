@@ -4895,7 +4895,13 @@ window.__ModuleLoader__.load({
         setUploads(previous => Object.assign({}, previous, { [dirPath]: { busy: true, note: '正在导入 ' + files.length + ' 个文件…', bad: false } }))
         const renamed = []
         const failed = []
+        // 写进 assets/ 不等于变成资源：uuid 由编辑器的资源库写在 .meta 里，
+        // 没有 .meta 的文件场景引用不到。服务端把这件事报成 written.imported
+        // 缺失（不是错误——字节确实落盘了），面板必须把它说出来，否则用户看到
+        // 「已导入 1 个」就去场景里找，找不到。
+        const notImported = []
         let done = 0
+        let imported = 0
         for (const file of files) {
           try {
             const query = '?path=' + encodeURIComponent(dirPath)
@@ -4903,6 +4909,8 @@ window.__ModuleLoader__.load({
               + (project ? '&project=' + encodeURIComponent(project) : '')
             const written = await api('/assets/upload' + query, { method: 'POST', body: file })
             if (written.renamed) renamed.push(file.name + ' → ' + written.name)
+            if (written.imported === undefined) notImported.push(written.name)
+            else imported += 1
             done += 1
             setUploads(previous => Object.assign({}, previous, {
               [dirPath]: { busy: true, note: '正在导入 ' + done + '/' + files.length + '…', bad: false },
@@ -4911,11 +4919,16 @@ window.__ModuleLoader__.load({
             failed.push(file.name + '：' + (error && error.message ? error.message : String(error)))
           }
         }
-        // 结果分三档：全成、部分成、全败。部分成功最容易被当成失败，要写清楚。
+        // 部分成功最容易被当成失败，要写清楚。
         const bad = failed.length > 0
         const parts = []
-        if (done > 0) parts.push('已导入 ' + done + ' 个')
-        if (renamed.length > 0) parts.push('重名改名：' + renamed.join('、'))
+        // 「复制了文件」和「成了资源」是两件事，必须分开说：Cocos 没在运行时
+        // .meta 不会生成，文件此刻在场景里引用不到——但也没有失败，重开编辑器
+        // 就会导入。只报「已导入 N 个」会让人去场景里找一个还不存在的资源。
+        if (imported > 0) parts.push('已导入 ' + imported + ' 个')
+        if (notImported.length > 0) {
+          parts.push('已复制但还没被 Cocos 导入 ' + notImported.length + ' 个（编辑器没在运行？）：' + notImported.join('、'))
+        }
         if (failed.length > 0) parts.push('失败 ' + failed.length + ' 个：' + failed.join('；'))
         setUploads(previous => Object.assign({}, previous, { [dirPath]: { busy: false, note: parts.join('　'), bad } }))
         // 只重读这一节：整棵树重来会把其它节的滚动位置一起清掉。
@@ -7187,6 +7200,14 @@ window.__ModuleLoader__.load({
       /** 「重新读取」按钮按一次加一，用来强制再取一次树。 */
       const [reloadSeq, setReloadSeq] = useState(0)
       /**
+       * 这一次请求要不要绕过服务端的缩略图索引缓存。
+       *
+       * 用 ref 而不是 state：它只对紧接着的那一次请求有意义，不需要触发渲染。
+       * 服务端的索引有十秒的过期时间，正常浏览够用；但「重新读取」按下去就是
+       * 要磁盘现在的样子——刚换过贴图却还是旧缩略图，这个按钮就白按了。
+       */
+      const forceFresh = React.useRef(false)
+      /**
        * 列表只用来做「第一次进页面该显示哪个场景」的种子。
        *
        * 必须是 ref 而不是 state：种子只能在列表第一次到达时生效一次，之后用户
@@ -7224,7 +7245,10 @@ window.__ModuleLoader__.load({
         let alive = true
         setLoading(true)
         setTreeError(null)
-        api('/scene/tree?project=' + encodeURIComponent(project) + '&path=' + encodeURIComponent(selected))
+        // 读一次就清掉：只有「重新读取」那一次要绕过缓存，切场景时照常走缓存。
+        const fresh = forceFresh.current ? '&fresh=1' : ''
+        forceFresh.current = false
+        api('/scene/tree?project=' + encodeURIComponent(project) + '&path=' + encodeURIComponent(selected) + fresh)
           .then(data => {
             if (!alive) return
             setTree(data)
@@ -7303,7 +7327,10 @@ window.__ModuleLoader__.load({
           className: 'cw-btn cw-btn-sm',
           type: 'button',
           disabled: loading,
-          onClick: () => setReloadSeq(seq => seq + 1),
+          onClick: () => {
+            forceFresh.current = true
+            setReloadSeq(seq => seq + 1)
+          },
           // 悬浮说明为什么需要这个按钮：读的是磁盘，编辑器里改了没保存就看不到。
           title: '重新读一遍文件。编辑器里改了但没保存的改动，这里看不到。',
         }, loading ? '读取中…' : '重新读取'),

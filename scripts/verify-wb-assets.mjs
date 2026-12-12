@@ -463,6 +463,24 @@ try {
     String(raw.headers['content-length']))
   check('7e. the raw body is revalidated, not stored',
     raw.headers['cache-control'] === 'no-cache', String(raw.headers['cache-control']))
+  // 面板与宿主同源，而 agent 往 assets/ 里写文件是常态。少了 nosniff，一个
+  // 落进 assets/ 的 .html 被直接导航就会以宿主源执行脚本；CSP sandbox 是第二道。
+  check('7f. the raw body cannot be sniffed into another type',
+    raw.headers['x-content-type-options'] === 'nosniff', String(raw.headers['x-content-type-options']))
+  check('7g. the raw body is served sandboxed',
+    String(raw.headers['content-security-policy']).includes('sandbox'),
+    String(raw.headers['content-security-policy']))
+  // .svg 走的是 image/svg+xml，浏览器会把它当文档解析，所以这条要有实测：
+  // 只给 .png 加头不够，真正危险的是被当文档打开的那几种类型。
+  const svgPath = join(PROJECT, 'assets', 'icon.svg')
+  writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  const svg = await request(webServer.port, `${base}/raw?path=assets/icon.svg`)
+  check('7h. an svg is still sandboxed, not served as a live document',
+    svg.status === 200
+    && svg.headers['x-content-type-options'] === 'nosniff'
+    && String(svg.headers['content-security-policy']).includes('sandbox'),
+    `${svg.status} ${String(svg.headers['content-type'])} ${String(svg.headers['content-security-policy'])}`)
+  rmSync(svgPath, { force: true })
 
   // --- 8. eleven escape spellings --------------------------------------------
 

@@ -271,6 +271,11 @@ check('GET /docs/image 回 200', served.status === 200, String(served.status))
 check('回的是原字节', served.buffer.equals(PNG_BYTES))
 check('MIME 是 image/png', served.headers['content-type'] === 'image/png', served.headers['content-type'])
 check('带 content-length', served.headers['content-length'] === String(PNG_BYTES.length), served.headers['content-length'])
+// 与 /assets/raw 同一个理由：同源直出字节，必须禁止类型嗅探并套 sandbox。
+check('禁止类型嗅探', served.headers['x-content-type-options'] === 'nosniff', served.headers['x-content-type-options'])
+check('套了 CSP sandbox',
+  String(served.headers['content-security-policy']).includes('sandbox'),
+  served.headers['content-security-policy'])
 
 // ---------------------------------------------------------------------------
 // 4. `.html` 不当图片吐出去（安全断言）。

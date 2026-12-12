@@ -458,6 +458,11 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
         'content-length': file.size,
         'cache-control': 'no-cache',
         'last-modified': new Date(file.mtimeMs).toUTCString(),
+        // 同 /assets/raw：这个根也收 .svg（DOC_IMAGE_TYPES 里映射成
+        // image/svg+xml），而 SVG 直接导航到就是一个能跑脚本的文档。
+        // 面板与宿主同源，所以这里必须把「当文档渲染」这条路彻底堵死。
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
       })
       res.end(file.buffer)
     },

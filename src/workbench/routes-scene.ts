@@ -28,6 +28,8 @@ interface SceneQuery {
   project?: string
   /** 相对项目根的路径，例如 `assets/Main.scene`。 */
   path?: string
+  /** `'1'` 时跳过缩略图索引缓存（「重新读取」按钮用）。 */
+  fresh?: string
 }
 
 /**
@@ -41,9 +43,11 @@ function queryOf(req: IncomingMessage): SceneQuery {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const project = url.searchParams.get('project')
   const path = url.searchParams.get('path')
+  const fresh = url.searchParams.get('fresh')
   return {
     ...(project === null || project.trim() === '' ? {} : { project }),
     ...(path === null ? {} : { path }),
+    ...(fresh === '1' ? { fresh } : {}),
   }
 }
 
@@ -119,6 +123,8 @@ function registerTreeRoute(ctx: WebServerContext): () => void {
           data: readSceneTree({
             projectRoot: requireProject(ctx, req, query.project),
             path: query.path,
+            // ?fresh=1 绕过缩略图索引缓存：「重新读取」按钮要的是磁盘现在的样子。
+            fresh: query.fresh === '1',
           }),
         }
       } catch (error) {

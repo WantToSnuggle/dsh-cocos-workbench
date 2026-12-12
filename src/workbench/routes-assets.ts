@@ -162,6 +162,14 @@ function registerRawRoute(ctx: WebServerContext): () => void {
         'content-length': file.size,
         'cache-control': 'no-cache',
         'last-modified': new Date(file.mtimeMs).toUTCString(),
+        // 面板与宿主**同源**（都在 http://127.0.0.1:<port>/），所以一个落进
+        // assets/ 的 .html 或 .svg 若被浏览器当成页面渲染，里面的脚本就跑在
+        // 宿主的源上。agent 往 assets/ 写文件是常态，用户点开看一眼也常态。
+        //   nosniff       —— 不许浏览器按内容猜类型，把 text/plain 之类解释成 HTML
+        //   CSP sandbox   —— 即使类型真是 text/html，也不给脚本、不给同源
+        // 两者都不影响 <img src> 加载图片：沙箱只约束「当文档渲染」的情形。
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
       })
       res.end(file.buffer)
     },
@@ -225,7 +233,7 @@ function registerUploadRoute(ctx: WebServerContext): () => void {
         const written = writeAsset({ projectRoot, path: query.path ?? 'assets', name, data })
         return {
           ok: true as const,
-          data: { ...written, imported: await importWritten(projectRoot, query.path ?? 'assets') },
+          data: { ...written, imported: await importWritten(projectRoot, query.path ?? 'assets', written.path) },
         }
       } catch (error) {
         asHttpError(error)
@@ -251,14 +259,14 @@ function registerUploadRoute(ctx: WebServerContext): () => void {
  * worse outcome than telling the panel "not imported yet". The caller renders
  * the absence of {@link AssetImport} as that exact state.
  */
-async function importWritten(projectRoot: string, dir: string): Promise<AssetImport | undefined> {
+async function importWritten(projectRoot: string, dir: string, writtenPath: string): Promise<AssetImport | undefined> {
   if (!hasMcpService()) return undefined
   const url = 'db://' + dir.split(/[\\/]/).filter(part => part !== '').join('/')
   try {
     const outcome = await mcpCall('assets-refresh', { dir: url }, { projectPath: projectRoot, timeoutMs: REFRESH_TIMEOUT_MS })
     if (!outcome.ok) return undefined
     // `assets-refresh` answers `null`; the UUID has to be read back per file.
-    return await readBackImport(projectRoot, dir)
+    return await readBackImport(projectRoot, dir, writtenPath)
   } catch {
     return undefined
   }
@@ -273,12 +281,19 @@ async function importWritten(projectRoot: string, dir: string): Promise<AssetImp
  * into a directory the user just chose — the alternative, threading the exact
  * file name through, buys nothing and would need the same call anyway.
  */
-async function readBackImport(projectRoot: string, dir: string): Promise<AssetImport | undefined> {
+async function readBackImport(projectRoot: string, dir: string, writtenPath: string): Promise<AssetImport | undefined> {
   try {
     const listing = await listAssets({ projectRoot, path: dir })
-    const newest = listing.entries
-      .filter(entry => entry.kind === 'file' && entry.meta !== undefined)
-      .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0]
+    // 先按**刚写入的那个文件**找。以前取「目录里 mtime 最新的带 meta 文件」，
+    // 目录里同时有别的文件在导入时就会认错：两个面板各传一张图，第二个请求
+    // 回来拿到的是第一个的 uuid，面板于是把 A 的 uuid 说成 B 的。
+    // 找不到（编辑器还没写出 .meta）才退回最新那个，好过什么都不报。
+    const exact = listing.entries.find(entry => entry.path === writtenPath)
+    const newest = exact !== undefined && exact.meta !== undefined
+      ? exact
+      : listing.entries
+        .filter(entry => entry.kind === 'file' && entry.meta !== undefined)
+        .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0]
     if (newest === undefined || newest.meta?.uuid === undefined) return undefined
     const info = await mcpCall('assets-query-asset-info', { urlOrUUID: newest.path }, {
       projectPath: projectRoot,

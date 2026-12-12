@@ -330,7 +330,18 @@ export function listScenes(options: { projectRoot: string; selected?: string | u
  * 节点与组件之间都靠这个索引相连。所以「建树」就是「从根出发按索引走一遍」，
  * 而不是递归解析 JSON。
  */
-export function readSceneTree(options: { projectRoot: string; path: string | undefined }): SceneTree {
+export function readSceneTree(options: {
+  projectRoot: string
+  path: string | undefined
+  /**
+   * 跳过缩略图索引缓存，重建一次。
+   *
+   * 缓存有 {@link THUMBNAIL_TTL_MS} 的过期时间，正常浏览够用；但「重新读取」
+   * 按钮的语义是「磁盘上现在是什么样就给我什么」，用户刚换了一张贴图、点它
+   * 却还是旧图，这个按钮就失去了意义。
+   */
+  fresh?: boolean
+}): SceneTree {
   const relativePath = assertScenePath(options.path)
   const projectRoot = resolve(options.projectRoot)
   const { absolute, assetsRoot } = absoluteOf(projectRoot, relativePath)
@@ -402,7 +413,9 @@ export function readSceneTree(options: { projectRoot: string; path: string | und
     const record = asRecord(value)
     return record !== null && record.__type__ === 'cc.Sprite'
   })
-  const thumbnails = hasSprite ? buildThumbnailIndex(assetsRoot) : new Map<string, string>()
+  const thumbnails = hasSprite
+    ? (options.fresh === true ? rebuildThumbnailIndex(realRoot) : thumbnailIndexOf(realRoot))
+    : new Map<string, string>()
   for (const id of rootsOf(nodes)) {
     const node = buildNode(nodes, id, seen, counter, thumbnails)
     if (node !== null) roots.push(node)
@@ -516,6 +529,44 @@ const MAX_META_SCAN = 4000
  * 只收 `importer === 'image'` 的 meta：`.prefab`、`.ts` 也有 uuid，混进来
  * 会让一个 Sprite 莫名其妙显示成脚本图标。
  */
+/**
+ * 缩略图索引的缓存。
+ *
+ * 建一次索引要把 `assets/` 下所有 `.meta` 读一遍并 JSON.parse——实测 2000 个
+ * 约 1.0 秒。而面板每切一次场景就请求一次树，不缓存的话每切一次都要等一秒，
+ * 看起来像「点了没反应」。
+ *
+ * 缓存键是 `assets/` 的**真实路径**（同一个进程可能先后服务多个项目）；
+ * {@link THUMBNAIL_TTL_MS} 之后过期重建，这样新导入的贴图最多十秒就能显示。
+ * 用 TTL 而不是 mtime 指纹：指纹要 stat 每一个 `.meta`，那和重建一样贵。
+ */
+const THUMBNAIL_TTL_MS = 10_000
+/** 一个进程同时记住几个项目的索引；超出时丢最早的。 */
+const MAX_THUMBNAIL_CACHE = 8
+const thumbnailCache = new Map<string, { index: Map<string, string>; at: number }>()
+
+/** 取（必要时重建）某个 `assets/` 的缩略图索引。 */
+function thumbnailIndexOf(assetsRoot: string): Map<string, string> {
+  const now = Date.now()
+  const cached = thumbnailCache.get(assetsRoot)
+  if (cached !== undefined && now - cached.at < THUMBNAIL_TTL_MS) return cached.index
+  return rebuildThumbnailIndex(assetsRoot)
+}
+
+/** 无条件重建并写回缓存。 */
+function rebuildThumbnailIndex(assetsRoot: string): Map<string, string> {
+  const now = Date.now()
+  const index = buildThumbnailIndex(assetsRoot)
+  // 先删再加，让这个键在 Map 的插入顺序里排到最后（即「最近用过」）。
+  thumbnailCache.delete(assetsRoot)
+  thumbnailCache.set(assetsRoot, { index, at: now })
+  if (thumbnailCache.size > MAX_THUMBNAIL_CACHE) {
+    const oldest = thumbnailCache.keys().next()
+    if (!oldest.done) thumbnailCache.delete(oldest.value)
+  }
+  return index
+}
+
 function buildThumbnailIndex(assetsRoot: string): Map<string, string> {
   const index = new Map<string, string>()
   let visited = 0
