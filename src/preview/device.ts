@@ -925,6 +925,53 @@ const SCRIPT = `
     fitStage();
   }
 
+  // -- 运行时时间控制 -----------------------------------------------------------
+
+  /**
+   * 时间缩放的上下限。
+   *
+   * 下界 0.05（慢放 20 倍）够看清一帧里发生了什么；上界 4 够跳过一段等待。
+   * 再往上引擎的 dt 累加会失真（物理步长被拉得太大，碰撞开始穿模），报给模型的
+   * 数字就不再是「同一场游戏跑快了」，所以宁可挡住。
+   */
+  var TIME_SCALE_MIN = 0.05;
+  var TIME_SCALE_MAX = 4;
+
+  /** 现在是否被 agent 暂停着。 */
+  var paused = false;
+  /** 现在的时间缩放；1 表示原速。 */
+  var timeScale = 1;
+
+  /**
+   * 把暂停与时间缩放真正下发到引擎。
+   *
+   * director.pause() 只停游戏逻辑，不停渲染与事件——这正是这里要的：暂停后画面
+   * 还在，截图能拿到定格的那一帧。真正要停渲染的是 game.pause，那会让画布变黑，
+   * 对「停下来看清楚」没有帮助。
+   *
+   * 时间缩放走 scheduler.setTimeScale：director.tick 收到的 dt 会先被它乘一遍，
+   * 于是组件 update、tween、动画计时器全都按缩放后的时间走，改一处全生效。
+   * 引擎没起来时静默跳过——壳刚加载、cc 还没挂上是常态，不是错误。
+   */
+  function applyTimeControl() {
+    var cc = activeEngine();
+    if (cc === null) return;
+    try {
+      var director = cc.director;
+      if (director === undefined || director === null) return;
+      if (paused) director.pause();
+      else director.resume();
+      // 时间缩放挂在 scheduler 上；有的构建把它叫 scheduler，有的叫 _scheduler。
+      var scheduler = typeof director.getScheduler === "function" ? director.getScheduler() : director._scheduler;
+      if (scheduler !== undefined && scheduler !== null && typeof scheduler.setTimeScale === "function") {
+        scheduler.setTimeScale(timeScale);
+      }
+    } catch (error) {
+      // 引擎正在换场景时会抛；下一帧再试没有意义，如实记一条日志即可。
+      pushLog("warn", ["time control failed: " + logText(error)]);
+    }
+  }
+
   /**
    * 桌面壳没有方向这回事：屏幕固定 16:9，横竖两个按钮已经隐藏。
    *
@@ -1577,7 +1624,11 @@ const SCRIPT = `
       orientation: orientation,
       // 画面铺满还是留边。模型据此判断自己拿到的可见尺寸是不是设计分辨率本身：
       // 留边时可见尺寸恒等于设计分辨率，靠它判方向的游戏永远走不到另一套布局。
-      fill: fillMode
+      fill: fillMode,
+      // 暂停与时间缩放：模型要先知道游戏现在停没停，才判断得出「画面没动」是卡死了
+      // 还是自己上一轮按了暂停。这两个值是 agent 自己改的，回读一遍才知道生效没有。
+      paused: paused,
+      timeScale: timeScale
     };
   }
 
@@ -2197,6 +2248,14 @@ const SCRIPT = `
     if (typeof command.fill === "boolean") {
       if (applyFill(command.fill)) switched = true;
     }
+    // 时间控制是状态不是动作：paused 给 true 之后每一步输入都在暂停态下执行，
+    // 直到显式给 false。想「定格看一眼某个坐标现在是什么」时，这正是要的——
+    // 输入完再恢复，画面不会在这期间跑掉。
+    if (typeof command.paused === "boolean") paused = command.paused;
+    if (typeof command.timeScale === "number" && isFinite(command.timeScale)) {
+      timeScale = clamp(command.timeScale, TIME_SCALE_MIN, TIME_SCALE_MAX, 1);
+    }
+    applyTimeControl();
     // 切过布局就等两帧再量：改壳体比例会让 iframe 重新布局，引擎收到 resize 后要下一帧
     // 才按新尺寸重排。立刻量到的是旧布局，design 坐标会整体偏掉。
     return (switched ? afterLayout() : Promise.resolve()).then(function () { return runAgentStepsIn(command); });

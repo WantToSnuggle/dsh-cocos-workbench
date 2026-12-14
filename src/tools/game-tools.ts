@@ -70,6 +70,10 @@ type GameShell = {
   fill: boolean
   /** 逐帧指标；`null` 项表示取不到，不是 0。 */
   metrics: AgentMetrics | null
+  /** 游戏逻辑是否被暂停着；分不清这一位，会把「自己按了暂停」当成卡死。 */
+  paused: boolean
+  /** 当前时间缩放，1 是原速。 */
+  timeScale: number
 }
 
 /** Shape handed back to the model; see {@link GAME_OUTPUT_SCHEMA}. */
@@ -121,7 +125,9 @@ const GAME_OUTPUT_SCHEMA = {
       description: 'Runtime state of the workbench shell: sceneName, fps, visible, gameReady, orientation, canvas/visible size, '
         + 'and `metrics` = { frameMs, logicMs, physicsMs, renderMs, presentMs, drawCalls, dispatches, instances, '
         + 'triangles, textureMb, bufferMb }. A `null` metric means "not available right now" (the frame has not been '
-        + 'measured since a reload, or the engine did not report it) — it does not mean zero cost.',
+        + 'measured since a reload, or the engine did not report it) — it does not mean zero cost. Also `paused` '
+        + '(game logic frozen) and `timeScale` (1 = normal speed); check `paused` before concluding a still picture '
+        + 'means the game is stuck.',
     },
     scene: {
       type: 'array',
@@ -302,6 +308,8 @@ function shellOf(info: AgentShellInfo | GameShell): GameShell {
     orientation: info.orientation,
     fill: info.fill,
     metrics: info.metrics,
+    paused: info.paused,
+    timeScale: info.timeScale,
   }
 }
 
@@ -352,6 +360,10 @@ function describeShell(shell: GameShell): string {
   }
   parts.push(shell.fill ? 'fill' : 'letterbox')
   parts.push(shell.orientation)
+  // 暂停与变速只在生效时写：原速未暂停是绝大多数情况，写进摘要只是噪声。
+  // 但一旦生效就必须写，否则模型看到画面不动会当成卡死。
+  if (shell.paused) parts.push('PAUSED')
+  if (shell.timeScale !== 1) parts.push(`time x${shell.timeScale}`)
   if (shell.buildStamp !== null) parts.push(`build ${shell.buildStamp}`)
   // 帧耗时与 DrawCall 是「为什么卡」的两个首要判据，写进摘要模型才不用另开一次观测。
   // 取不到的项不写：留空比写 `—` 更不容易被当成 0。
@@ -612,6 +624,14 @@ const gameTool = defineTool({
       type: 'boolean',
       description: 'act only: stretch the game across the whole screen instead of letterboxing it at its design ratio. Needed when a game decides its layout from view.getVisibleSize(): with the default letterbox that size stays pinned to the design resolution, so such a game never reaches its other layout. Resets the design resolution, so only correct for games that react to resize; the shell reports the state back as shell.fill.',
     },
+    paused: {
+      type: 'boolean',
+      description: 'act only: pause (true) or resume (false) game logic. This is a state, not a one-shot action — after `paused: true` every later call also runs paused until you pass `paused: false`. Pausing stops logic only, not rendering, so the last frame stays on screen and a screenshot still works. Use it to freeze a moment and inspect node positions or component fields without the scene moving under you; read the state back as shell.paused.',
+    },
+    timeScale: {
+      type: 'number',
+      description: 'act only: scale game time, clamped to 0.05–4 (1 = normal speed). Below 1 is slow motion — useful to watch a fast animation or a collision resolve frame by frame; above 1 fast-forwards a wait. Applies to every scheduled callback, tween and animation timer at once. Above 4 physics steps get too coarse and objects start tunnelling, so the cap is deliberate. Read it back as shell.timeScale.',
+    },
     timeoutMs: { type: 'integer', description: `act only: give up on the shell after this long. Default ${DEFAULT_TIMEOUT_MS}.` },
     background: {
       type: 'boolean',
@@ -753,6 +773,12 @@ const gameTool = defineTool({
             ? { orientation: args.orientation }
             : {}),
           ...(typeof args.fill === 'boolean' ? { fill: args.fill } : {}),
+          ...(typeof args.paused === 'boolean' ? { paused: args.paused } : {}),
+          // 只接受正数：壳侧会把越界值夹到 0.05–4，但 0 与负数在这里就是无效输入，
+          // 放下去会被夹成 0.05，模型看到的是一个自己没要过的速度。
+          ...(typeof args.timeScale === 'number' && Number.isFinite(args.timeScale) && args.timeScale > 0
+            ? { timeScale: args.timeScale }
+            : {}),
         },
         { timeoutMs: clamp(args.timeoutMs, 1000, 60_000, DEFAULT_TIMEOUT_MS), signal: exec.signal, owner, background: args.background !== false },
       )

@@ -389,7 +389,7 @@ try {
   // run 等壳拿到的壳是空的（fps / 画布尺寸全 0），模型据此以为游戏没在渲染，转头绕开插件。
   // 只比运行时那几项：owner / role / lastSeen / since / headless 是服务端自己的簿记字段，
   // 不会出现在给模型的回答里，也不该出现。
-  const RUNTIME_FIELDS = ['fps', 'buildStamp', 'canvasWidth', 'canvasHeight', 'visibleWidth', 'visibleHeight', 'fill', 'orientation', 'metrics']
+  const RUNTIME_FIELDS = ['fps', 'buildStamp', 'canvasWidth', 'canvasHeight', 'visibleWidth', 'visibleHeight', 'fill', 'orientation', 'metrics', 'paused', 'timeScale']
   const registryShell = server.workbenchShell()
   const fromAnswer = drag.value.shell
   // metrics 是对象，注册表与回答各建一个实例，引用永远不等，必须按值比。
@@ -797,6 +797,94 @@ try {
     )
     const restored = await readShellOf('cws-a')
     check('7d-15. the shell can be switched back', restored.orientation === 'landscape', restored.orientation)
+  }
+
+  // 暂停与时间缩放：agent 要能定格一帧看状态、慢放观察动画。
+  // 以前没有这条通路，遇到「一闪而过看不清」只能反复截图碰运气。
+  {
+    // 状态位从注册表读：readShellOf 读的是 iframe 里的 DOM，没有 paused / timeScale。
+    const before = server.workbenchShell(SID_A)
+    const pausedAnswer = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 80 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 60,
+        paused: true,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    check(
+      '7d-22. the shell reports that the game logic is paused',
+      before?.paused === false && pausedAnswer.shell?.paused === true,
+      `${before?.paused} -> ${pausedAnswer.shell?.paused}`,
+    )
+    // 暂停是状态不是一次性动作：不带 paused 的下一轮必须还是停着，
+    // 否则「定格看一眼」这件事根本不成立——一调就恢复，画面照样跑掉。
+    const stillPaused = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 60 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 40,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    check(
+      '7d-23. pausing is a state: the next call is still paused without asking',
+      stillPaused.shell?.paused === true,
+      String(stillPaused.shell?.paused),
+    )
+    const resumed = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 60 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 40,
+        paused: false,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    check('7d-24. paused: false resumes the game', resumed.shell?.paused === false, String(resumed.shell?.paused))
+
+    // 时间缩放：壳侧夹到 0.05–4，越界值要落到边界上而不是原样透传。
+    const slowed = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 60 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 40,
+        timeScale: 0.25,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    check('7d-25. the shell reports the time scale it is running at', slowed.shell?.timeScale === 0.25, String(slowed.shell?.timeScale))
+    const clampedHigh = await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 60 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 40,
+        timeScale: 99,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
+    check(
+      '7d-26. an absurd time scale is clamped to the shell limit, not passed through',
+      clampedHigh.shell?.timeScale === 4,
+      String(clampedHigh.shell?.timeScale),
+    )
+    // 复位：后面还有断言按原速写。
+    await server.agentRequest(
+      {
+        steps: [{ type: 'wait', ms: 60 }],
+        observe: { scene: false, logs: false, screenshot: false },
+        space: 'normalized',
+        settleMs: 40,
+        timeScale: 1,
+      },
+      { timeoutMs: 20_000, owner: SID_A, background: false },
+    )
   }
 
   // ------------------------------------- 7d-16..18. one session, two shells

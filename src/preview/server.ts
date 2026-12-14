@@ -172,6 +172,23 @@ export interface AgentCommand {
    * 铺满会重设设计分辨率，只对响应 resize 的游戏正确，所以默认不动。
    */
   fill?: boolean
+  /**
+   * 暂停 / 恢复游戏逻辑。
+   *
+   * 这是**状态**不是一次性动作：给了 `true` 之后，后续每一步输入都在暂停态下执行，
+   * 直到显式给 `false`。暂停走 `director.pause()`，只停逻辑、不停渲染——画面还在，
+   * 截图能拿到定格的那一帧；`game.pause` 会连渲染一起停，画布变黑，对「停下来看清楚」
+   * 没有帮助。
+   */
+  paused?: boolean
+  /**
+   * 时间缩放，1 是原速，壳侧夹到 0.05–4。
+   *
+   * 走 `scheduler.setTimeScale`：director.tick 收到的 dt 先被它乘一遍，组件 update、
+   * tween、动画计时器全都跟着变。上界压在 4，因为再高物理步长会被拉大，开始穿模，
+   * 「同一场游戏跑快了」的前提就不成立了。
+   */
+  timeScale?: number
 }
 
 /** 一个连着事件流的壳。 */
@@ -213,6 +230,14 @@ export interface AgentShellInfo {
    * 自己看到的尺寸是不是真的跟容器走。
    */
   readonly fill: boolean
+  /**
+   * 游戏逻辑是否被 agent 暂停着。
+   *
+   * 模型要先知道这一位，才分得清「画面没动」是自己上一轮按了暂停，还是游戏卡死了。
+   */
+  readonly paused: boolean
+  /** 当前时间缩放，1 是原速。 */
+  readonly timeScale: number
   /**
    * 下面这些是壳每次上报都会带的运行时数值。
    *
@@ -303,6 +328,10 @@ export interface AgentResult {
     readonly fill: boolean
     /** 逐帧指标；老壳不报时为 `null`。 */
     readonly metrics: AgentMetrics | null
+    /** 游戏逻辑是否被暂停着；老壳不报时按未暂停。 */
+    readonly paused: boolean
+    /** 时间缩放；老壳不报时按 1（原速）。 */
+    readonly timeScale: number
   }
   readonly scene?: readonly unknown[]
   readonly probe?: unknown
@@ -1987,6 +2016,13 @@ export class PreviewServer {
       // 老壳不报 metrics：沿用上一次的。与尺寸字段不同，这里不能用 `||`——指标全 null
       // 是合法状态（换帧后第一帧之前），折成「沿用旧值」会报出上一版构建的耗时。
       metrics: 'metrics' in report ? agentMetricsOf(report.metrics) : previous?.metrics ?? null,
+      // 暂停是状态位，老壳不报时沿用上一次：壳重连的一瞬间若退回「未暂停」，
+      // 模型会以为游戏在跑，而它其实还停着。`in` 判断区分「报了 false」与「没报」。
+      paused: 'paused' in report ? report.paused === true : previous?.paused === true,
+      // 时间缩放 1 是合法值，不能用 `||`：0 会被吃掉（虽然壳侧下界是 0.05，但不要靠它兜）。
+      timeScale: typeof report.timeScale === 'number' && Number.isFinite(report.timeScale) && report.timeScale > 0
+        ? report.timeScale
+        : previous?.timeScale ?? 1,
     })
 
     if (type === 'hello' && this.#agentActive && this.#agentOwner === owner && this.#agentShellId === id) {
@@ -2116,6 +2152,11 @@ function agentResultOf(report: Record<string, unknown>): AgentResult {
       orientation: shellRaw.orientation === 'portrait' ? 'portrait' : 'landscape',
       fill: shellRaw.fill === true,
       metrics: agentMetricsOf(shellRaw.metrics),
+      paused: shellRaw.paused === true,
+      // 老壳不报时按原速：`0` 不是合法缩放，但也不能折成 undefined 交给下游。
+      timeScale: typeof shellRaw.timeScale === 'number' && Number.isFinite(shellRaw.timeScale) && shellRaw.timeScale > 0
+        ? shellRaw.timeScale
+        : 1,
     },
     ...(Array.isArray(report.scene) ? { scene: report.scene.slice(0, 80) } : {}),
     ...('probe' in report ? { probe: report.probe } : {}),
