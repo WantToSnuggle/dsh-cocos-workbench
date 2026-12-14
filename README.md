@@ -1610,7 +1610,7 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
 ### 二、手机壳做了什么（`src/preview/device.ts`）
 
 手机壳是**一个自包含的 HTML 页面**：一个内联 `<style>` + 一个内联 `<script>`，不引用任何外部资源
-（`verify-live-device.mjs` 的 S16 断言「不拉任何外部脚本/样式」）。它做六件事：
+（`verify-live-device.mjs` 的 S16 断言「不拉任何外部脚本/样式」）。它做七件事：
 
 **外框比例与游戏画面彻底解耦（2026-11-27 定案）。** `.cw-screen` 是**真机屏幕**：宽高比取
 `PHONE_FRAME_RATIO`（横屏 `19.5/9 ≈ 2.1667`、竖屏 `9/19.5 ≈ 0.4615`，来源用户拍板的
@@ -1651,6 +1651,15 @@ acd75c40b962163cf1ff8ba1fedaf8d1c9519efcec5985550a6e1e71d6429f7d   20865 B  wb-t
    没有局域网地址时服务器答 **409** `lan.unavailable`，页面把**服务器自己的那句话**显示出来
    （「Connect this machine to the same Wi-Fi…」），而不是一句「失败了」——这个状态用户能自己修。
    `verify-live-device.mjs` 的 P1–P13 十三条覆盖这条链路的每个可观察状态，包括 409 分支。
+7. **把逐帧指标报给 agent**（`metricsOf()`）：`frameMs` / `logicMs` / `physicsMs` / `renderMs` /
+   `presentMs` 五个阶段耗时，加 `drawCalls` / `dispatches` / `instances` / `triangles` /
+   `textureMb` / `bufferMb` 六个渲染统计。这些数字本来只画在左下角状态条上（人看得到、模型看不到），
+   agent 只能看到 `fps` 一个数就去猜「为什么卡」。现在 `metricsOf()` 是**状态条与 agent 回答的唯一
+   数据源**，两条通道不会再各算各的。
+
+   两个语义细节不能省：**`0` 折算成 `null`**——`perf.*Ms` 的初值就是 0，表示「换帧后还没攒到第一帧」，
+   报 0 会让模型以为这一帧真的没花时间；**帧不推进时**（`visible: false`，游戏被暂停）报的是最后一帧
+   的值，模型据此能判断画面到底在不在动。
 
 **输入映射的两条硬约束**——不是实现偏好，是会直接坏掉的东西：
 

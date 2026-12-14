@@ -389,15 +389,19 @@ try {
   // run 等壳拿到的壳是空的（fps / 画布尺寸全 0），模型据此以为游戏没在渲染，转头绕开插件。
   // 只比运行时那几项：owner / role / lastSeen / since / headless 是服务端自己的簿记字段，
   // 不会出现在给模型的回答里，也不该出现。
-  const RUNTIME_FIELDS = ['fps', 'buildStamp', 'canvasWidth', 'canvasHeight', 'visibleWidth', 'visibleHeight', 'fill', 'orientation']
+  const RUNTIME_FIELDS = ['fps', 'buildStamp', 'canvasWidth', 'canvasHeight', 'visibleWidth', 'visibleHeight', 'fill', 'orientation', 'metrics']
   const registryShell = server.workbenchShell()
   const fromAnswer = drag.value.shell
-  const drifted = RUNTIME_FIELDS.filter((key) => registryShell?.[key] !== fromAnswer?.[key])
+  // metrics 是对象，注册表与回答各建一个实例，引用永远不等，必须按值比。
+  const sameValue = (left, right) => (left !== null && typeof left === 'object')
+    ? JSON.stringify(left) === JSON.stringify(right)
+    : left === right
+  const drifted = RUNTIME_FIELDS.filter((key) => !sameValue(registryShell?.[key], fromAnswer?.[key]))
   check('2c+ the registry shell and the answered shell agree on the runtime numbers',
     registryShell !== undefined && fromAnswer !== undefined && drifted.length === 0,
     drifted.length === 0
-      ? RUNTIME_FIELDS.map((key) => `${key}=${String(fromAnswer[key])}`).join(' ')
-      : drifted.map((key) => `${key}: registry=${String(registryShell?.[key])} answer=${String(fromAnswer?.[key])}`).join('; '))
+      ? RUNTIME_FIELDS.map((key) => `${key}=${JSON.stringify(fromAnswer[key]) ?? String(fromAnswer[key])}`).join(' ')
+      : drifted.map((key) => `${key}: registry=${JSON.stringify(registryShell?.[key])} answer=${JSON.stringify(fromAnswer?.[key])}`).join('; '))
   check('2d. the session is active after the first act', server.agentSession().active === true && server.agentSession().step === 1, JSON.stringify(server.agentSession()))
 
   const afterDrag = await cdp.evaluate(sessionId, READ_INPUT)

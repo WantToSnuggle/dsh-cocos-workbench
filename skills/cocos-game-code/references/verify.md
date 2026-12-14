@@ -171,6 +171,28 @@ cocos_game {
 | 没输出 | 有组件 | `start()` 没被调用：节点 `active=false`、组件 `enabled=false`、或方法名拼错 |
 | 没输出 | 没组件 | 构建产物是旧的，或场景没保存 |
 
+### 为什么卡：读 `shell.metrics`
+
+每次 `act` 的回答里 `shell.metrics` 给出上一帧的拆解，不必自己加计时器：
+
+```
+metrics {"frameMs":0.7,"logicMs":0.1,"physicsMs":0.1,"renderMs":0.5,
+         "presentMs":null,"drawCalls":3,"dispatches":0,"instances":0,
+         "triangles":413,"textureMb":2.13,"bufferMb":0.046}
+```
+
+看哪一项吃掉了 `frameMs`：
+
+| 症状 | 结论 |
+| --- | --- |
+| `logicMs` 接近 `frameMs` | 脚本逻辑重：每帧遍历大数组、频繁 `find`、每帧 new 对象 |
+| `physicsMs` 高 | 碰撞体过多，或刚体在每帧被创建 |
+| `renderMs` 高、`drawCalls` 大 | 合批被打断：材质不共享、大量独立 Sprite |
+| `textureMb` 持续上涨 | 纹理泄漏，`destroy()` 了节点但没释放资源 |
+
+`null` 不是 0：表示这一帧还没攒到该阶段的数据（刚换帧），或引擎没报这项。
+**不要因为 `presentMs: null` 就断定呈现不耗时。**
+
 ### 构建产物过期的信号
 
 `cocos_game { action: "run" }` 会自己判断：产物比源码旧就自动触发构建，返回：

@@ -1045,32 +1045,64 @@ const SCRIPT = `
     }
   }
 
-  /** 一组指标，顺序照抄内置统计：取不到的项单独画 —。 */
-  function metricLines(engine) {
+  /**
+   * 一帧的可观测指标，单一数据源：左下角状态条与报给 agent 的 shell 都从这里取。
+   *
+   * 以前状态条能画出物理耗时、DrawCall、纹理占用，agent 却只看得到 fps——数据采了
+   * 但没接出去，模型于是只能猜「为什么卡」。
+   *
+   * 0 一律折算成 null：perf 的耗时初值就是 0，表示「换帧后还没攒到第一帧」，
+   * 报 0 会让 agent 以为这一帧真的没花时间。metricValue 把 null 画成 —。
+   *
+   * 注意：本文件从 SCRIPT 到其 .trim() 是一段模板字符串，函数体内的注释不要用反引号，
+   * 否则会把字符串提前闭合。
+   */
+  function metricsOf(engine) {
     var device = engine === null ? null : deviceOf(engine);
     var memory = device === null ? null : device.memoryStatus;
+    var positive = function (value) {
+      return typeof value === "number" && isFinite(value) && value > 0 ? value : null;
+    };
     var toMb = function (bytes) {
-      return typeof bytes === "number" && isFinite(bytes) ? bytes / (1024 * 1024) : undefined;
+      return typeof bytes === "number" && isFinite(bytes) ? bytes / (1024 * 1024) : null;
     };
     var pick = function (name) {
-      if (device === null) return undefined;
+      if (device === null) return null;
       var value = device[name];
-      return typeof value === "number" ? value : undefined;
+      return typeof value === "number" && isFinite(value) ? value : null;
     };
-    var fps = engine !== null && agent.fps > 0 ? agent.fps : undefined;
+    return {
+      frameMs: positive(perf.frameMs),
+      logicMs: positive(perf.logicMs),
+      physicsMs: positive(perf.physicsMs),
+      renderMs: positive(perf.renderMs),
+      presentMs: positive(perf.presentMs),
+      drawCalls: pick("numDrawCalls"),
+      dispatches: pick("numDispatches"),
+      instances: pick("numInstances"),
+      triangles: pick("numTris"),
+      textureMb: toMb(memory === null ? undefined : memory.textureSize),
+      bufferMb: toMb(memory === null ? undefined : memory.bufferSize)
+    };
+  }
+
+  /** 一组指标，顺序照抄内置统计：取不到的项单独画 —。 */
+  function metricLines(engine) {
+    var m = metricsOf(engine);
+    var fps = engine !== null && agent.fps > 0 ? agent.fps : null;
     return [
       "FPS " + metricValue(fps, 0),
-      "Draw " + metricValue(pick("numDrawCalls"), 0),
-      "Disp " + metricValue(pick("numDispatches"), 0),
-      "Frame " + metricValue(perf.frameMs, 1, "ms"),
-      "Inst " + metricValue(pick("numInstances"), 0),
-      "Tri " + metricValue(pick("numTris"), 0),
-      "Logic " + metricValue(perf.logicMs, 1, "ms"),
-      "Phys " + metricValue(perf.physicsMs, 1, "ms"),
-      "Render " + metricValue(perf.renderMs, 1, "ms"),
-      "Present " + metricValue(perf.presentMs, 1, "ms"),
-      "Tex " + metricValue(toMb(memory === null ? undefined : memory.textureSize), 1, "M"),
-      "Buf " + metricValue(toMb(memory === null ? undefined : memory.bufferSize), 1, "M")
+      "Draw " + metricValue(m.drawCalls, 0),
+      "Disp " + metricValue(m.dispatches, 0),
+      "Frame " + metricValue(m.frameMs, 1, "ms"),
+      "Inst " + metricValue(m.instances, 0),
+      "Tri " + metricValue(m.triangles, 0),
+      "Logic " + metricValue(m.logicMs, 1, "ms"),
+      "Phys " + metricValue(m.physicsMs, 1, "ms"),
+      "Render " + metricValue(m.renderMs, 1, "ms"),
+      "Present " + metricValue(m.presentMs, 1, "ms"),
+      "Tex " + metricValue(m.textureMb, 1, "M"),
+      "Buf " + metricValue(m.bufferMb, 1, "M")
     ];
   }
 
@@ -2123,7 +2155,10 @@ const SCRIPT = `
       canvasWidth: canvas === null ? 0 : canvas.clientWidth,
       canvasHeight: canvas === null ? 0 : canvas.clientHeight,
       visibleWidth: size === null ? CONFIG.design.w : size.width,
-      visibleHeight: size === null ? CONFIG.design.h : size.height
+      visibleHeight: size === null ? CONFIG.design.h : size.height,
+      // 逐帧指标与状态条同源。null = 这一帧还没攒到（换帧后）或引擎没报，不是 0。
+      // 帧不推进时（visible 为 false）这些值是最后一帧的，模型据此判断画面是否真的在动。
+      metrics: metricsOf(engine)
     };
   }
 

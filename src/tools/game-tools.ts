@@ -21,7 +21,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { COCOS_GAME } from '../gating/names.js'
 import { getPreviewManager, requirePreviewManager, PreviewRejectedError } from '../preview/manager.js'
 import { AGENT_MESSAGES, AgentRequestError } from '../preview/server.js'
-import type { AgentObserve, AgentResult, AgentShellInfo, AgentStep, PreviewServer } from '../preview/server.js'
+import type { AgentMetrics, AgentObserve, AgentResult, AgentShellInfo, AgentStep, PreviewServer } from '../preview/server.js'
 import { runProject, RunRejectedError, resolveRunPlatform } from '../workbench/run.js'
 import type { RunView } from '../workbench/run.js'
 import { NO_PROJECT_REASON, resolveProjectPath, workspaceKeyOfAgent } from './project.js'
@@ -68,6 +68,8 @@ type GameShell = {
   orientation: 'landscape' | 'portrait'
   /** 画面铺满还是留边；留边时可见尺寸恒等于设计分辨率。 */
   fill: boolean
+  /** 逐帧指标；`null` 项表示取不到，不是 0。 */
+  metrics: AgentMetrics | null
 }
 
 /** Shape handed back to the model; see {@link GAME_OUTPUT_SCHEMA}. */
@@ -116,7 +118,10 @@ const GAME_OUTPUT_SCHEMA = {
     applied: { type: 'integer', description: 'Steps executed before the observation.' },
     shell: {
       type: 'json',
-      description: 'Runtime state of the workbench shell: sceneName, fps, visible, gameReady, orientation, canvas/visible size.',
+      description: 'Runtime state of the workbench shell: sceneName, fps, visible, gameReady, orientation, canvas/visible size, '
+        + 'and `metrics` = { frameMs, logicMs, physicsMs, renderMs, presentMs, drawCalls, dispatches, instances, '
+        + 'triangles, textureMb, bufferMb }. A `null` metric means "not available right now" (the frame has not been '
+        + 'measured since a reload, or the engine did not report it) — it does not mean zero cost.',
     },
     scene: {
       type: 'array',
@@ -296,6 +301,7 @@ function shellOf(info: AgentShellInfo | GameShell): GameShell {
     visibleHeight: info.visibleHeight,
     orientation: info.orientation,
     fill: info.fill,
+    metrics: info.metrics,
   }
 }
 
@@ -347,6 +353,19 @@ function describeShell(shell: GameShell): string {
   parts.push(shell.fill ? 'fill' : 'letterbox')
   parts.push(shell.orientation)
   if (shell.buildStamp !== null) parts.push(`build ${shell.buildStamp}`)
+  // 帧耗时与 DrawCall 是「为什么卡」的两个首要判据，写进摘要模型才不用另开一次观测。
+  // 取不到的项不写：留空比写 `—` 更不容易被当成 0。
+  const metrics = shell.metrics
+  if (metrics !== null) {
+    const timings = [
+      metrics.frameMs === null ? null : `frame ${metrics.frameMs.toFixed(1)}ms`,
+      metrics.logicMs === null ? null : `logic ${metrics.logicMs.toFixed(1)}ms`,
+      metrics.physicsMs === null ? null : `phys ${metrics.physicsMs.toFixed(1)}ms`,
+      metrics.renderMs === null ? null : `render ${metrics.renderMs.toFixed(1)}ms`,
+    ].filter((part): part is string => part !== null)
+    if (timings.length > 0) parts.push(timings.join(' '))
+    if (metrics.drawCalls !== null) parts.push(`${metrics.drawCalls} draw calls`)
+  }
   return parts.join(' · ')
 }
 

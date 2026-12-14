@@ -225,6 +225,43 @@ export interface AgentShellInfo {
   readonly canvasHeight: number
   readonly visibleWidth: number
   readonly visibleHeight: number
+  /**
+   * 逐帧指标，与壳左下角状态条同源：帧 / 逻辑 / 物理 / 渲染 / 呈现耗时，以及
+   * DrawCall、实例、三角面、纹理与缓冲占用。
+   *
+   * `null` 表示这一项取不到（换帧后还没攒到第一帧，或引擎没报），不是 0——
+   * 报 0 会让模型以为这一帧真的没花时间，从而得出「性能没问题」的结论。
+   */
+  readonly metrics: AgentMetrics | null
+}
+
+/**
+ * 一帧的可观测指标。
+ *
+ * 除 `fps` 外全部可能为 `null`；`null` 与 `0` 语义不同，消费方必须分开处理。
+ *
+ * 类型别名而不是 interface：工具运行时要求输出值满足 `JsonValue`，只有 type 别名
+ * 会拿到隐式索引签名（同 `GameShell`、`DeviceState` 的写法）。
+ */
+export type AgentMetrics = {
+  /** 整帧耗时（before_update → after_draw），毫秒。 */
+  readonly frameMs: number | null
+  /** 脚本逻辑耗时（before_update → after_update），毫秒。 */
+  readonly logicMs: number | null
+  /** 物理耗时（before_physics → after_physics），毫秒。 */
+  readonly physicsMs: number | null
+  /** 渲染提交耗时（before_draw → after_render），毫秒。 */
+  readonly renderMs: number | null
+  /** 呈现耗时（after_render → after_draw），毫秒。 */
+  readonly presentMs: number | null
+  readonly drawCalls: number | null
+  readonly dispatches: number | null
+  readonly instances: number | null
+  readonly triangles: number | null
+  /** 纹理显存占用，MB。 */
+  readonly textureMb: number | null
+  /** 缓冲显存占用，MB。 */
+  readonly bufferMb: number | null
 }
 
 /** `/state` 里给面板的会话摘要。 */
@@ -264,6 +301,8 @@ export interface AgentResult {
     readonly orientation: 'landscape' | 'portrait'
     /** 画面铺满还是留边；老壳不报时按留边。 */
     readonly fill: boolean
+    /** 逐帧指标；老壳不报时为 `null`。 */
+    readonly metrics: AgentMetrics | null
   }
   readonly scene?: readonly unknown[]
   readonly probe?: unknown
@@ -1945,6 +1984,9 @@ export class PreviewServer {
       canvasHeight: finiteNumber(report.canvasHeight) || previous?.canvasHeight || 0,
       visibleWidth: finiteNumber(report.visibleWidth) || previous?.visibleWidth || 0,
       visibleHeight: finiteNumber(report.visibleHeight) || previous?.visibleHeight || 0,
+      // 老壳不报 metrics：沿用上一次的。与尺寸字段不同，这里不能用 `||`——指标全 null
+      // 是合法状态（换帧后第一帧之前），折成「沿用旧值」会报出上一版构建的耗时。
+      metrics: 'metrics' in report ? agentMetricsOf(report.metrics) : previous?.metrics ?? null,
     })
 
     if (type === 'hello' && this.#agentActive && this.#agentOwner === owner && this.#agentShellId === id) {
@@ -2001,6 +2043,40 @@ function finiteNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
+/**
+ * 读一个可空数值：非有限数一律当「没有」，`0` 保留。
+ *
+ * 与 {@link finiteNumber} 的区别是它不把缺失折成 0——指标的 `0` 与 `null` 语义不同，
+ * 见 {@link AgentMetrics}。
+ */
+function nullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * 把壳报来的 `metrics` 整理成 {@link AgentMetrics}。
+ *
+ * 每一项独立解析：壳可能只报出一部分（老壳、引擎缺某个字段），缺的项留 `null` 而不是
+ * 整块丢掉，否则一个字段缺失会让模型连「有指标可用」都看不到。整块缺失时才返回 `null`。
+ */
+function agentMetricsOf(raw: unknown): AgentMetrics | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const record = raw as Record<string, unknown>
+  return {
+    frameMs: nullableNumber(record.frameMs),
+    logicMs: nullableNumber(record.logicMs),
+    physicsMs: nullableNumber(record.physicsMs),
+    renderMs: nullableNumber(record.renderMs),
+    presentMs: nullableNumber(record.presentMs),
+    drawCalls: nullableNumber(record.drawCalls),
+    dispatches: nullableNumber(record.dispatches),
+    instances: nullableNumber(record.instances),
+    triangles: nullableNumber(record.triangles),
+    textureMb: nullableNumber(record.textureMb),
+    bufferMb: nullableNumber(record.bufferMb),
+  }
+}
+
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((line): line is string => typeof line === 'string').slice(0, 120) : []
 }
@@ -2039,6 +2115,7 @@ function agentResultOf(report: Record<string, unknown>): AgentResult {
       visibleHeight: finiteNumber(shellRaw.visibleHeight),
       orientation: shellRaw.orientation === 'portrait' ? 'portrait' : 'landscape',
       fill: shellRaw.fill === true,
+      metrics: agentMetricsOf(shellRaw.metrics),
     },
     ...(Array.isArray(report.scene) ? { scene: report.scene.slice(0, 80) } : {}),
     ...('probe' in report ? { probe: report.probe } : {}),
