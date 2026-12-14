@@ -154,15 +154,6 @@ class FakeWebServer extends Service {
   }
 }
 
-class FakeConnection extends Service {
-  constructor(ctx) {
-    super(ctx, 'connection')
-  }
-
-  requestRejection() {
-    return undefined
-  }
-}
 
 async function request(port, path, options = {}) {
   const { request: httpRequest } = await import('node:http')
@@ -199,7 +190,6 @@ async function boot() {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = await ctx.plugin(FakeWebServer)
-  await webServerFiber.ctx.plugin(FakeConnection)
   const fiber = await ctx.plugin(plugin, {
     enabled: true,
     projectPath: SCRATCH,

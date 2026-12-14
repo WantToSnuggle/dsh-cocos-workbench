@@ -37,7 +37,6 @@ import { registerPreviewTools } from './tools/preview-tools.js'
 import { registerSceneTools } from './tools/scene-tools.js'
 import {
   installWorkbenchRoutes,
-  type ConnectionLike,
   type WebServerContext,
   type WebServerLike,
 } from './workbench/routes.js'
@@ -331,16 +330,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   // it leaves this child fiber pending and the fifteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
-  // `connection` 放在同一个 inject 里：每条路由都先过宿主的 DSH 访问校验，宿主给不出
-  // 这个服务（或它没有 `requestRejection`）就一条路由都不注册。
+  // 访问校验不在这里做：DSH 0.3 起 `webServer.register` 接受 `auth`，宿主在调用
+  // handler 之前完成 Host/Origin 栅栏与凭据校验，`connection.requestRejection`
+  // 已被移除。只要 `webServer` 在，路由就能注册。
   try {
-    ctx.inject(['webServer', 'connection'], (webCtx) => {
-      const scoped = webCtx as unknown as { webServer?: WebServerLike; connection?: ConnectionLike }
+    ctx.inject(['webServer'], (webCtx) => {
+      const scoped = webCtx as unknown as { webServer?: WebServerLike }
       if (scoped.webServer === undefined || typeof scoped.webServer.register !== 'function') return
-      if (scoped.connection === undefined || typeof scoped.connection.requestRejection !== 'function') {
-        logger.warn('workbench unavailable: the host connection service has no requestRejection (DSH too old)')
-        return
-      }
       installWorkbenchRoutes(scoped as WebServerContext, gate)
       logger.info('workbench routes registered under /plugins/dsh-cocos-workbench')
     })

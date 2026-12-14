@@ -1232,12 +1232,15 @@ guide 卡片由宿主渲染并内建 `openTab` 行为，所以插件代码里没
 loopback、统一信封。想用脚本驱动工作台（不点 UI），直接打这些路由即可，但要带上 DSH
 的凭据（浏览器登录 cookie 或 API 凭据）。
 
-每条路由动手之前先过**宿主的 DSH 访问校验**（`connection.requestRejection`，封装在
-`requireAdmitted()` 里），排在方法闸门和 loopback 检查之前。loopback 只挡得住别的机器；
-同一台机器上浏览器里开着的任意网页也能打到回环地址，能区分「DSH 页面」和「别的页面」的
-只有宿主签发的凭据。未通过校验的请求由宿主的状态码应答（401 未认证 / 403 `Host`、
-`Origin` 不可信），**响应体为空、没有信封**。宿主没有 `connection` 服务（或它没有
-`requestRejection`）时一条路由都不注册——宁可没有面板，也不留一条不校验的路由。
+访问校验由**宿主在路由层**完成：每条路由注册时都声明 `auth: 'required'`（`ROUTE_AUTH`
+常量，见 `src/workbench/routes.ts`），宿主在调用 handler 之前就做完 Host/Origin 栅栏与
+凭据校验。loopback 只挡得住别的机器；同一台机器上浏览器里开着的任意网页也能打到回环
+地址，能区分「DSH 页面」和「别的页面」的只有宿主签发的凭据。未通过校验的请求由宿主的
+状态码应答（401 未认证 / 403 `Host`、`Origin` 不可信），**响应体为空、没有信封**。
+
+这条契约来自 DSH 0.3：`connection.requestRejection` 已被移除，路由上的 `auth` 是它
+唯一的替代。插件不再软依赖 `connection`，只软依赖 `webServer`——宿主没有 web 服务器时
+一条路由都不注册（宁可没有面板，也不留一条不校验的路由），但十五个工具照常可用。
 
 | 方法 | 路径 | 作用 | 实现 |
 | --- | --- | --- | --- |
@@ -1854,7 +1857,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（`latest` 是 0.3.0，含 15 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
+从 npm（`latest` 是 0.4.0，含 15 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
@@ -2597,8 +2600,10 @@ Node、CLI、引擎路径，不要自己再写一套候选表。`cocos_create` �
   `body.message` / `body.hint`；`run.` 前缀是**服务端**分组手段。新增 `run.*` 码只改
   `statusFor`，客户端不用动。
 - **路由基座的东西从 `routes.ts` 拿，别复制。** `json()` / `err()` / `readBody()` /
-  `requireAdmitted()` / `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；
-  复制一份就会在信封格式、访问校验或 loopback 判定上漂移。
+  `ROUTE_AUTH` / `requireLoopback()` / `methodOf()` / `WorkbenchHttpError` 都是导出的；
+  复制一份就会在信封格式、访问校验声明或 loopback 判定上漂移。手写
+  `ctx.webServer.register(...)` 的路由必须自己带上 `auth: ROUTE_AUTH`——漏了不会有编译
+  错误，但 `verify:workbench` 的「every workbench route declares auth=required」会红。
 - **`/state` 里的 `installRoot` 用 `describeInstallRoot()`，绝不用 `resolveInstallRoot()`。**
   面板每次轮询都会调 `statePayload()`，而解析版在首选盘没有根时会去搜索每一块盘的安装根；
   选盘那一层加一次路径 `stat` 就能回答安装指南真正要问的那个问题。类型 `WorkbenchInstallRootView` 是在

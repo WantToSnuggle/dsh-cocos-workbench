@@ -11,10 +11,11 @@
  * `ServerResponse` until the gates have passed.
  *
  * The `webServer` service is treated as optional. It is reached through
- * `ctx.inject(['webServer', 'connection'], …)` in `index.ts`, not through the plugin's own
+ * `ctx.inject(['webServer'], …)` in `index.ts`, not through the plugin's own
  * `inject` list: the desktop profile may not host a web server at all, and a
  * hard dependency there would take the eleven Cocos tools down with the panel.
- * `connection` 同样软依赖，但方向相反：宿主给不出 DSH 访问校验，就一条路由都不注册。
+ * 访问校验不是这里的事：DSH 0.3 起路由注册时声明 `auth`，宿主在调用 handler 之前
+ * 就完成 Host/Origin 栅栏与凭据校验（{@link ROUTE_AUTH}）。
  *
  * **Adding an error code touches three places.** `WB_CODES` in `types.ts`, the
  * {@link STATUS_BY_CODE} table in this file, and the local `statusForCode()` in
@@ -83,24 +84,18 @@ export interface WebServerLike {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
+    /**
+     * 宿主的访问策略：`required`（默认）要求已认证的 Peer，`anonymous` 免凭据，
+     * `deny` 直接 403。DSH 0.3 起认证在路由层完成，handler 拿到的就是准入后的
+     * Peer，插件不再自己问 `connection`。
+     */
+    auth?: 'anonymous' | 'required' | 'deny'
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
   }): () => void
 }
 
-/**
- * The `connection` service, described structurally for the same reason.
- *
- * `requestRejection` 是宿主的 DSH 访问校验：Host/Origin 栅栏挡 DNS 重绑定和跨站调用，
- * 浏览器凭据（登录 cookie）或 API 凭据区分「DSH 页面」和「别的页面」。宿主自己的
- * 路由也是先问它（`@deepseek-ai/dsh-host-open-in-app`）。
- */
-export interface ConnectionLike {
-  /** 宿主的拒绝状态码（401 未认证 / 403 不可信）；`undefined` 表示放行。 */
-  requestRejection(req: IncomingMessage): number | undefined
-}
-
-/** The scoped context `ctx.inject(['webServer', 'connection'], …)` hands to the callback. */
-export type WebServerContext = Context & { webServer: WebServerLike; connection: ConnectionLike }
+/** The scoped context `ctx.inject(['webServer'], …)` hands to the callback. */
+export type WebServerContext = Context & { webServer: WebServerLike }
 
 /** One route's business half: given the request, produce a payload or throw. */
 export interface RouteSpec<T> {
@@ -265,24 +260,17 @@ export function requireLoopback(req: IncomingMessage, res: ServerResponse): bool
 }
 
 /**
- * 先过宿主的 DSH 访问校验，再谈其他。
+ * 宿主的访问策略，每条路由注册时声明一次。
  *
  * {@link requireLoopback} 挡得住别的机器，挡不住同一台机器上浏览器里开着的任意
- * 网页——它们的请求同样来自回环地址。能区分「DSH 页面」和「别的页面」的只有宿主
- * 签发的凭据，所以每条路由都先问 `connection.requestRejection`，并且排在方法闸门
- * 之前：未授权的调用方连 405 都不该拿到。
+ * 网页——它们的请求同样来自回环地址。能区分「DSH 页面」和「别的页面」的是宿主
+ * 签发的凭据，而这件事在 DSH 0.3 起由 `webServer` 在**路由层**完成：注册时给
+ * `auth`，宿主在调用 handler 之前就做完 Host/Origin 栅栏与凭据校验，未授权的
+ * 请求连 handler 都进不来，也就不必（也无法）在 handler 里再问一次。
  *
- * 应答与宿主自带路由一致——宿主给的状态码加空响应体，不带任何路由信息。
- *
- * Writes the rejection itself and returns `false`, so a caller can `return` on it.
+ * `required` 是宿主默认值，写出来只是让「这条路由要认证」在代码里可见。
  */
-export function requireAdmitted(ctx: WebServerContext, req: IncomingMessage, res: ServerResponse): boolean {
-  const rejection = ctx.connection.requestRejection(req)
-  if (rejection === undefined) return true
-  res.statusCode = rejection
-  res.end()
-  return false
-}
+export const ROUTE_AUTH = 'required' as const
 
 /**
  * Read and parse a JSON request body.
@@ -434,8 +422,8 @@ export function defineRoute<T>(ctx: WebServerContext, spec: RouteSpec<T>): () =>
   return ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + spec.path,
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== spec.method) {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on ${spec.path}.`,
           `Use ${spec.method} ${ROUTE_PREFIX}${spec.path}.`))
@@ -480,8 +468,8 @@ export function defineRawRoute(ctx: WebServerContext, spec: RawRouteSpec): () =>
   return ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + spec.path,
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== spec.method) {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on ${spec.path}.`,
           `Use ${spec.method} ${ROUTE_PREFIX}${spec.path}.`))
@@ -748,10 +736,9 @@ function registerStateRoutes(ctx: WebServerContext, gate: Gate): () => void {
 /**
  * Register every workbench route on a host that provides `webServer`.
  *
- * Called from inside `ctx.inject(['webServer', 'connection'], …)`, so a host
- * without a web server never reaches this function and the eleven tools stay
- * available. 宿主没有 `connection`（给不出 DSH 访问校验）时同样到不了这里：
- * 宁可没有面板，也不留一条不校验的路由。
+ * Called from inside `ctx.inject(['webServer'], …)`, so a host without a web
+ * server never reaches this function and the eleven tools stay available.
+ * 每条路由都声明 `auth: 'required'`：面板宁可打不开，也不留一条不校验的路由。
  *
  * **Registration is per-group and non-fatal.** `webServer.register` throws on a
  * duplicate `(kind, path)` — that is a composition-level contract in the host,
@@ -769,7 +756,7 @@ function registerStateRoutes(ctx: WebServerContext, gate: Gate): () => void {
  * So: one thunk per group, one `try/catch` per group, the disposer collected
  * only on success, and the effect registered unconditionally afterwards.
  *
- * @param ctx — the scoped context that carries `webServer` and `connection`.
+ * @param ctx — the scoped context that carries `webServer`.
  * @param gate — `apply()` 里建好的工具开关；`/state` 读它，`POST /tools` 写它。
  */
 export function installWorkbenchRoutes(ctx: WebServerContext, gate: Gate): void {

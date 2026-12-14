@@ -446,15 +446,6 @@ class FakeWebServer extends Service {
   }
 }
 
-class FakeConnection extends Service {
-  constructor(ctx) {
-    super(ctx, 'connection')
-  }
-
-  requestRejection() {
-    return undefined
-  }
-}
 
 /** 一条请求；`agent: false` 让 keep-alive 套接字不拖住脚本退出。 */
 async function request(port, path, options) {
@@ -490,7 +481,6 @@ async function boot(projectPath) {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = await ctx.plugin(FakeWebServer)
-  await webServerFiber.ctx.plugin(FakeConnection)
   const fiber = await ctx.plugin(plugin, {
     enabled: true,
     projectPath,

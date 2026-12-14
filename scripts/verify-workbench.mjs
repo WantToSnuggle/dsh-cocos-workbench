@@ -128,19 +128,38 @@ const routeTables = new Map()
  */
 const FAILING_PATHS = new Set()
 
+/**
+ * 替身对凭据的判定：带这个头的请求算已认证。
+ *
+ * DSH 0.3 起认证在**路由层**完成——注册时给 `auth`，未授权的请求在进 handler 之前
+ * 就被拒。替身照此实现，所以「每条路由都声明了 required」是被真的执行的断言，而不是
+ * 只把源码读一遍。
+ */
+const CREDENTIAL_HEADER = 'x-fake-peer'
+
+/** 置为 401/403 时，替身像宿主一样直接拒掉每一条需要认证的路由。 */
+let authRejection
+
 class FakeWebServer extends Service {
   constructor(ctx) {
     super(ctx, 'webServer')
     this.httpServer = createServer((req, res) => {
       const routes = routeTables.get(this.boundPort)
       const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
-      const handler = routes?.get(pathname)
-      if (handler === undefined) {
+      const route = routes?.get(pathname)
+      if (route === undefined) {
         res.writeHead(404, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'no-route', pathname }))
         return
       }
-      void Promise.resolve(handler(req, res)).catch((error) => {
+      // 准入先于一切：与宿主一样，被拒的请求拿不到路由的任何信息，响应体为空。
+      const rejection = routeRejection(route, req)
+      if (rejection !== undefined) {
+        res.writeHead(rejection)
+        res.end()
+        return
+      }
+      void Promise.resolve(route.handler(req, res)).catch((error) => {
         if (!res.headersSent) {
           res.writeHead(500, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: String(error?.message ?? error) }))
@@ -185,7 +204,7 @@ class FakeWebServer extends Service {
       throw new Error(`webserver: duplicate exact route "${route.path}"`)
     }
     if (routes.has(route.path)) throw new Error(`duplicate route ${route.path}`)
-    routes.set(route.path, route.handler)
+    routes.set(route.path, { handler: route.handler, auth: route.auth })
     return () => {
       routes.delete(route.path)
     }
@@ -197,45 +216,47 @@ class FakeWebServer extends Service {
     return routes === undefined ? [] : [...routes.keys()].sort()
   }
 
+  /** 每条已注册路由声明的 `auth`，给「都声明了 required」这类断言用。 */
+  authOf() {
+    const routes = routeTables.get(this.boundPort)
+    return routes === undefined ? {} : Object.fromEntries([...routes].map(([path, route]) => [path, route.auth]))
+  }
+
   async [Service.dispose]() {
     await this.close()
   }
 }
 
 /**
- * 假 `connection` 对 {@link FakeConnection.requestRejection} 的应答；`undefined` 表示放行。
+ * 一条路由对一次请求的准入结论；`undefined` 表示放行。
  *
- * 放在模块级而不是实例字段上，原因同 `routeTables`：测试经 Cordis 代理改字段，
- * 改不到方法真正运行的那个实例上。
+ * 未声明 `auth` 按宿主的默认值 `required` 处理。
  */
-let connectionRejection
-
-/**
- * 宿主 `connection` 服务的替身，对应 DSH 访问校验。
- *
- * 真实服务对不带浏览器凭据、或过不了 Host/Origin 栅栏的请求应答 401/403；
- * 替身只应答测试设定的值——这里要断言的是每条路由都「先问过」，不是宿主怎么判。
- */
-class FakeConnection extends Service {
-  constructor(ctx) {
-    super(ctx, 'connection')
-  }
-
-  requestRejection() {
-    return connectionRejection
-  }
+function routeRejection(route, req) {
+  const policy = route.auth ?? 'required'
+  if (policy === 'deny') return 403
+  if (authRejection !== undefined) return authRejection
+  if (policy === 'anonymous') return undefined
+  return req.headers[CREDENTIAL_HEADER] === undefined ? 401 : undefined
 }
 
 /** One HTTP request with full control over method and headers. */
 async function request(port, path, options = {}) {
   const { request: httpRequest } = await import('node:http')
+  // 默认带凭据头：这些断言说的是路由自己的行为，不是宿主怎么认人。调用方给的
+  // headers 是**叠加**的（Host/Origin 那几条要自己指定 host），`anonymous: true`
+  // 才是「这条请求没有凭据」。
+  const headers = { ...(options.headers ?? {}) }
+  if (options.anonymous !== true && headers[CREDENTIAL_HEADER] === undefined) {
+    headers[CREDENTIAL_HEADER] = 'owner'
+  }
   return new Promise((done, fail) => {
     const call = httpRequest({
       host: '127.0.0.1',
       port,
       path,
       method: options.method ?? 'GET',
-      headers: options.headers ?? {},
+      headers,
       // One socket per request: a pooled keep-alive socket would outlive the
       // test and keep the server's `close()` waiting.
       agent: false,
@@ -272,9 +293,6 @@ async function boot(withWebServer, beforePlugin) {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   const webServerFiber = withWebServer ? await ctx.plugin(FakeWebServer) : null
-  // 路由软依赖 `connection`（DSH 访问校验）。挂在 webServer 的 fiber 下，
-  // 随它一起销毁：子 fiber 的 disposer 注册在父 fiber 上。
-  if (withWebServer) await webServerFiber.ctx.plugin(FakeConnection)
   // Runs before the plugin loads, which is the only moment an exporter can be
   // attached in time to see what `installWorkbenchRoutes` logs during assembly.
   beforePlugin?.(ctx)
@@ -298,6 +316,12 @@ try {
   const paths = webServer.paths()
   check('the exact /state route is registered', paths.includes(`${ROUTE_PREFIX}/state`), `${ROUTE_PREFIX}/state`)
   check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)), paths.join(', '))
+  // DSH 0.3 起认证在路由层完成：路由没声明 `auth` 就按宿主的默认值 `required` 走，
+  // 但那样代码里看不出「这条路由要认证」。这里把声明钉住。
+  const authOf = webServer.authOf()
+  const undeclared = Object.entries(authOf).filter(([, auth]) => auth !== 'required').map(([path]) => path)
+  check('every workbench route declares auth=required', undeclared.length === 0,
+    undeclared.length === 0 ? `${Object.keys(authOf).length} routes` : `missing on ${undeclared.join(', ')}`)
   // t38 closed a loop that has to stay closed: per-group `try/catch` turns a
   // duplicate-path collision from a crash into a *silent downgrade*, so something
   // has to fail loudly when a group stops registering. These are the paths each
@@ -426,11 +450,14 @@ try {
 
   // --- DSH 访问校验 ------------------------------------------------------------
   //
-  // 每条路由动手之前先问宿主的 `connection` 服务：同一浏览器里开着的任意网页、或者
-  // 扫到端口的脚本，没有 DSH 凭据就不能触发构建、改写设置。状态码是宿主给的，
-  // 响应体为空——与宿主自带路由的应答一致，不向未授权的调用方透露任何路由信息。
+  // DSH 0.3 起认证在**路由层**完成：路由注册时声明 `auth`，宿主在调用 handler 之前
+  // 就做完 Host/Origin 栅栏与凭据校验。插件不再自己问 `connection`（那个方法已从宿主
+  // 移除），所以这里断言的是「宿主会照 `auth` 挡住没凭据的请求」——用替身模拟宿主的
+  // 这一层，而不是模拟一个已经不存在的插件调用。
+  //
+  // 被拒的应答状态码来自宿主、响应体为空，不向未授权的调用方透露任何路由信息。
 
-  connectionRejection = 401
+  authRejection = 401
   const deniedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
   check('宿主拒绝的请求在 /state 上得到宿主的状态码', deniedState.status === 401, String(deniedState.status))
   check('被拒绝的 /state 不带响应体', deniedState.text === '', JSON.stringify(deniedState.text))
@@ -451,15 +478,22 @@ try {
     deniedWrongMethod.status === 401 && deniedWrongMethod.text === '',
     `${deniedWrongMethod.status} ${JSON.stringify(deniedWrongMethod.text)}`)
 
-  connectionRejection = 403
+  authRejection = 403
   const forbiddenState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
   check('宿主的 403 原样透传',
     forbiddenState.status === 403 && forbiddenState.text === '',
     `${forbiddenState.status} ${JSON.stringify(forbiddenState.text)}`)
 
-  connectionRejection = undefined
+  authRejection = undefined
   const readmittedState = await request(webServer.port, `${ROUTE_PREFIX}/state`)
   check('宿主放行后请求恢复 200', readmittedState.status === 200, String(readmittedState.status))
+
+  // 没带凭据的请求由替身按 `auth: required` 挡在 handler 之外——这条断言直接钉住
+  // 「路由确实声明了 required」，而不是靠源码里的字符串。
+  const anonymousState = await request(webServer.port, `${ROUTE_PREFIX}/state`, { anonymous: true })
+  check('没有凭据的请求被挡在 handler 之外（auth=required）',
+    anonymousState.status === 401 && anonymousState.text === '',
+    `${anonymousState.status} ${JSON.stringify(anonymousState.text)}`)
 
   // --- unknown paths ----------------------------------------------------------
 

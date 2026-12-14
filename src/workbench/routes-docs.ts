@@ -47,7 +47,7 @@ import {
   json,
   methodOf,
   readBody,
-  requireAdmitted,
+  ROUTE_AUTH,
   requireLoopback,
   type WebServerContext,
 } from './routes.js'
@@ -354,8 +354,8 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + '/docs',
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       const method = methodOf(req)
       if (method !== 'GET') {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${method} is not allowed on /docs.`,
@@ -370,8 +370,8 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + '/docs/file',
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       const method = methodOf(req)
       if (method !== 'GET' && method !== 'POST') {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${method} is not allowed on /docs/file.`,
@@ -425,8 +425,8 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + '/docs/image',
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== 'GET') {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on /docs/image.`,
           `Use GET ${ROUTE_PREFIX}/docs/image?path=images%2Fa.png.`))
@@ -475,8 +475,8 @@ export function registerDocsRoutes(ctx: WebServerContext): () => void {
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PREFIX + '/docs/asset',
+    auth: ROUTE_AUTH,
     handler: async (req, res) => {
-      if (!requireAdmitted(ctx, req, res)) return
       if (methodOf(req) !== 'POST') {
         json(res, 405, err(WB_CODES.methodNotAllowed, `Method ${methodOf(req)} is not allowed on /docs/asset.`,
           `Use POST ${ROUTE_PREFIX}/docs/asset.`))

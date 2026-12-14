@@ -1,6 +1,6 @@
 {
   "name": "dsh-cocos-workbench",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepSeek Harness plugin that drives Cocos Creator 4 projects: project scaffold, build, preview and MCP scene tools.",
   "keywords": [
     "dsh",
@@ -132,7 +132,8 @@
     "verify:markdown-table": "node scripts/verify-markdown-table.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.1"
   },
   "publishConfig": {
     "tag": "latest"
