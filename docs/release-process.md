@@ -109,7 +109,7 @@ git diff --stat                  # 应当只有 package.json / package-lock.json
 
 ```powershell
 npm run build     # tsc + scripts/build-client.mjs
-npm run verify    # 串行跑 17 个回归脚本，开头先 build 一次
+npm run verify    # 串行跑 27 个回归脚本，开头先 build 一次
 ```
 
 - `verify` 全绿是发布门槛。
