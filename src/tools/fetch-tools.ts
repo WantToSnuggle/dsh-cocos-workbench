@@ -994,6 +994,16 @@ export function createFetchTool(deps: FetchDeps = {}) {
         filesFailed: 0,
       }
     },
+    // 唯一没有 presentCall 的工具：缺了它，下载在 UI 上只剩一行通用标题，
+    // 看不出下的是哪个仓库、写到哪里——而这两点正是事后要复核的东西。
+    presentCall(args) {
+      const tree = args.tree as { repo?: string; prefix?: string } | undefined
+      const title = tree === undefined
+        ? `cocos_fetch ${String(args.url ?? '')}`
+        : `cocos_fetch ${tree.repo ?? ''} ${tree.prefix ?? ''}`.trim()
+      // 写文件，不是读：kind 让 UI 用「产出物」而不是「查询」的方式呈现。
+      return { card: 'generic', title, kind: 'fetch' }
+    },
   })
 
   /** 子目录模式：取清单，再把每个 blob 下到 destDir。 */

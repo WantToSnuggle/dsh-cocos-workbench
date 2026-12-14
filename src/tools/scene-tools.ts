@@ -235,7 +235,8 @@ const sceneCreateTool = defineTool({
     )
   },
   presentCall(args) {
-    return { card: 'generic', title: `cocos_scene_create ${args.baseName}`, kind: 'execute' }
+    // 新建一个场景资产文件，不是「跑一个动作」。
+    return { card: 'generic', title: `cocos_scene_create ${args.baseName}`, kind: 'edit' }
   },
 })
 
@@ -390,7 +391,10 @@ const sceneNodeTool = defineTool({
     return callScene('scene-delete-node', { options: deleteOptions }, options)
   },
   presentCall(args) {
-    return { card: 'generic', title: `cocos_scene_node ${args.action} ${args.path}`, kind: 'execute' }
+    // kind 是 DSH 里与 MCP 工具注解对等的东西：UI 与策略层据此决定怎么呈现、要不要拦。
+    // delete 是破坏性的，报 execute 会让「删除一个节点」和「跑一次构建」看起来同权。
+    const kind = args.action === 'delete' ? 'delete' : args.action === 'update' ? 'edit' : 'execute'
+    return { card: 'generic', title: `cocos_scene_node ${args.action} ${args.path}`, kind }
   },
 })
 

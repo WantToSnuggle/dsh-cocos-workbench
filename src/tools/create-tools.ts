@@ -195,7 +195,8 @@ const createTool = defineTool({
     })
   },
   presentCall(args) {
-    return { card: 'generic', title: `cocos_create ${args.project}`, kind: 'execute' }
+    // 产出是一整个项目目录（package.json、settings/、assets/ 骨架），不是跑一次动作。
+    return { card: 'generic', title: `cocos_create ${args.project}`, kind: 'edit' }
   },
 })
 
