@@ -156,12 +156,13 @@ export class BuildManager {
       phase: 'running',
       startedAt,
       notes: [],
+      workspace: request.workspace,
     }
 
     this.#running.set(task.taskId, task)
     this.#byProject.set(key, task.taskId)
     this.#controllers.set(task.taskId, new AbortController())
-    this.#events.emit('start', task)
+    this.#emit('start', task)
 
     // Deliberately not awaited: the tool returns the handle immediately.
     void this.#execute(task, request, sink)
@@ -206,8 +207,28 @@ export class BuildManager {
       task.reason = error instanceof Error ? error.message : String(error)
     } finally {
       this.#settle(task)
-      this.#events.emit('finish', task)
+      this.#emit('finish', task)
       await this.#announce(task, sink)
+    }
+  }
+
+  /**
+   * 发一个生命周期事件；监听器抛错只记一行日志，不往外传。
+   *
+   * 监听器是插件外面挂进来的，它抛错不能连累构建本身：`start` 那里抛错，任务已经登记
+   * 却永远不会执行（项目从此一直判忙，控制器也漏掉）；`finish` 那里抛错，会跳过完成
+   * 通知，并变成一个没人接的 rejection。
+   */
+  #emit(event: keyof BuildManagerEvents, task: BuildTask): void {
+    try {
+      this.#events.emit(event, task)
+    } catch (error) {
+      logger.warn(
+        'build %s: a "%s" listener threw: %s',
+        task.taskId,
+        event,
+        error instanceof Error ? error.message : String(error),
+      )
     }
   }
 

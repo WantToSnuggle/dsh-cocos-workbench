@@ -168,12 +168,20 @@ function projectProblem(projectPath: string): string | undefined {
  * 会把它们全部列出来、`cancel` 能取消任何一个，于是 A 工作区的构建出现在 B 工作区
  * 的任务列表里，B 还能把它掐掉。
  *
- * 判据是任务的 `projectPath` 与本工作区记着的项目相同（大小写/分隔符归一后比较）。
- * 拿不到工作区（旧壳、脚本）时全部可见，与改造前一致；有工作区但没记着项目时**什么都
- * 看不见**——那时没有任何项目属于这个工作区。
+ * 判据有两条，任一成立即可：
+ *
+ * 1. 任务是这个工作区**自己发起**的（`start` 时记下的工作区键）。`start` 的项目来自
+ *    `resolveProjectPath`：显式 `project` 参数、配置里的默认项目都可以，两者都不在工作区
+ *    的记录里。只按记录比的话，工作区没在面板里选过项目时，发起者自己都查不到、也取消
+ *    不了自己刚起的构建。
+ * 2. 任务的 `projectPath` 与本工作区记着的项目相同（大小写/分隔符归一后比较）。
+ *
+ * 拿不到工作区（旧壳、脚本）时全部可见，与改造前一致；有工作区但既没记着项目、也不是
+ * 自己发起的任务**什么都看不见**——那时没有任何项目属于这个工作区。
  */
 export function visibleTo(task: BuildTask, workspace: string | undefined): boolean {
   if (workspace === undefined) return true
+  if (task.workspace !== undefined && task.workspace === workspace) return true
   const own = selectionOf(workspace)
   if (own === undefined || own === null) return false
   return normalizeWorkspaceKey(task.projectPath) === normalizeWorkspaceKey(own)
@@ -358,7 +366,7 @@ const buildTool = defineTool({
   async execute(args, exec): Promise<BuildView> {
     const action = args.action ?? 'start'
     // 构建任务是进程级的（`manager.running()` / `settled()` 返回全进程），
-    // 但「哪些是我的」按工作区算：判据是任务的 `projectPath` 与本工作区记着的项目相同。
+    // 但「哪些是我的」按工作区算：自己发起的，或者 `projectPath` 与本工作区记着的项目相同。
     const workspace = workspaceKeyOfAgent(exec.agent)
     let manager
     try {
@@ -462,7 +470,7 @@ const buildTool = defineTool({
 
     try {
       const task = manager.start(
-        { projectPath, platform, options, timeoutMs },
+        { projectPath, platform, options, timeoutMs, workspace },
         sink,
       )
       const view = viewOf(task, action)

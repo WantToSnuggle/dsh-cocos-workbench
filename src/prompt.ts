@@ -128,7 +128,7 @@ export const FAILURE_PLAYBOOK: readonly FailureMode[] = [
     symptom: '`cocos_mcp_call` fails with a transport error or a handshake timeout',
     cause: 'The `start-mcp-server` child died: engine init failure, out of memory, or a killed '
       + 'process.',
-    fix: 'fix the underlying problem, then call `cocos_mcp_status` with `restart: true`',
+    fix: 'fix the underlying problem, then call `cocos_mcp_status` with `action: "restart"`',
     automatic: 'One automatic restart per failure budget; once that is spent the build falls back to '
       + 'the cold `cocos build` CLI path.',
   },

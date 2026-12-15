@@ -16,7 +16,7 @@
  * - A4 显式 `project` 参数永远最高。
  * - A5 相对路径一律拒绝。
  * - A6 拿不到工作区时退回进程级语义（老壳不能坏）。
- * - B1..B4 构建任务按工作区可见。
+ * - B1..B7 构建任务按工作区可见（自己发起的，或本工作区记着的项目）。
  * - C1..C3 daemon 按工作区可见。
  */
 
@@ -133,6 +133,15 @@ check('B4 without a workspace everything is visible (legacy callers)',
 rememberSelection(key(WS_B), null)
 check('B5 a workspace with no project sees no build task',
   visibleTo(taskOf(PROJECT_A), key(WS_B)) === false)
+
+// B6/B7：★ 发起者自己永远看得见自己起的构建。`start` 的项目可以是显式 `project` 参数或
+// 配置里的默认项目，两者都不在工作区的记录里；只按记录比的话，工作区没在面板里选过项目
+// 时，发起者自己都查不到、也取消不了自己刚起的构建。
+forgetAllSelections()
+check('B6 a workspace sees the build it started itself, with nothing remembered',
+  visibleTo({ ...taskOf(PROJECT_A), workspace: key(WS_A) }, key(WS_A)) === true)
+check('B7 another workspace still does not see it',
+  visibleTo({ ...taskOf(PROJECT_A), workspace: key(WS_A) }, key(WS_B)) === false)
 
 console.log('\nC. visibleDaemons — daemon 的工作区可见性')
 

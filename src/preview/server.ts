@@ -557,6 +557,10 @@ export class PreviewServer {
   #lanToken = ''
   #lanUrl: string | null = null
   #lanIdleTimer: NodeJS.Timeout | undefined
+  /** 在途的 `openLan()`；并发调用共用它，而不是各起一个监听。 */
+  #lanOpening: Promise<LanSession> | undefined
+  /** 每次 `closeLan()` 加一：在途的 `openLan()` 醒来后据此判断自己是否已经作废。 */
+  #lanGeneration = 0
 
   /** Design resolution handed to the phone shell. */
   #designWidth: number
@@ -1090,14 +1094,36 @@ export class PreviewServer {
    * Open the device view: a second socket on the LAN address, gated by a token.
    *
    * @returns the URL to show (and encode as a QR code) plus the SVG path of that
-   *   code. Repeated calls reuse the open view rather than piling up sockets.
+   *   code. Repeated calls reuse the open view rather than piling up sockets,
+   *   and concurrent calls share one in-flight open.
    * @throws when there is no LAN address to listen on — a laptop with only a
-   *   loopback or a link-local interface genuinely cannot serve a phone.
+   *   loopback or a link-local interface genuinely cannot serve a phone — or
+   *   when the view was closed while it was still opening.
    */
   async openLan(): Promise<LanSession> {
     if (this.#lanUrl !== null && this.#lanServer !== undefined) {
       return { url: this.#lanUrl, port: this.#lanPort, qr: this.qrPath() }
     }
+    // 并发调用共用同一次开监听：各起一个的话，后一个会覆盖 `#lanServer`，前一个既没人
+    // 收得到也关不掉（`closeLan()` 只认 `#lanServer`），却还在对局域网暴露构建目录。
+    const pending = this.#lanOpening
+    if (pending !== undefined) return pending
+    const opening = this.#bindLan(this.#lanGeneration)
+    this.#lanOpening = opening
+    const clear = (): void => {
+      if (this.#lanOpening === opening) this.#lanOpening = undefined
+    }
+    // 顺带接住 rejection：在途的 Promise 不能没人管，否则关掉时它会变成 unhandled rejection。
+    opening.then(clear, clear)
+    return opening
+  }
+
+  /**
+   * 真正去开监听的那一步。
+   *
+   * @param generation - 进来那一刻的代次；绑定期间被 `closeLan()` / `stop()` 过就作废。
+   */
+  async #bindLan(generation: number): Promise<LanSession> {
     const address = lanAddress()
     if (address === '') {
       throw new Error(
@@ -1121,6 +1147,16 @@ export class PreviewServer {
     })
 
     await this.#listen(server, 0, address)
+    if (generation !== this.#lanGeneration) {
+      // 绑定期间被关过：这次的结果已经没人要了，不能挂回 `#lanServer`——挂上去就再也
+      // 收不掉，目录会一直暴露在局域网上。
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
+        server.closeAllConnections?.()
+      })
+      throw new Error('The device view was closed while it was opening; open it again.')
+    }
+
     const bound = (server.address() as AddressInfo | null)?.port ?? 0
     this.#lanServer = server
     this.#lanPort = bound
@@ -1136,6 +1172,9 @@ export class PreviewServer {
   async closeLan(): Promise<boolean> {
     const server = this.#lanServer
     const wasOpen = server !== undefined
+    // 在途的开监听从这一刻起作废：它醒来后必须自己关掉自己，而不是把监听挂回来。
+    this.#lanGeneration += 1
+    this.#lanOpening = undefined
     this.#lanServer = undefined
     this.#lanUrl = null
     this.#lanToken = ''

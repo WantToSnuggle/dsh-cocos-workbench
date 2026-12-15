@@ -25,6 +25,8 @@ export interface BuildRequest {
   options?: Record<string, unknown>
   /** Wall-clock budget; defaults to {@link DEFAULT_BUILD_TIMEOUT_MS}. */
   timeoutMs?: number
+  /** 发起这次构建的工作区键（`workspaceKeyOfAgent`）；拿不到会话时缺席。 */
+  workspace?: string
 }
 
 /**
@@ -46,6 +48,8 @@ export interface BuildTask {
   phase: BuildPhase
   /** Epoch ms when the task was accepted. */
   startedAt: number
+  /** 发起这个任务的工作区键；只用于工作区可见性，不进模型视图。 */
+  workspace?: string
   /** Epoch ms when the task settled. */
   finishedAt?: number
   /** Wall-clock duration once settled. */

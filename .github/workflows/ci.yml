@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  hermetic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # 纯内存子集：不依赖仓库外的夹具、运行中的 GUI 或 VS Code 状态库，干净检出必绿。
+      # 需要实机的那一半是 `npm run verify:machine`。
+      - run: npm run verify:hermetic
