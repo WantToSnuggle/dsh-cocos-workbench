@@ -5,7 +5,7 @@
  * would, and then drives the model-facing tools against a **real**
  * `cocos start-mcp-server` child process for the test project:
  *
- *   layer 1 — `cocos_scene_create`, `cocos_scene_node`, `cocos_scene_query`
+ *   layer 1 — `cocos_scene_create`, `cocos_scene_node`, `cocos_scene_batch`, `cocos_scene_query`
  *   layer 2 — `cocos_mcp_status`, `cocos_mcp_list`, `cocos_mcp_call`
  *
  * It also checks the module-level `mcpCall` / `mcpListTools` facade that later

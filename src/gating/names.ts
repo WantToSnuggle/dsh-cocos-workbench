@@ -1,5 +1,5 @@
 /**
- * The fifteen tool names this plugin registers, in one place.
+ * The sixteen tool names this plugin registers, in one place.
  *
  * The gate has to name exactly the tools it masks, and a typo is not a silent
  * no-op: `tools.restrict()` rejects an unknown name and the throw happens while
@@ -20,6 +20,8 @@ export const COCOS_CREATE = 'cocos_create'
 export const COCOS_SCENE_CREATE = 'cocos_scene_create'
 /** `cocos_scene_node` — create/update/delete one node. */
 export const COCOS_SCENE_NODE = 'cocos_scene_node'
+/** `cocos_scene_batch` — apply many node operations in one call. */
+export const COCOS_SCENE_BATCH = 'cocos_scene_batch'
 /** `cocos_scene_query` — read the open scene or one node. */
 export const COCOS_SCENE_QUERY = 'cocos_scene_query'
 /** `cocos_build` — the asynchronous build. */
@@ -54,6 +56,7 @@ export const GATEABLE_TOOLS = [
   COCOS_CREATE,
   COCOS_SCENE_CREATE,
   COCOS_SCENE_NODE,
+  COCOS_SCENE_BATCH,
   COCOS_SCENE_QUERY,
   COCOS_BUILD,
   COCOS_PREVIEW,

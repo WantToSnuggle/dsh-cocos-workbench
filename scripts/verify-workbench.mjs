@@ -12,7 +12,7 @@
  * - **The gates run in the right order.** A wrong method answers 405 and a
  *   foreign `Host` answers 403 — over real HTTP, so `req.socket.remoteAddress`
  *   and the header parsing are exercised as the host will exercise them.
- * - **A host without `webServer` still gets the fifteen tools.** This is the whole
+ * - **A host without `webServer` still gets the sixteen tools.** This is the whole
  *   reason the service is soft-injected; a hard dependency would silently take
  *   the tool chain down on the desktop profile.
  * - **`WORKBENCH_PLATFORMS` cannot drift from the build tool's list.** The two
@@ -1097,7 +1097,7 @@ await webServerFiber.dispose()
 const bare = await boot(false)
 check('the plugin loads without a webServer service', bare.ctx.get('tools') !== undefined)
 const toolNames = bare.ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('cocos_'))
-check('all fifteen tools register without webServer', toolNames.length === 15, `${toolNames.length}: ${toolNames.join(',')}`)
+check('all sixteen tools register without webServer', toolNames.length === 16, `${toolNames.length}: ${toolNames.join(',')}`)
 await bare.fiber.dispose()
 
 // --- t38: one failing route group must not take the later groups down --------
@@ -1216,7 +1216,7 @@ check('assembly survives every group failing',
   `build ${String(getBuildManager() !== undefined)} preview ${String(getPreviewManager() !== undefined)} mcp ${String(hasMcpService())}`)
 check('no route is registered when every group failed', allFailedPaths.length === 0, allFailedPaths.join(', '))
 check('the tools still register when every route group failed',
-  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 15,
+    allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 16,
   `${allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length} tools`)
 check('the teardown effect is registered even when every group failed',
   effectLabels.includes('dsh-cocos-workbench.workbench'),

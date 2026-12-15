@@ -38,6 +38,7 @@ const LAYERED_TOOLS = [
   'cocos_create',
   'cocos_scene_create',
   'cocos_scene_node',
+  'cocos_scene_batch',
   'cocos_scene_query',
   'cocos_mcp_status',
   'cocos_mcp_list',
@@ -174,6 +175,7 @@ check(
 
 const sceneCreateSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_scene_create')
 const sceneNodeSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_scene_node')
+const sceneBatchSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_scene_batch')
 const sceneQuerySchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_scene_query')
 const listSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_mcp_list')
 const callSchema = ctx.tools.schemas().find((schema) => schema.name === 'cocos_mcp_call')
@@ -200,6 +202,28 @@ check(
   'cocos_scene_query defaults to the current scene',
   sceneQuerySchema?.parameters.properties?.target?.enum?.join(',') === 'current,node',
   JSON.stringify(sceneQuerySchema?.parameters.properties?.target?.enum),
+)
+check(
+  'cocos_scene_batch takes an operations array, not a single node',
+  sceneBatchSchema?.parameters.required?.includes('operations') === true
+    && sceneBatchSchema?.parameters.properties?.operations?.type === 'array'
+    && sceneBatchSchema?.parameters.properties?.path === undefined,
+  JSON.stringify(sceneBatchSchema?.parameters.required),
+)
+check(
+  'cocos_scene_batch accepts the same per-node fields as cocos_scene_node',
+  (() => {
+    const single = Object.keys(sceneNodeSchema?.parameters.properties ?? {})
+    const batched = Object.keys(sceneBatchSchema?.parameters.properties?.operations?.items?.properties ?? {})
+    // 单节点工具有的 action/path/nodeType/name/position...，批量项里都得有，
+    // 否则「照搬过去」这件事就不成立，模型只能靠猜。
+    const missing = single.filter((key) => !batched.includes(key) && key !== 'project' && key !== 'timeoutMs')
+    return missing.length === 0
+  })(),
+  `missing: ${Object.keys(sceneNodeSchema?.parameters.properties ?? {})
+    .filter((key) => !Object.keys(sceneBatchSchema?.parameters.properties?.operations?.items?.properties ?? {}).includes(key)
+      && key !== 'project' && key !== 'timeoutMs')
+    .join(',') || '(none)'}`,
 )
 check(
   'cocos_mcp_list takes a keyword, not a filter',
@@ -266,6 +290,21 @@ check(
   'cocos_scene_query requires path for target "node"',
   missingPathText.includes('requires `path`'),
   missingPathText.split('\n')[0],
+)
+
+// 批量工具的空数组必须在本地就挡下来：放下去会得到一句「0 个操作都成功了」，
+// 模型会以为改过了。
+const emptyBatch = await ctx.tools.execute({
+  callId: 'verify-load-5b',
+  name: 'cocos_scene_batch',
+  arguments: { operations: [] },
+  signal: AbortSignal.timeout(10_000),
+})
+const emptyBatchText = emptyBatch.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+check(
+  'cocos_scene_batch rejects an empty operations array',
+  emptyBatchText.includes('non-empty array'),
+  emptyBatchText.split('\n')[0],
 )
 
 // `cocos_create` rejects an unusable scene name before it spawns anything, so

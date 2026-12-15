@@ -293,8 +293,8 @@ try {
   await ctx.parallel('agent/created', { agent: switchedOn })
   await ctx.parallel('agent/created', { agent: untouched })
   check(
-    'a workspace switched on in <profileContext.dir>/cocos-switch.json sees all fifteen tools',
-    cocosToolsOf(switchedOn).length === 15,
+    'a workspace switched on in <profileContext.dir>/cocos-switch.json sees all sixteen tools',
+    cocosToolsOf(switchedOn).length === 16,
     `${cocosToolsOf(switchedOn).length}`,
   )
   check(
@@ -304,7 +304,7 @@ try {
   )
   check(
     'the global registry is unaffected by either switch',
-    ctx.tools.schemas().filter((schema) => schema.name.startsWith('cocos_')).length === 15,
+    ctx.tools.schemas().filter((schema) => schema.name.startsWith('cocos_')).length === 16,
   )
   await standing.dispose()
 

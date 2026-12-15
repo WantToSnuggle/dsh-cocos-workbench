@@ -53,7 +53,7 @@ export const name = 'dsh-cocos-workbench'
  * pipeline guidance.
  *
  * `skills` 刻意**不在**这里：技能是加分项，宿主没有 `@deepseek-ai/dsh-skill`
- * 时应该少一个技能，而不是让整行插件挂起、15 个工具一起消失。它在 `apply` 里用
+ * 时应该少一个技能，而不是让整行插件挂起、16 个工具一起消失。它在 `apply` 里用
  * `ctx.inject(['skills'], …)` 做软依赖，和下面 `webServer` 同一套路。
  */
 export const inject = ['tools', 'systemPrompt']
@@ -74,7 +74,7 @@ export interface Config {
   /**
    * 没有在「Cocos 工作台」里开过开关的工作区，工具默认可见还是隐藏。
    *
-   * 缺省 `true`：15 个工具和 Cocos 提示段对每个工作区都是关的，直到在工作台里打开一次。
+   * 缺省 `true`：16 个工具和 Cocos 提示段对每个工作区都是关的，直到在工作台里打开一次。
    * 那个选择记在 `<profile>/cocos-switch.json` 里，按工作区区分，跨重启保留。
    * 写 `false` 则全局可见、不看开关——给没有工作台可点的宿主（没有 `webServer`）留的出口。
    * 与 {@link Config.enabled} 无关：`enabled: false` 一个工具都不注册；`hidden` 全部注册、
@@ -185,7 +185,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // 技能完全一样，插件却仍然自带内容。
   //
   // 走 `ctx.inject` 而不是插件的 `inject` 列表：`skills` 是宿主服务，缺失时应该只是
-  // 少一个技能，而不是整行插件挂起——那样 15 个工具会一起消失。
+  // 少一个技能，而不是整行插件挂起——那样 16 个工具会一起消失。
   //
   // 注册落在**全局层**：这一行挂在 profile 根，`ctx` 就是根上下文，每个 agent preset
   // 都看得到。`includeDefaultRoots: false` 是关键——否则这个 provider 会把自己的名字
@@ -277,7 +277,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }, 'dsh-cocos-workbench.daemon')
 
   // The prompt section comes before the tools: it tells the model the pipeline
-  // order and the traps, which is what makes fifteen tools enough instead of
+  // order and the traps, which is what makes sixteen tools enough instead of
   // registering the server's ~105 MCP tools individually.
   registerSystemPrompt(ctx, (scope) => gate.isHidden(scope))
 
@@ -320,14 +320,14 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Every name the gate denies is registered now, so a mask computed from a
   // half-built registry can be replaced by the real one. Doing this last is the
   // whole point of the switch being a restriction rather than a registration
-  // decision: the fifteen tools are always registered, and a hidden session only
+  // decision: the sixteen tools are always registered, and a hidden session only
   // stops seeing them.
   gate.markReady()
 
   // The workbench routes are a *soft* dependency: `webServer` is a host service
   // that the desktop profile may not provide at all. Reaching it through
   // `ctx.inject` instead of the plugin's own `inject` list means a host without
-  // it leaves this child fiber pending and the fifteen tools above unaffected —
+  // it leaves this child fiber pending and the sixteen tools above unaffected —
   // whereas a hard dependency would fail the whole plugin to assemble and take
   // the tool chain down with the panel.
   // 访问校验不在这里做：DSH 0.3 起 `webServer.register` 接受 `auth`，宿主在调用
