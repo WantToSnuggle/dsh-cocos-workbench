@@ -347,7 +347,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   logger.info(
     'dsh-cocos-workbench %s loaded; cocos_ping, cocos_doctor, cocos_create, cocos_scene_create, cocos_scene_node, '
-    + 'cocos_scene_query, cocos_build, cocos_preview, cocos_game, cocos_mcp_status, cocos_mcp_list, '
+    + 'cocos_scene_batch, cocos_scene_query, cocos_build, cocos_preview, cocos_game, cocos_mcp_status, cocos_mcp_list, '
     + 'cocos_mcp_call, cocos_find_env, cocos_configure_env, cocos_fetch registered',
     version,
   )

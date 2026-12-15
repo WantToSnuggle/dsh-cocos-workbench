@@ -2275,7 +2275,7 @@ dsh --profile web --dump-config | grep -A3 cocos4
 
 16 个工具（顺序与工具表一致）：`cocos_ping`、`cocos_doctor`、`cocos_find_env`、
 `cocos_configure_env`、`cocos_create`、`cocos_scene_create`、`cocos_scene_node`、
-`cocos_scene_query`、`cocos_build`、`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、
+`cocos_scene_batch`、`cocos_scene_query`、`cocos_build`、`cocos_preview`、`cocos_mcp_status`、`cocos_mcp_list`、
 `cocos_mcp_call`、`cocos_fetch`、`cocos_game`。
 ### 临时挂载（不改 profile）
 

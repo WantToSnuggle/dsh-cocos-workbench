@@ -214,8 +214,8 @@ const SYNTHETIC_TOUCH = inShell(`() => {
 // ============================================================ A. static layer
 console.log('\n--- A. gate and step validation (no browser)\n')
 
-  check('the gate covers sixteen tools and cocos_game is one of them',
-    GATEABLE_TOOLS.length === 16 && GATEABLE_TOOLS.includes('cocos_game'),
+check('the gate covers sixteen tools and cocos_game is one of them',
+  GATEABLE_TOOLS.length === 16 && GATEABLE_TOOLS.includes('cocos_game'),
   `${GATEABLE_TOOLS.length}: ${GATEABLE_TOOLS.join(',')}`)
 
 function rejectsSteps(steps, needle) {

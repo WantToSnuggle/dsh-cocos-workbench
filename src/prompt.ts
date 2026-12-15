@@ -215,7 +215,7 @@ export function buildCocosPromptText(): string {
       + 'fresh install lives under `DSH-Data\\cocos` (`cocos-cli-main` + `engine-src`); the CLI reads '
       + '`enginePath` from its own `config.local.json`.',
     '3. cocos_create — scaffold a project; it also creates the start scene.',
-    '4. cocos_scene_create | cocos_scene_node | cocos_scene_query — build the scene graph.',
+    '4. cocos_scene_create | cocos_scene_node | cocos_scene_batch | cocos_scene_query — build the scene graph.',
     '5. cocos_build — asynchronous (web-mobile by default); returns a task id and pushes the result '
       + 'back into the conversation.',
     '6. cocos_preview — serve the build output at a local URL.',

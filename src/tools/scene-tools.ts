@@ -2,13 +2,15 @@
  * Model-facing scene tools — the **first layer** of the tool layering.
  *
  * The Cocos MCP server exposes 105 tools. Registering all of them would flood
- * the model's context with schemas it almost never needs, so only the three
+ * the model's context with schemas it almost never needs, so only the four
  * high-frequency scene operations are registered directly:
  *
  * - `cocos_scene_create` — create a scene asset (`scene-create`).
  * - `cocos_scene_node` — create / update / delete one node
  *   (`scene-create-node-by-type`, `scene-update-node`, `scene-delete-node`,
  *   merged behind one `action` argument).
+ * - `cocos_scene_batch` — the same node operations, many per call
+ *   (`runOneNodeOperation` in a loop, stopping at the first failure).
  * - `cocos_scene_query` — read the open scene or one node
  *   (`scene-query-current`, `scene-query-node`).
  *
@@ -27,7 +29,7 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { JsonValue } from '@deepseek-ai/dsh-tools'
+import type { InferArgs, JsonValue, ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import type { McpToolOutcome } from '../daemon/types.js'
 import { getMcpService } from '../mcp.js'
@@ -84,12 +86,104 @@ const NODE_TYPES = [
 /** Render budget for one scene payload; deeper queries stay on the escape hatch. */
 const RENDER_LIMIT = 6_000
 
-/** A `{x,y,z}` triple, as accepted by node position/rotation/scale. */
-interface Vec3 {
-  x: number
-  y: number
-  z: number
-}
+/** Most operations one `cocos_scene_batch` call takes; the rest go into another call. */
+const MAX_BATCH_OPERATIONS = 200
+
+/** Wall-clock budget for a whole batch; every operation still has its own `timeoutMs`. */
+const BATCH_BUDGET_MS = 600_000
+
+/**
+ * Slack between the batch's own budget and the host-level deadline declared on
+ * the tool, so the batch normally stops itself and still reports `applied`.
+ */
+const BATCH_HOST_SLACK_MS = 30_000
+
+/**
+ * The per-node fields `cocos_scene_node` takes, in one place.
+ *
+ * `cocos_scene_batch` builds its `operations.items` from this same object and
+ * {@link BatchOperation} is derived from it, so the single-node schema, the
+ * batched schema and the TS type cannot drift apart — a field added or reworded
+ * here lands on both tools at once.
+ */
+const NODE_OPERATION_FIELDS = {
+  action: {
+    type: 'string',
+    required: true,
+    enum: ['create', 'update', 'delete'],
+    description: 'Operation to perform: create, update or delete.',
+  },
+  path: {
+    type: 'string',
+    required: true,
+    description:
+      'Node path. For "create": the parent path ("/" = scene root, "Canvas" is child of root), or the '
+      + 'sibling anchor when insertSide is set. For "update"/"delete": the node path itself.',
+  },
+  nodeType: {
+    type: 'string',
+    enum: NODE_TYPES,
+    description: 'Node type for "create" (required there), e.g. "Sprite", "Label", "Canvas", "Empty".',
+  },
+  name: {
+    type: 'string',
+    description: 'Node name for "create"; new name for "update". Characters / \\ : * ? " < > | are not allowed.',
+  },
+  insertSide: {
+    type: 'string',
+    enum: ['before', 'after'],
+    description: 'For "create": insert beside the sibling at `path` instead of appending inside it.',
+  },
+  workMode: {
+    type: 'string',
+    enum: ['2d', '3d'],
+    description: 'For "create": 2D or 3D node mode. Defaults to the project/scene mode.',
+  },
+  keepWorldTransform: {
+    type: 'boolean',
+    description: 'For "create"/"delete": preserve the world transform across the operation.',
+  },
+  position: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      x: { type: 'number', description: 'X in local space.' },
+      y: { type: 'number', description: 'Y in local space.' },
+      z: { type: 'number', description: 'Z in local space.' },
+    },
+    description: 'Position for "create" (initial) or "update" (new value).',
+  },
+  rotation: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      x: { type: 'number', description: 'Euler angle around X, in degrees.' },
+      y: { type: 'number', description: 'Euler angle around Y, in degrees.' },
+      z: { type: 'number', description: 'Euler angle around Z, in degrees.' },
+    },
+    description: 'Euler rotation (degrees) for "update".',
+  },
+  scale: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      x: { type: 'number', description: 'X scale.' },
+      y: { type: 'number', description: 'Y scale.' },
+      z: { type: 'number', description: 'Z scale.' },
+    },
+    description: 'Local scale for "update".',
+  },
+  active: { type: 'boolean', description: 'For "update": node active flag.' },
+  layer: { type: 'integer', description: 'For "update": layer bitmask the node belongs to.' },
+  mobility: {
+    type: 'integer',
+    enum: [0, 1, 2],
+    description: 'For "update": 0 = Static, 1 = Stationary, 2 = Movable.',
+  },
+} as const satisfies ParameterSchemaSpec
+
+/** One node operation, exactly as {@link NODE_OPERATION_FIELDS} describes it. */
+type BatchOperation = InferArgs<typeof NODE_OPERATION_FIELDS>
 
 /** Flattened Cocos result envelope, shared by the three scene tools. */
 interface SceneOutcome {
@@ -257,79 +351,7 @@ const sceneNodeTool = defineTool({
     + '`cocos_mcp_call` → `scene-query-component` for components. Names may not contain / \\ : * ? " < > |. '
     + 'A scene must be open first (`scene-open`); node creation returns the new node path.',
   parameters: {
-    action: {
-      type: 'string',
-      required: true,
-      enum: ['create', 'update', 'delete'],
-      description: 'Operation to perform: create, update or delete.',
-    },
-    path: {
-      type: 'string',
-      required: true,
-      description:
-        'Node path. For "create": the parent path ("/" = scene root, "Canvas" = child of root), or the '
-        + 'sibling anchor when insertSide is set. For "update"/"delete": the node path itself.',
-    },
-    nodeType: {
-      type: 'string',
-      enum: NODE_TYPES,
-      description: 'Node type for "create" (required there), e.g. "Sprite", "Label", "Canvas", "Empty".',
-    },
-    name: {
-      type: 'string',
-      description: 'Node name for "create"; new name for "update". Characters / \\ : * ? " < > | are not allowed.',
-    },
-    insertSide: {
-      type: 'string',
-      enum: ['before', 'after'],
-      description: 'For "create": insert beside the sibling at `path` instead of appending inside it.',
-    },
-    workMode: {
-      type: 'string',
-      enum: ['2d', '3d'],
-      description: 'For "create": 2D or 3D node mode. Defaults to the project/scene mode.',
-    },
-    keepWorldTransform: {
-      type: 'boolean',
-      description: 'For "create"/"delete": preserve the world transform across the operation.',
-    },
-    position: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        x: { type: 'number', description: 'X in local space.' },
-        y: { type: 'number', description: 'Y in local space.' },
-        z: { type: 'number', description: 'Z in local space.' },
-      },
-      description: 'Position for "create" (initial) or "update" (new value).',
-    },
-    rotation: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        x: { type: 'number', description: 'Euler angle around X, in degrees.' },
-        y: { type: 'number', description: 'Euler angle around Y, in degrees.' },
-        z: { type: 'number', description: 'Euler angle around Z, in degrees.' },
-      },
-      description: 'Euler rotation (degrees) for "update".',
-    },
-    scale: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        x: { type: 'number', description: 'X scale.' },
-        y: { type: 'number', description: 'Y scale.' },
-        z: { type: 'number', description: 'Z scale.' },
-      },
-      description: 'Local scale for "update".',
-    },
-    active: { type: 'boolean', description: 'For "update": node active flag.' },
-    layer: { type: 'integer', description: 'For "update": layer bitmask the node belongs to.' },
-    mobility: {
-      type: 'integer',
-      enum: [0, 1, 2],
-      description: 'For "update": 0 = Static, 1 = Stationary, 2 = Movable.',
-    },
+    ...NODE_OPERATION_FIELDS,
     project: {
       type: 'string',
       description: 'Absolute path to the Cocos project. Defaults to the session project.',
@@ -348,8 +370,8 @@ const sceneNodeTool = defineTool({
       signal: exec.signal,
     }
 
-    // 与 `cocos_scene_batch` 走同一个函数：两边各写一份的话，往一边加字段
-    // 另一边就悄悄落后了，而它们的参数是同一套。
+    // 与 `cocos_scene_batch` 走同一个函数、同一个 schema：两边各写一份的话，
+    // 往一边加字段另一边就悄悄落后了，而它们的参数是同一套。
     return runOneNodeOperation(args as unknown as BatchOperation, options)
   },
   presentCall(args) {
@@ -427,31 +449,19 @@ const sceneQueryTool = defineTool({
   },
 })
 
-/** One node operation inside a batch; the same fields `cocos_scene_node` accepts. */
-interface BatchOperation {
-  action: 'create' | 'update' | 'delete'
-  path: string
-  nodeType?: string
-  name?: string
-  insertSide?: 'before' | 'after'
-  workMode?: '2d' | '3d'
-  keepWorldTransform?: boolean
-  position?: Vec3
-  rotation?: Vec3
-  scale?: Vec3
-  active?: boolean
-  layer?: number
-  mobility?: 0 | 1 | 2
-}
-
 /** Per-operation record in the batch answer. */
 interface BatchEntry {
   index: number
   action: string
+  /** Path the operation targeted; for create that is the PARENT (or sibling anchor), not the new node. */
   path: string
+  /** Real path of the node a successful create made; absent for every other case. */
+  createdPath?: string
   ok: boolean
   code?: number
   reason?: string
+  /** Raw server text, kept for an operation that answered without a structured payload. */
+  text?: string
   data?: JsonValue
 }
 
@@ -478,16 +488,28 @@ function renderBatchOutcome(_args: unknown, value: BatchOutcome) {
   const lines = value.results.map((entry) => {
     const mark = entry.ok ? 'ok  ' : 'FAIL'
     const code = entry.code === undefined ? '' : ` (code ${entry.code})`
-    const why = entry.ok ? '' : ` — ${entry.reason ?? 'no reason given'}`
+    const why = entry.ok ? '' : ` — ${entry.reason ?? entry.text ?? 'no reason given'}`
     // create 的 `path` 是**父路径**，不是新节点。照搬会打印出五条一样的
     // `create Canvas`，调用方只能自己再去查一遍；更糟的是照着这一行删东西会
-    // 删掉父节点。这里换成服务端回的 `data.path`，那才是新节点的真实路径。
+    // 删掉父节点。结构化结果里另给了 `createdPath`，这里也只认它。
     const target = entry.action === 'create'
-      ? (createdPathOf(entry.data) ?? `${entry.path} → (new node)`)
+      ? (entry.createdPath ?? `${entry.path} → (new node)`)
       : entry.path
     return `  ${mark} #${entry.index} ${entry.action} ${target}${code}${why}`
   })
-  return [{ type: 'text' as const, text: [head, ...lines].join('\n') }]
+  // 与单节点工具同一个预算：一次几百条结果时别把整段文本顶进上下文。
+  const kept: string[] = []
+  let used = head.length
+  for (const line of lines) {
+    if (used + line.length + 1 > RENDER_LIMIT) break
+    kept.push(line)
+    used += line.length + 1
+  }
+  const omitted = lines.length - kept.length
+  const tail = omitted === 0
+    ? ''
+    : `\n… (truncated: ${omitted} more result line(s) omitted; every record is still in the structured results)`
+  return [{ type: 'text' as const, text: [head, ...kept].join('\n') + tail }]
 }
 
 /** Pull the new node's path out of a `scene-create-node-by-type` payload. */
@@ -518,12 +540,15 @@ const sceneBatchTool = defineTool({
     'Apply many node operations in one call, in order, stopping at the first failure. Use this instead of '
     + 'repeating `cocos_scene_node`: each single call costs a model turn plus a ~0.6 s editor round trip, so '
     + 'building a panel with eight buttons is eight turns one way and one turn here.\n'
-    + '`operations` is an array; every entry takes the same fields as `cocos_scene_node` '
-    + '(`action`, `path`, `nodeType`, `name`, `position`, ...). Operations run sequentially, so a later entry '
+    + '`operations` is an array; every entry takes the same NODE fields as `cocos_scene_node` '
+    + '(`action`, `path`, `nodeType`, `name`, `position`, ...). `project` and `timeoutMs` stay on the call — '
+    + 'an entry carrying any other key is rejected. Operations run sequentially, so a later entry '
     + 'may address a node an earlier entry created.\n'
     + 'Stops at the first failure and reports `applied` (how many landed), `stoppedAt` (the failing index) and '
     + 'one result per operation. There is no rollback — whatever ran before the failure stays applied, so fix '
-    + 'the failing entry and re-run only the operations after it.',
+    + 'the failing entry and re-run only the operations after it.\n'
+    + 'Paths are node paths only — never append a component type (not "Canvas/Node1/cc.Label"); use '
+    + '`cocos_mcp_call` → `scene-query-component` for components. A scene must be open first (`scene-open`).',
   parameters: {
     operations: {
       type: 'array',
@@ -531,69 +556,11 @@ const sceneBatchTool = defineTool({
       items: {
         type: 'object',
         additionalProperties: false,
-        properties: {
-          action: {
-            type: 'string',
-            required: true,
-            enum: ['create', 'update', 'delete'],
-            description: 'Operation to perform on this node.',
-          },
-          path: {
-            type: 'string',
-            required: true,
-            description:
-              'Node path. For "create": the parent path ("/" = scene root), or the sibling anchor when '
-              + 'insertSide is set. For "update"/"delete": the node path itself.',
-          },
-          nodeType: {
-            type: 'string',
-            enum: NODE_TYPES,
-            description: 'For "create" (required there), e.g. "Sprite", "Label", "Button".',
-          },
-          name: { type: 'string', description: 'Node name for "create"; new name for "update".' },
-          insertSide: {
-            type: 'string',
-            enum: ['before', 'after'],
-            description: 'For "create": insert beside the sibling at `path` instead of appending inside it.',
-          },
-          workMode: { type: 'string', enum: ['2d', '3d'], description: 'For "create": 2D or 3D node mode.' },
-          keepWorldTransform: { type: 'boolean', description: 'For "create"/"delete": preserve the world transform.' },
-          position: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              x: { type: 'number', description: 'X in local space.' },
-              y: { type: 'number', description: 'Y in local space.' },
-              z: { type: 'number', description: 'Z in local space.' },
-            },
-            description: 'Position for "create" (initial) or "update" (new value).',
-          },
-          rotation: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              x: { type: 'number', description: 'Euler angle around X, in degrees.' },
-              y: { type: 'number', description: 'Euler angle around Y, in degrees.' },
-              z: { type: 'number', description: 'Euler angle around Z, in degrees.' },
-            },
-            description: 'Euler rotation (degrees) for "update".',
-          },
-          scale: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              x: { type: 'number', description: 'X scale.' },
-              y: { type: 'number', description: 'Y scale.' },
-              z: { type: 'number', description: 'Z scale.' },
-            },
-            description: 'Local scale for "update".',
-          },
-          active: { type: 'boolean', description: 'For "update": node active flag.' },
-          layer: { type: 'integer', description: 'For "update": layer bitmask.' },
-          mobility: { type: 'integer', enum: [0, 1, 2], description: 'For "update": 0 = Static, 1 = Stationary, 2 = Movable.' },
-        },
+        properties: NODE_OPERATION_FIELDS,
+        description: 'One node operation; the node fields are exactly the ones `cocos_scene_node` takes.',
       },
-      description: 'Operations to apply in order. Each entry takes the same fields as `cocos_scene_node`.',
+      description: `Operations to apply in order, at most ${MAX_BATCH_OPERATIONS} per call. Each entry takes the `
+        + 'node fields of `cocos_scene_node`; `project` and `timeoutMs` belong to the call, not to an entry.',
     },
     project: {
       type: 'string',
@@ -601,7 +568,8 @@ const sceneBatchTool = defineTool({
     },
     timeoutMs: {
       type: 'integer',
-      description: 'Timeout per operation in milliseconds. Defaults to 120000.',
+      description: `Timeout per operation in milliseconds. Defaults to 120000; the whole batch also stops at a `
+        + `${BATCH_BUDGET_MS / 60_000}-minute budget.`,
     },
   },
   output: {
@@ -623,10 +591,12 @@ const sceneBatchTool = defineTool({
             properties: {
               index: { type: 'integer', description: 'Position in the requested list, 0-based.' },
               action: { type: 'string', description: 'Operation that ran.' },
-              path: { type: 'string', description: 'Node path it targeted.' },
+              path: { type: 'string', description: 'Node path it targeted; for create that is the parent (or sibling anchor), not the new node.' },
+              createdPath: { type: 'string', description: 'Path of the node a successful create made; absent otherwise.' },
               ok: { type: 'boolean', description: 'Whether this operation succeeded.' },
               code: { type: 'integer', description: 'Business status code from the Cocos envelope.' },
               reason: { type: 'string', description: 'Failure reason for this operation.' },
+              text: { type: 'string', description: 'Raw server text, set only when the operation returned no structured payload.' },
               data: { type: 'json', description: 'Payload returned by the Cocos tool, e.g. the new node path.' },
             },
           },
@@ -635,10 +605,23 @@ const sceneBatchTool = defineTool({
     },
     render: renderBatchOutcome,
   },
+  // 宿主级兜底：比整批自己的预算宽一截，所以正常情况下是批量自己停下来并报出
+  // `applied` / `stoppedAt`，而不是被宿主掐掉、丢掉已经落地的那部分信息。
+  timeoutMs: BATCH_BUDGET_MS + BATCH_HOST_SLACK_MS,
   async execute(args, exec) {
     const raw = args.operations
     if (!Array.isArray(raw) || raw.length === 0) {
       return { ok: false, applied: 0, total: 0, reason: '`operations` must be a non-empty array.', results: [] } as BatchOutcome
+    }
+    if (raw.length > MAX_BATCH_OPERATIONS) {
+      return {
+        ok: false,
+        applied: 0,
+        total: raw.length,
+        reason: `\`operations\` has ${raw.length} entries; one batch takes at most ${MAX_BATCH_OPERATIONS}. `
+          + 'Split it and re-run the parts.',
+        results: [],
+      } as BatchOutcome
     }
 
     const options = {
@@ -648,20 +631,37 @@ const sceneBatchTool = defineTool({
       signal: exec.signal,
     }
 
+    // 整批自己的预算：`timeoutMs` 是**每条**的，宿主级 deadline 又比它宽一截，
+    // 所以到点之后不再发下一条，剩下的按「停在第几条」如实报出去。
+    const deadline = Date.now() + BATCH_BUDGET_MS
     const results: BatchEntry[] = []
     for (let index = 0; index < raw.length; index += 1) {
       const entry = raw[index] as unknown as BatchOperation
       const base: BatchEntry = { index, action: String(entry.action), path: String(entry.path), ok: false }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        const reason = `batch time budget of ${BATCH_BUDGET_MS} ms ran out before operation #${index}`
+        results.push({ ...base, reason })
+        return { ok: false, applied: index, total: raw.length, stoppedAt: index, reason, results } as BatchOutcome
+      }
       let outcome: SceneOutcome
       try {
-        outcome = await runOneNodeOperation(entry, options)
+        // 调用方给了每条超时才往下压；没给就走服务默认值，不去覆盖 `callTimeoutMs` 配置。
+        const perCall = options.timeoutMs === undefined ? undefined : Math.min(options.timeoutMs, remaining)
+        outcome = await runOneNodeOperation(entry, { ...options, timeoutMs: perCall })
       } catch (error) {
         outcome = failure('cocos_scene_batch', describeError(error))
       }
       const record: BatchEntry = { ...base, ok: outcome.ok }
       if (outcome.code !== undefined) record.code = outcome.code
       if (outcome.reason !== undefined) record.reason = outcome.reason
+      if (outcome.text !== undefined) record.text = outcome.text
       if (outcome.data !== undefined) record.data = outcome.data
+      // create 的 `path` 是父路径；新节点的真实路径单独给，结构化结果与渲染都认它。
+      if (outcome.ok && base.action === 'create') {
+        const created = createdPathOf(outcome.data)
+        if (created !== undefined) record.createdPath = created
+      }
       results.push(record)
 
       if (!outcome.ok) {
@@ -672,7 +672,7 @@ const sceneBatchTool = defineTool({
           applied: index,
           total: raw.length,
           stoppedAt: index,
-          reason: outcome.reason ?? 'operation failed',
+          reason: outcome.reason ?? outcome.text ?? 'operation failed',
           results,
         } as BatchOutcome
       }
@@ -681,14 +681,15 @@ const sceneBatchTool = defineTool({
     return { ok: true, applied: raw.length, total: raw.length, results } as BatchOutcome
   },
   presentCall(args) {
-    const operations = Array.isArray(args.operations) ? args.operations.length : 0
-    // 整批里只要有删除，就要按破坏性呈现：其余都是读改，删除是不可逆的那一类。
-    const destructive = Array.isArray(args.operations)
-      && args.operations.some(op => (op as { action?: unknown }).action === 'delete')
+    const operations = Array.isArray(args.operations) ? args.operations : []
+    const actions = operations.map(op => (op as { action?: unknown }).action)
+    // 与 `cocos_scene_node` 同一套语义：delete 是破坏性的，create 是「跑一个动作」，
+    // 其余是改。整批按最重的那一类呈现。
+    const onlyCreates = operations.length > 0 && actions.every(action => action === 'create')
     return {
       card: 'generic',
-      title: `cocos_scene_batch ${operations} operation${operations === 1 ? '' : 's'}`,
-      kind: destructive ? 'delete' : 'edit',
+      title: `cocos_scene_batch ${operations.length} operation${operations.length === 1 ? '' : 's'}`,
+      kind: actions.includes('delete') ? 'delete' : onlyCreates ? 'execute' : 'edit',
     }
   },
 })
@@ -746,7 +747,8 @@ async function runOneNodeOperation(
     return callScene('scene-delete-node', { options: compact({ path: entry.path, keepWorldTransform: entry.keepWorldTransform }) }, options)
   }
 
-  return failure('cocos_scene_batch', `unknown action "${String(entry.action)}"; use create, update or delete.`)
+  // 本地校验失败没有对应的 MCP 工具名；这个函数两个工具共用，不能写成其中一个的名字。
+  return failure('scene-node-operation', `unknown action "${String(entry.action)}"; use create, update or delete.`)
 }
 
 /** Register the first-layer scene tools on a context. */

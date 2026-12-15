@@ -1216,7 +1216,7 @@ check('assembly survives every group failing',
   `build ${String(getBuildManager() !== undefined)} preview ${String(getPreviewManager() !== undefined)} mcp ${String(hasMcpService())}`)
 check('no route is registered when every group failed', allFailedPaths.length === 0, allFailedPaths.join(', '))
 check('the tools still register when every route group failed',
-    allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 16,
+  allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length === 16,
   `${allFailed.ctx.tools.schemas().filter(schema => schema.name.startsWith('cocos_')).length} tools`)
 check('the teardown effect is registered even when every group failed',
   effectLabels.includes('dsh-cocos-workbench.workbench'),

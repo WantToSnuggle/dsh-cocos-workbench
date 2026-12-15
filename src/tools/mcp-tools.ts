@@ -420,7 +420,7 @@ const callTool = defineTool({
     'Call any tool on the Cocos MCP server by name — the escape hatch to all ~105 scene, asset, '
     + 'prefab, particle, builder, file and reference-image operations that are not wrapped as dedicated '
     + 'DSH tools. Discover names with `cocos_mcp_list({keyword})`. Prefer `cocos_scene_create`, '
-    + '`cocos_scene_node` and `cocos_scene_query` for scene work: they already flatten the `options` '
+    + '`cocos_scene_node`, `cocos_scene_batch` and `cocos_scene_query` for scene work: they already flatten the `options` '
     + 'argument and validate paths. When calling directly, note that MOST Cocos tools take a single '
     + '`options` object rather than flat arguments — for example scene-create needs '
     + '{"options":{"dbURL":"db://assets","baseName":"MyScene","templateType":"2d"}} and scene-open needs '

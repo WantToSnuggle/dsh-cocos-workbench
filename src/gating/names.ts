@@ -46,9 +46,11 @@ export const COCOS_FETCH = 'cocos_fetch'
 /**
  * Every tool name the session switch may hide.
  *
- * Order is the registration order in `apply`, so a mismatch between what the
- * gate denies and what the plugin registered shows up as a `restrict()` throw
- * naming the missing entry rather than as a tool that silently stays visible.
+ * The order follows the tool table in `README.md`; `restrict()` takes the names
+ * as a set, so it does not have to match the registration order in `apply`.
+ * What has to hold is that every name here is registered: an unregistered one
+ * makes `restrict()` throw while an agent scope is being prepared, and a
+ * registered tool missing from this list would silently stay visible.
  */
 export const GATEABLE_TOOLS = [
   COCOS_PING,
