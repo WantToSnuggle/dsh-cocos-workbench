@@ -1867,7 +1867,7 @@ pnpm --version   # 11.28.5
 
 ### 安装到 profile
 
-从 npm（`latest` 是 0.4.0，含 16 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
+从 npm（`latest` 是 0.5.0，含 16 个工具。**0.1.0 起工具默认关闭**：装好后在「Cocos 工作台」里按工作区开启，见「工作区级开关」；本地开发请用下面的 `file:` 装法）：
 
 ```bash
 dsh plugin --profile web add dsh-cocos-workbench
