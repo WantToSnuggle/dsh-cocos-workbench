@@ -35,10 +35,11 @@
  * @module dsh-cocos-workbench/workbench/routes-project
  */
 
-import { statSync } from 'node:fs'
-import { normalize, resolve } from 'node:path'
+import { readdirSync, statSync } from 'node:fs'
+import { dirname, normalize, resolve } from 'node:path'
 
 import type { Gate } from '../gating/gate.js'
+import { pickNativeFolder, type NativePickOutcome } from './native-picker.js'
 import { stopUnusedPreviews } from './preview-lifecycle.js'
 import { PROCESS_SCOPE, rememberSelection, workspaceKeyOfSession } from './project-selection.js'
 import { scanWorkspaceProjects, isCocosProjectDir, type ProjectCandidate } from './project-scan.js'
@@ -118,6 +119,53 @@ export function softService<T>(ctx: WebServerContext, name: string): T | undefin
     // A service whose availability predicate throws is, for this route, absent.
     return undefined
   }
+}
+
+/** The `GET /project/browse` payload: one directory level for the folder picker. */
+export interface BrowsePayload {
+  /** The workspace root the picker starts from, or `null` when the host has none. */
+  readonly root: string | null
+  /** The directory being listed, or `null` when no starting point could be resolved. */
+  readonly path: string | null
+  /** The parent directory, or `null` at a filesystem root. */
+  readonly parent: string | null
+  /** Subdirectories, sorted by name; `isProject` marks a Cocos project folder. */
+  readonly dirs: readonly { readonly name: string; readonly path: string; readonly isProject: boolean }[]
+  /** Why there is nothing to list, in words the picker can show. */
+  readonly reason?: string
+}
+
+/** Hidden entries and dependency trees are noise in a project picker. */
+function isBrowsableDirName(name: string): boolean {
+  return !name.startsWith('.') && name !== 'node_modules'
+}
+
+/** List the immediate subdirectories of `dir`, flagging the Cocos project folders. */
+function listSubdirectories(dir: string): BrowsePayload['dirs'] {
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch (error) {
+    throw new WorkbenchHttpError(WB_CODES.projectInvalid,
+      `Cannot read ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+      { hint: 'Check the folder permissions, or pick a different folder.', status: 400 })
+  }
+  const dirs: { name: string; path: string; isProject: boolean }[] = []
+  for (const entry of entries) {
+    let isDirectory = entry.isDirectory()
+    if (!isDirectory && entry.isSymbolicLink()) {
+      try {
+        isDirectory = statSync(resolve(dir, entry.name)).isDirectory()
+      } catch {
+        isDirectory = false
+      }
+    }
+    if (!isDirectory || !isBrowsableDirName(entry.name)) continue
+    const full = resolve(dir, entry.name)
+    dirs.push({ name: entry.name, path: full, isProject: isCocosProjectDir(full).ok })
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+  return dirs
 }
 
 /**
@@ -312,12 +360,71 @@ function existingDirectory(input: string): string {
 }
 
 /**
- * Register both routes.
+ * Register the project routes.
  *
  * @param gate - 工具开关的句柄：`POST /project` 的响应是整份 `/state`，其中开关状态要经它读。
  * @returns the disposer removing both.
  */
 export function registerProjectRoutes(ctx: WebServerContext, gate: Gate): () => void {
+  const disposeBrowse = defineRoute<BrowsePayload>(ctx, {
+    method: 'GET',
+    path: '/project/browse',
+    run: (req) => {
+      const query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+      const requested = (query.get('path') ?? '').trim()
+      const { root, reason } = resolveRoot(ctx, sidFromQuery(req))
+      if (requested.length > 0) {
+        const dir = existingDirectory(requested)
+        const parent = dirname(dir)
+        return {
+          ok: true as const,
+          data: { root, path: dir, parent: parent === dir ? null : parent, dirs: listSubdirectories(dir) },
+        }
+      }
+      if (root === null) {
+        return {
+          ok: true as const,
+          data: { root: null, path: null, parent: null, dirs: [], ...(reason === undefined ? {} : { reason }) },
+        }
+      }
+      let dir: string
+      try {
+        dir = existingDirectory(root)
+      } catch (error) {
+        return {
+          ok: true as const,
+          data: {
+            root, path: null, parent: null, dirs: [],
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        }
+      }
+      const parent = dirname(dir)
+      return {
+        ok: true as const,
+        data: { root, path: dir, parent: parent === dir ? null : parent, dirs: listSubdirectories(dir) },
+      }
+    },
+  })
+
+  // 方案A：由宿主进程弹 Windows 原生“选择文件夹”对话框，初始目录是当前会话的工作区。
+  // 同一时刻只允许一个系统对话框：模态窗口叠多个没有意义。
+  let pickingFolder = false
+  const disposePickFolder = defineRoute<NativePickOutcome>(ctx, {
+    method: 'POST',
+    path: '/project/pick-folder',
+    run: async (req) => {
+      if (pickingFolder) return { ok: true as const, data: { supported: true, path: null } }
+      pickingFolder = true
+      try {
+        const { root } = resolveRoot(ctx, sidFromQuery(req))
+        return { ok: true as const, data: await pickNativeFolder(root, '选择项目文件夹') }
+      } finally {
+        pickingFolder = false
+      }
+    },
+  })
+
   const disposeList = defineRoute<ProjectsPayload>(ctx, {
     method: 'GET',
     path: '/projects',
@@ -433,5 +540,7 @@ export function registerProjectRoutes(ctx: WebServerContext, gate: Gate): () => 
   return () => {
     disposeSelect()
     disposeList()
+    disposeBrowse()
+    disposePickFolder()
   }
 }

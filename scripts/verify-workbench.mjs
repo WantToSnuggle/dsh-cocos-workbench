@@ -1197,6 +1197,7 @@ Fiber.prototype.effect = function patchedEffect(execute, label) {
 for (const path of [
   `${ROUTE_PREFIX}/state`,
   `${ROUTE_PREFIX}/projects`,
+  `${ROUTE_PREFIX}/project/browse`,
   `${ROUTE_PREFIX}/run`,
   `${ROUTE_PREFIX}/settings`,
   `${ROUTE_PREFIX}/assets`,

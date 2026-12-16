@@ -413,6 +413,22 @@ window.__ModuleLoader__.load({
       '.cw-lightbox-meta { color: rgba(255,255,255,.72); font-variant-numeric: tabular-nums; }',
       '.cw-lightbox-close { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: rgba(255,255,255,.16); color: #fff; font: inherit; line-height: 1; cursor: pointer; }',
       '.cw-lightbox-close:hover { background: rgba(255,255,255,.28); }',
+      // 目录选择弹窗：盖在面板之上，自己画目录列表，不依赖宿主 uiWorkspace 的原生对话框。
+      '.cw-browse-mask { position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0,0,0,.45); backdrop-filter: blur(2px); }',
+      '.cw-browse { display: flex; flex-direction: column; width: min(560px, 92vw); max-height: min(72vh, 560px); min-height: 0; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.3)); background: var(--dsw-alias-bg-layer-2, #fff); color: var(--dsw-alias-label-primary, inherit); box-shadow: 0 16px 48px rgba(0,0,0,.35); font-size: 13px; overflow: hidden; }',
+      '.cw-browse-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; }',
+      '.cw-browse-title { font-weight: 600; font-size: 13px; flex: 0 0 auto; }',
+      '.cw-browse-path { flex: 1 1 auto; min-width: 0; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px; color: var(--dsw-alias-label-secondary, inherit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-browse-list { flex: 1 1 auto; min-height: 60px; overflow: auto; padding: 4px 6px; display: flex; flex-direction: column; gap: 1px; }',
+      '.cw-browse-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }',
+      '.cw-browse-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.15)); }',
+      '.cw-browse-row:disabled { opacity: .5; cursor: default; }',
+      '.cw-browse-row-on { border-color: var(--dsw-alias-border-l2, rgba(128,128,128,.3)); background: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 10%, transparent); }',
+      '.cw-browse-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.cw-browse-tag { flex: 0 0 auto; font-size: 10px; padding: 1px 6px; border-radius: 9px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #5686fe) 16%, transparent); color: var(--dsw-alias-brand-primary, inherit); }',
+      '.cw-browse-foot { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.25)); flex: 0 0 auto; flex-wrap: wrap; }',
+      '.cw-browse-foot-note { flex: 1 1 140px; min-width: 0; font-size: 11px; color: var(--dsw-alias-label-secondary, inherit); }',
+      '.cw-browse-err { padding: 0 12px 6px; }',
       // 放大时禁止背后的列表跟着滚（滚轮在灯箱里常常没东西可滚，会直接漏到下面）。
       '.cw-assets[data-lightbox] { overflow: hidden; }',
       '.cw-asset-detail-meta { font-size: 11px; color: var(--dsw-alias-label-caption, inherit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--ds-font-family-code, ui-monospace, monospace); }',
@@ -2048,6 +2064,8 @@ window.__ModuleLoader__.load({
       const [projects, setProjects] = useState(null)
       const [projectsError, setProjectsError] = useState(null)
       const [picking, setPicking] = useState(false)
+      // 应用内目录浏览弹窗：null 表示关闭，否则是一个会话 id。
+      const [browseSid, setBrowseSid] = useState(null)
       // 刚被取消的构建 id：Host 那边要过一会儿才把任务标成结束，这期间对账不能再把
       // 它当成在途构建捡回来。
       const [cancelledId, setCancelledId] = useState(null)
@@ -2288,6 +2306,26 @@ window.__ModuleLoader__.load({
         }
       }, [adoptRun, loadProjects, loadState, run.phase, stopPreview])
 
+      // -- 「选择文件夹…」：先请宿主弹 Windows 原生对话框，初始目录=本会话工作区 ---
+      // POST /project/pick-folder 由插件宿主拉起独立子进程弹系统选择器；只有宿主不具备
+      // 该能力（非 Windows、远程访问被 loopback 拦截、旧版宿主没有该路由）时才退回应用内
+      // 目录浏览弹窗。用户取消时什么都不改。
+      const openBrowse = useCallback(async session => {
+        if (!session) return
+        let outcome = null
+        try {
+          outcome = await api('/project/pick-folder' + (session ? '?sid=' + encodeURIComponent(session) : ''), { method: 'POST', body: {} })
+        } catch {
+          // 拿不到宿主原生选择器，退回应用内弹窗。
+          outcome = null
+        }
+        if (outcome && outcome.supported === true) {
+          if (outcome.path) await chooseProject(outcome.path, session)
+          return
+        }
+        setBrowseSid(session)
+      }, [chooseProject])
+
       // -- the Host-native folder picker, then the same POST /project -------
       // `pickDirectory()` resolves to null when the user cancels — that is a
       // normal outcome and stays silent. A throw (no picker, no remote access,
@@ -2316,6 +2354,12 @@ window.__ModuleLoader__.load({
           setPicking(false)
         }
       }, [chooseProject])
+
+      // 弹窗里点「系统选择器…」：关掉弹窗后走宿主的原生选择器。
+      const pickFolderFromDialog = useCallback(async session => {
+        setBrowseSid(null)
+        await pickFolder(session)
+      }, [pickFolder])
 
       useEffect(() => {
         if (sid !== null) loadProjects(sid)
@@ -2644,7 +2688,7 @@ window.__ModuleLoader__.load({
         projectsError,
         picking,
         currentPath: state !== null ? state.project : null,
-        onPick: () => pickFolder(sid),
+        onPick: () => openBrowse(sid),
         onChoose: path => chooseProject(path, sid),
         onDismiss: () => setProjectsError(null),
       }
@@ -2706,7 +2750,7 @@ window.__ModuleLoader__.load({
                     sid: sid,
                     currentPath: state.project,
                     currentName: state.projectName === null || state.projectName === undefined ? null : state.projectName,
-                    onPick: () => pickFolder(sid),
+                    onPick: () => openBrowse(sid),
                     onChoose: path => chooseProject(path, sid),
                   })
                 : null,
@@ -2885,6 +2929,16 @@ window.__ModuleLoader__.load({
             ? h('span', null, '端口 ' + run.port)
             : null,
         ),
+
+        // 应用内目录浏览弹窗：排在最后，盖在整块面板之上。
+        browseSid !== null
+          ? h(BrowseDialog, {
+              sid: browseSid,
+              onChoose: path => chooseProject(path, browseSid),
+              onSystemPick: () => { void pickFolderFromDialog(browseSid) },
+              onClose: () => setBrowseSid(null),
+            })
+          : null,
       )
     }
 
@@ -3117,6 +3171,137 @@ window.__ModuleLoader__.load({
                   ? '候选来自宿主默认目录'
                   : '无法确定本会话的工作区目录，请用「选择文件夹…」指定')
               + (listing.truncated === true ? '，列表已截断' : ''))),
+      )
+    }
+
+    /**
+     * 应用内目录浏览弹窗：从本会话的工作区目录开始逐级浏览，选中一个 Cocos 项目目录。
+     *
+     * 不依赖宿主 `uiWorkspace.pickDirectory()`：Web 宿主没有目录选择能力，桌面宿主的原生
+     * 对话框也不接受初始目录，只会记住上一次的位置。这里自己向 `GET /project/browse` 要
+     * 一层目录，默认落在本工作区根上，选中后走同一条 `POST /project`。
+     */
+    function BrowseDialog(props) {
+      const sid = props.sid
+      const [listing, setListing] = useState(null)
+      const [error, setError] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [choosing, setChoosing] = useState(false)
+      const rootRef = React.useRef(null)
+
+      const load = useCallback(async target => {
+        setLoading(true)
+        setError(null)
+        try {
+          const base = '?sid=' + encodeURIComponent(sid)
+          const data = await api('/project/browse' + base + (target ? '&path=' + encodeURIComponent(target) : ''))
+          setListing(data)
+        } catch (err) {
+          setError(err)
+        } finally {
+          setLoading(false)
+        }
+      }, [sid])
+
+      useEffect(() => { load(null) }, [load])
+      useEffect(() => {
+        if (rootRef.current !== null && rootRef.current !== undefined) rootRef.current.focus()
+      }, [])
+
+      const current = listing !== null && typeof listing.path === 'string' ? listing.path : null
+      const dirs = listing !== null && Array.isArray(listing.dirs) ? listing.dirs : []
+      const reason = listing !== null && typeof listing.reason === 'string' ? listing.reason : null
+
+      const chooseCurrent = async () => {
+        if (current === null || choosing) return
+        setChoosing(true)
+        try {
+          const data = await props.onChoose(current)
+          if (data !== null && data !== undefined) props.onClose()
+        } finally {
+          setChoosing(false)
+        }
+      }
+
+      return h('div', {
+        className: 'cw-browse-mask',
+        onClick: event => { if (event.target === event.currentTarget) props.onClose() },
+      },
+        h('div', {
+          className: 'cw-browse',
+          role: 'dialog',
+          'aria-label': '选择项目文件夹',
+          tabIndex: -1,
+          ref: rootRef,
+          onKeyDown: event => {
+            if (event.key === 'Escape') {
+              event.stopPropagation()
+              props.onClose()
+            }
+          },
+        },
+          h('div', { className: 'cw-browse-head' },
+            h('span', { className: 'cw-browse-title' }, '选择项目文件夹'),
+            h('span', { className: 'cw-browse-path', title: current === null ? '' : current }, current === null ? '读取中…' : current),
+            h('button', {
+              className: 'cw-lightbox-close',
+              type: 'button',
+              title: '关闭（Esc）',
+              onClick: () => props.onClose(),
+            }, '×'),
+          ),
+          h('div', { className: 'cw-browse-list' },
+            loading && listing === null
+              ? h('div', { className: 'cw-empty' }, '正在读取目录…')
+              : dirs.length === 0
+                ? h('div', { className: 'cw-empty' }, reason !== null ? reason : '这里没有子文件夹')
+                : dirs.map(dir => h('button', {
+                    key: dir.path,
+                    className: 'cw-browse-row',
+                    type: 'button',
+                    disabled: loading,
+                    title: dir.path,
+                    'data-browse-path': dir.path,
+                    onClick: () => load(dir.path),
+                  },
+                    h('span', { className: 'cw-browse-name' }, '📁 ' + dir.name),
+                    dir.isProject ? h('span', { className: 'cw-browse-tag' }, 'Cocos 项目') : null,
+                  )),
+          ),
+          error !== null
+            ? h('div', { className: 'cw-browse-err' }, h(ErrorBar, { error: error, onDismiss: () => setError(null) }))
+            : null,
+          h('div', { className: 'cw-browse-foot' },
+            h('span', { className: 'cw-browse-foot-note', title: listing !== null && listing.root !== null ? listing.root : '' },
+              loading ? '读取中…' : listing !== null && listing.root !== null ? '工作区：' + listing.root : '未找到本会话的工作区目录'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              disabled: loading || listing === null || listing.parent === null,
+              onClick: () => load(listing.parent),
+            }, '上一级'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              disabled: loading || listing === null || listing.root === null,
+              title: '回到本会话的工作区目录',
+              onClick: () => load(null),
+            }, '工作区目录'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm',
+              type: 'button',
+              title: '打开系统目录选择器（桌面版）',
+              disabled: choosing || loading,
+              onClick: () => props.onSystemPick(),
+            }, '系统选择器…'),
+            h('button', {
+              className: 'cw-btn cw-btn-sm cw-btn-primary',
+              type: 'button',
+              disabled: current === null || choosing || loading,
+              onClick: () => { void chooseCurrent() },
+            }, choosing ? '选择中…' : '选择当前文件夹'),
+          ),
+        ),
       )
     }
 
