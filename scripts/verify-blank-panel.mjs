@@ -606,7 +606,14 @@ function makeFetch(statePayload, options = {}) {
       return answered(Object.assign({}, statePayload, { tools: toolsOverride }))
     }
     // 运行与构建：默认什么都答不出来（`{}`），用例按需给一个确定的答复。
-    if (target.startsWith(ROUTE_PREFIX + '/run')) return answered(options.runAnswer === undefined ? {} : options.runAnswer)
+    // runRefuses 让 /run 回一个业务错误，用来和项目错误同时出现在面板上。
+    if (target.startsWith(ROUTE_PREFIX + '/run')) {
+      if (options.runRefuses === true) {
+        return refused(409, 'run.build-failed', 'The current project failed to build.',
+          'Read the build log, fix the first error, then run again.')
+      }
+      return answered(options.runAnswer === undefined ? {} : options.runAnswer)
+    }
     if (target.startsWith(ROUTE_PREFIX + '/build/status')) {
       // 前 N 次像网络错误一样直接抛掉，用来证明「请求失败 ≠ 构建失败」。
       if (statusFailuresLeft > 0) {
@@ -635,9 +642,26 @@ function makeFetch(statePayload, options = {}) {
         ? { projects: [], root: null, rootSource: 'none', truncated: false, reason: null }
         : options.projectsAnswer)
     }
+    // 原生目录选择器（方案A）：默认模拟「本机宿主，用户取消」——回 supported:true、path:null。
+    // 用例可以用 pickFolderAnswer 换成「选中了某个路径」或「宿主不支持，退回应用内弹窗」。
+    if (target.startsWith(ROUTE_PREFIX + '/project/pick-folder')) {
+      return answered(options.pickFolderAnswer === undefined
+        ? { supported: true, path: null }
+        : options.pickFolderAnswer)
+    }
+    // 应用内目录浏览（回退路径）：默认回一份「本会话没有工作区」的说明，用例可换掉。
+    if (target.startsWith(ROUTE_PREFIX + '/project/browse')) {
+      return answered(options.browseAnswer === undefined
+        ? { root: null, path: null, parent: null, dirs: [], reason: '本会话没有可用的工作区目录。' }
+        : options.browseAnswer)
+    }
     // `/projects` 在前面已经接走，这里只剩 POST /project：它回的是新的 /state，之后的
     // `/state` 也要说同一件事（真实 Host 读的是它刚记下的选择）。
     if (target.startsWith(ROUTE_PREFIX + '/project')) {
+      if (options.projectRefuses === true) {
+        return refused(400, 'project.invalid', 'E:/work/not-a-project is not a Cocos project.',
+          'Pick the folder that contains package.json with a creator.version field.')
+      }
       current = Object.assign({}, current, options.projectAnswer === undefined ? {} : options.projectAnswer)
       return answered(current)
     }
@@ -1607,14 +1631,56 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
     !hasClass(tree, 'cw-envbody') && hasClass(tree, 'cw-status'))
   check('J.7 a selected project leaves no picker behind: no strip, no candidate list — the dropdown is the way to switch',
     !hasClass(tree, 'cw-pick-strip') && !hasClass(tree, 'cw-pick') && buttonLabelled(tree, '切换').length === 0)
-  // 下拉里选「选择文件夹…」：交给宿主的目录选择器（测试宿主没有，面板照实说明），项目不变。
+  // 下拉里选「选择文件夹…」：先请插件宿主弹原生目录选择器（初始目录=当前会话工作区）。
+  // 替身默认模拟用户取消：项目不变，不发 POST /project，也不画应用内弹窗。
   await projectSelect.props.onChange({ target: { value: '__pick_folder__' } })
   const afterPick = await settle(result.runtime)
   const pickSelect = matching(afterPick, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
-  check('J.8 choosing 选择文件夹… hands off to the host folder picker and keeps the current project',
-    textOf(afterPick).includes('目录选择器') && postsTo(result, '/project').length === 0
+  const nativePickCalls = result.fetchStub.requests
+    .filter((entry) => entry.url.split('?')[0] === ROUTE_PREFIX + '/project/pick-folder'
+      && entry.init !== undefined && entry.init.method === 'POST')
+  check('J.8 choosing 选择文件夹… asks the Host native folder picker first and keeps the current project when cancelled',
+    nativePickCalls.length === 1 && postsTo(result, '/project').length === 0
+      && !hasClass(afterPick, 'cw-browse')
       && pickSelect !== undefined && pickSelect.props.value === 'E:/work/game-a/MyGame',
-    textOf(afterPick).slice(0, 160))
+    `pickCalls=${nativePickCalls.length} text=${textOf(afterPick).slice(0, 120)}`)
+
+  // 宿主不支持原生选择器（非 Windows、远程访问、旧宿主）时，同一入口退回应用内目录浏览弹窗，
+  // 默认列出当前会话的工作区目录；确认后走同一个 POST /project。
+  const fallback = await renderTab(srcSource, projectState(), {
+    pickFolderAnswer: { supported: false, path: null },
+    browseAnswer: {
+      root: 'E:/work/game-a', path: 'E:/work/game-a', parent: 'E:/work',
+      dirs: [{ name: 'MyGame', path: 'E:/work/game-a/MyGame', isProject: true }],
+    },
+  })
+  const fallbackSelect = matching(fallback.tree, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  await fallbackSelect.props.onChange({ target: { value: '__pick_folder__' } })
+  const fallbackTree = await settle(fallback.runtime)
+  const browseCall = fallback.fetchStub.calls.filter((call) => call.startsWith(ROUTE_PREFIX + '/project/browse'))
+  check('J.8b when the native picker is unavailable 选择文件夹… falls back to the in-app browser rooted at the workspace',
+    hasClass(fallbackTree, 'cw-browse') && textOf(fallbackTree).includes('选择项目文件夹')
+      && textOf(fallbackTree).includes('MyGame') && textOf(fallbackTree).includes('Cocos 项目')
+      && textOf(fallbackTree).includes('工作区：E:/work/game-a')
+      && browseCall.length === 1 && browseCall[0].includes('sid=session-under-test'),
+    `browse=${JSON.stringify(browseCall)} text=${textOf(fallbackTree).slice(0, 140)}`)
+  const fallbackAfterChoose = await clickAndSettle(buttonLabelled(fallbackTree, '选择当前文件夹')[0], fallback)
+  check('J.8c confirming in the in-app browser selects that folder through POST /project and closes the dialog',
+    JSON.stringify(postsTo(fallback, '/project')) === JSON.stringify([{ method: 'POST', body: { path: 'E:/work/game-a' } }])
+      && !hasClass(fallbackAfterChoose, 'cw-browse'),
+    `posts=${JSON.stringify(postsTo(fallback, '/project'))} dialog=${hasClass(fallbackAfterChoose, 'cw-browse')}`)
+
+  // 原生选择器选中了一个文件夹：直接走 POST /project，不画应用内弹窗。
+  const pickedNative = await renderTab(srcSource, projectState(), {
+    pickFolderAnswer: { supported: true, path: 'E:/work/game-b/NewGame' },
+  })
+  const pickedSelect = matching(pickedNative.tree, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  await pickedSelect.props.onChange({ target: { value: '__pick_folder__' } })
+  const pickedTree = await settle(pickedNative.runtime)
+  check('J.8d a folder chosen in the native picker is applied through POST /project without opening the in-app dialog',
+    JSON.stringify(postsTo(pickedNative, '/project')) === JSON.stringify([{ method: 'POST', body: { path: 'E:/work/game-b/NewGame' } }])
+      && !hasClass(pickedTree, 'cw-browse'),
+    `posts=${JSON.stringify(postsTo(pickedNative, '/project'))} dialog=${hasClass(pickedTree, 'cw-browse')}`)
 
   // D3：平台是会话级设置，选了即生效；参数页里不再有它。
   const before = await settle(result.runtime)
@@ -1831,16 +1897,24 @@ const libSource = readFileSync(LIB_CLIENT, 'utf8')
       && textOf(refusedAlerts[0]).includes('请先打开一个会话'),
     `alerts=${refusedAlerts.length} shell=${hasClass(refused, 'cw-idle')}`)
   // 已选项目后的项目错误也画在那上面；切到「参数」页后两条错误各出现一次，不重复。
-  const refusedSelect = matching(refused, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
+  // 运行错误来自 /run 被 Host 拒绝，项目错误来自原生选择器返回的路径被 Host 拒绝：
+  // 两条同时存在（sid 正常时下拉框才可操作，这也是真实 UI 里唯一能走到这条路径的情况）。
+  const refusedPick = await renderTab(srcSource, projectState(), {
+    runRefuses: true,
+    pickFolderAnswer: { supported: true, path: 'E:/work/not-a-project' },
+    projectRefuses: true,
+  })
+  const refusedRun = await clickAndSettle(buttonLabelled(refusedPick.tree, '▶ 运行')[0], refusedPick)
+  const refusedSelect = matching(refusedRun, (node) => node.tag === 'select' && propIs(node, 'aria-label', '项目'))[0]
   await refusedSelect.props.onChange({ target: { value: '__pick_folder__' } })
-  const bothErrors = await settle(noSession.runtime)
+  const bothErrors = await settle(refusedPick.runtime)
   const bothOnGame = matching(bothErrors, (node) => node.props.role === 'alert')
-  const bothOnParams = await clickAndSettle(buttonLabelled(bothErrors, '参数')[0], noSession)
+  const bothOnParams = await clickAndSettle(buttonLabelled(bothErrors, '参数')[0], refusedPick)
   const paramAlerts = matching(bothOnParams, (node) => node.props.role === 'alert')
   check('J.19b each error shows once: both above the 游戏 page; on the 参数 page the run error moves into the body and the project error stays above',
     bothOnGame.length === 2 && paramAlerts.length === 2
-      && textOf(bothOnGame).includes('请先打开一个会话') && textOf(bothOnGame).includes('目录选择器')
-      && textOf(paramAlerts).includes('请先打开一个会话') && textOf(paramAlerts).includes('目录选择器'),
+      && textOf(bothOnGame).includes('run.build-failed') && textOf(bothOnGame).includes('not a Cocos project')
+      && textOf(paramAlerts).includes('run.build-failed') && textOf(paramAlerts).includes('not a Cocos project'),
     `game=${bothOnGame.length} params=${paramAlerts.length}`)
 
   // 构建失败：失败卡只画在「游戏」页；人在别的标签页时，标签上用红点指路。

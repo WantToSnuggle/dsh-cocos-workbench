@@ -371,6 +371,9 @@ try {
     // again the next time a module is added.
     `${ROUTE_PREFIX}/projects`,
     `${ROUTE_PREFIX}/project`,
+    // 目录选择的两个入口：应用内浏览（回退）与宿主原生选择器（方案A）。
+    `${ROUTE_PREFIX}/project/browse`,
+    `${ROUTE_PREFIX}/project/pick-folder`,
     // 文档页新增的目录自建端点。它只建空目录、不写文件，但「老项目打开文档页」
     // 完全靠它，漏注册的话前端会一直停在「正在创建 game-design/ 目录…」。
     `${ROUTE_PREFIX}/docs/ensure`,
@@ -388,14 +391,15 @@ try {
   // their disposers to `ctx.effect`. If any module throws midway the routes it
   // already added stay registered forever, so the count is asserted as well: a
   // short table means the workbench half-installed and disposal cannot clean up.
-  // 30 = state 1 + project 2 + tools 2 (/tools, /engine/stop) + run 8
+  // 32 = state 1 + project 4 (/projects, /project, /project/browse,
+  // /project/pick-folder) + tools 2 (/tools, /engine/stop) + run 8
   // (/run, /build, /build/status, /build/log, /build/cancel, /preview,
   // /preview/stop, /playtest/stop) + settings 1 + assets 4 (/assets,
   // /assets/raw, /assets/upload, /assets/usage) + docs 9 (/docs, /docs/file,
   // /docs/create, /docs/ensure, /docs/delete, /docs/rename, /docs/copy,
   // /docs/image, /docs/asset — 前两条按方法分派，各算一个路径) + scene 3
   // (/scene/list, /scene/tree, /scene/select).
-  check('the whole workbench route table is installed', paths.length === 30, `${paths.length} routes`)
+  check('the whole workbench route table is installed', paths.length === 32, `${paths.length} routes`)
   check('the route table has no stray prefix', paths.every(p => p.startsWith(`${ROUTE_PREFIX}/`)),
     paths.join(', '))
 
